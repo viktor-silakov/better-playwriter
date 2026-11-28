@@ -566,16 +566,26 @@ export function actionTimeoutFor(executeTimeout: number): number {
   return Math.min(ACTION_TIMEOUT_CAP_MS, Math.max(1000, Math.round(executeTimeout / 2)))
 }
 
+/** Longest wait of a navigation that has no timeout of its own, whatever the execute timeout. */
+export const NAVIGATION_TIMEOUT_CAP_MS = 60000
+
 /**
- * Three quarters of the execute timeout, at least 10 s: a slow page (a sign-in redirect, a heavy portal) needs
- * more than 10 s to load, and a call given a longer timeout for it should not still fail its goto at 10 s.
+ * Three quarters of the execute timeout, from 10 s to 60 s: a slow page (a sign-in redirect, a heavy portal)
+ * needs more than 10 s to load, and a call given a longer timeout for it should not still fail its goto at
+ * 10 s. A page whose load event never comes (a stalled third-party file) is often usable long before: a long
+ * script should not wait minutes for it.
  */
 export function navigationTimeoutFor(executeTimeout: number): number {
-  return Math.max(10000, Math.round(executeTimeout * 0.75))
+  return Math.min(NAVIGATION_TIMEOUT_CAP_MS, Math.max(10000, Math.round(executeTimeout * 0.75)))
 }
 
-/** A longer execute timeout no longer lengthens an action past the cap: say so when the cap cut a wait short. */
+/** A longer execute timeout no longer lengthens an action or a navigation past its cap: say so when a cap cut a wait short. */
 export function describeActionCap(message: string, executeTimeout: number): string {
+  if (/^(?:page|frame)\.(?:goto|reload|goBack|goForward|waitForURL|waitForLoadState|waitForNavigation):/m.test(message)) {
+    const navigationCapped = Math.round(executeTimeout * 0.75) > NAVIGATION_TIMEOUT_CAP_MS
+    if (!navigationCapped || !message.includes(`Timeout ${NAVIGATION_TIMEOUT_CAP_MS}ms exceeded`)) return ''
+    return `\n\n[HINT: Navigation waits at most ${NAVIGATION_TIMEOUT_CAP_MS / 1000} s, also with a longer execute timeout. The page may already be usable: check it with a snapshot. To wait less, pass waitUntil: 'domcontentloaded'; to wait longer, give this call its own timeout.]`
+  }
   const capped = Math.round(executeTimeout / 2) > ACTION_TIMEOUT_CAP_MS
   if (!capped || !message.includes(`Timeout ${ACTION_TIMEOUT_CAP_MS}ms exceeded`)) return ''
   // Below the execute timeout, so the action fails with its own error rather than the whole call's.

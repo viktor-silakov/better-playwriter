@@ -42,10 +42,11 @@ describe('restoreCutMessage', () => {
 })
 
 describe('navigationTimeoutFor', () => {
-  it('keeps 10 s for a short call and grows with a longer one', () => {
+  it('keeps 10 s for a short call, grows with a longer one and stops at 60 s', () => {
     expect(navigationTimeoutFor(10000)).toBe(10000)
     expect(navigationTimeoutFor(40000)).toBe(30000)
-    expect(navigationTimeoutFor(120000)).toBe(90000)
+    expect(navigationTimeoutFor(120000)).toBe(60000)
+    expect(navigationTimeoutFor(600000)).toBe(60000)
   })
 })
 
@@ -54,6 +55,12 @@ describe('describeActionCap', () => {
   it('names the action timeout when the cap cut a longer execute timeout short', () => {
     expect(describeActionCap(message, 120000)).toContain('{ timeout: 90000 }')
     expect(describeActionCap(message, 40000)).toContain('{ timeout: 30000 }')
+  })
+  it('names waitUntil and a timeout of its own when the navigation cap cut a goto short', () => {
+    const goto = 'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://example.com/", waiting until "load"'
+    expect(describeActionCap(goto, 120000)).toContain("waitUntil: 'domcontentloaded'")
+    expect(describeActionCap(goto, 80000)).toBe('')
+    expect(describeActionCap(goto.replace('60000', '15000'), 120000)).toBe('')
   })
   it('stays silent when the execute timeout set the wait', () => {
     expect(describeActionCap(message, 30000)).toBe('')
