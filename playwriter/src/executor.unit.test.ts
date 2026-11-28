@@ -541,3 +541,11 @@ describe('isPlaywrightChannelOwner', () => {
     expect(isPlaywrightChannelOwner({ _type: 123, _guid: 'y', _connection: {} })).toBe(false)
   })
 })
+
+describe('search without a match', () => {
+  it('lists controls that share a word with the search', () => {
+    const snapshot = ['- main:', '  - button "New" @e1', '  - button "Reply all" @e2', '  - text: Inbox']
+    expect(searchSnapshot({ snapshot: snapshot.join('\n'), search: /^New (mail|email)$/i })).toBe('No matches found. Controls that share a word with it: button "New" @e1')
+    expect(searchSnapshot({ snapshot: snapshot.join('\n'), search: 'archive' })).toBe('No matches found')
+  })
+})

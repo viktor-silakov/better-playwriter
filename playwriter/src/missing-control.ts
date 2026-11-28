@@ -1,0 +1,190 @@
+/**
+ * A wait for a control by a guessed name runs out the whole timeout. A control the page does not have yet
+ * comes with other changes to the page: when nothing on the page changes for a few seconds, or a control of
+ * the same role has a name a letter or two away, stop the wait early and list the names the page has.
+ */
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { Locator } from '@xmorse/playwright-core'
+
+/** The abort signal of the script that runs now: a stopped call is aborted with it combined. */
+export const scriptSignal = new AsyncLocalStorage<AbortSignal>()
+type RunWithSignal = <R>(signal: AbortSignal, callback: () => R) => R
+
+const CONTROL_ROLES = new Set([
+  'button',
+  'link',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'tab',
+  'checkbox',
+  'radio',
+  'switch',
+  'combobox',
+  'textbox',
+  'searchbox',
+])
+export const MISSING_CONTROL_FIRST_LOOK_MS = 2000
+export const MISSING_CONTROL_QUIET_MS = 3000
+const MISSING_CONTROL_LOOK_EVERY_MS = 1000
+const PATCHED = Symbol.for('better-playwriter.missingControlStop')
+
+export function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index)
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i]
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    previous = current
+  }
+  return previous[b.length]!
+}
+
+/** The role and name of a locator such as getByRole('button', { name: /^New mail$/ }); literal when the name is a plain one. */
+export function askedControl(locatorText: string): { role: string; name: string; literal?: string } | undefined {
+  const match = /^getByRole\('([a-z]+)', \{ name: (?:'((?:[^'\\]|\\.)*)'|\/((?:[^/\\]|\\.)+)\/[a-z]*)(?:, exact: (?:true|false))? \}\)(?:\.first\(\))?$/.exec(
+    locatorText,
+  )
+  if (!match || !CONTROL_ROLES.has(match[1]!)) {
+    return undefined
+  }
+  if (match[2] !== undefined) {
+    const name = match[2].replace(/\\(.)/g, '$1')
+    return { role: match[1]!, name, literal: name }
+  }
+  const pattern = match[3]!
+  const plain = pattern.replace(/^\^/, '').replace(/\$$/, '')
+  return { role: match[1]!, name: `/${pattern}/`, literal: /[.*+?()[\]{}|\\^$]/.test(plain) ? undefined : plain }
+}
+
+/** A name on the page that is the asked one with a letter or two changed, not a different number. */
+export function nearName(asked: string, names: string[]): string | undefined {
+  const wanted = asked.trim().toLowerCase().replace(/\s+/g, ' ')
+  if (wanted.length < 4) {
+    return undefined
+  }
+  const limit = wanted.length >= 8 ? 2 : 1
+  for (const name of names) {
+    const seen = name.trim().toLowerCase().replace(/\s+/g, ' ')
+    if (Math.abs(seen.length - wanted.length) > limit) {
+      continue
+    }
+    // Names that differ only in their digits are different items, not a typo.
+    if (/\d/.test(seen + wanted) && seen.replace(/\d/g, '') === wanted.replace(/\d/g, '')) {
+      continue
+    }
+    if (editDistance(wanted, seen) <= limit) {
+      return name.trim()
+    }
+  }
+  return undefined
+}
+
+type Look = { count: number; signature: string; names: string[] }
+
+async function look(locator: Locator, role: string): Promise<Look> {
+  const count = await locator.count()
+  if (count > 0) {
+    return { count, signature: '', names: [] }
+  }
+  const page = locator.page()
+  // Element count and text length change with anything the page adds, removes or rewrites.
+  const signature = await page.evaluate(() => {
+    const doc = (globalThis as any).document
+    return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+  })
+  const names = await page.getByRole(role as Parameters<Locator['getByRole']>[0]).evaluateAll((elements: any[]) => {
+    return elements
+      .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
+      .map((element) => (element.getAttribute('aria-label') || element.innerText || element.value || element.title || '').trim().replace(/\s+/g, ' ').slice(0, 40))
+      .filter(Boolean)
+  })
+  return { count, signature, names: [...new Set(names)] }
+}
+
+function listNames(role: string, names: string[], asked: string): string {
+  const words = asked.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []
+  const close = (name: string) => words.some((word) => name.toLowerCase().includes(word))
+  const sorted = [...names].sort((a, b) => Number(close(b)) - Number(close(a)))
+  return `The page has ${names.length} named ${role} elements: ${sorted.slice(0, 12).map((name) => `"${name}"`).join(', ')}${names.length > 12 ? ', …' : ''}.`
+}
+
+function stopEarly(
+  locator: Locator,
+  call: Promise<unknown>,
+  asked: { role: string; name: string; literal?: string },
+  method: string,
+  abort: () => void,
+): Promise<unknown> {
+  let settled = false
+  call.then(
+    () => (settled = true),
+    () => (settled = true),
+  )
+  const started = Date.now()
+  const stop = (reason: string, names: string[]) => {
+    call.catch(() => {})
+    abort()
+    return new Error(
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${Math.round((Date.now() - started) / 1000)} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]').`,
+    )
+  }
+  const watch = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_FIRST_LOOK_MS))
+    let previous: { signature: string; near?: string; since: number } | undefined
+    while (!settled) {
+      const seen = await look(locator, asked.role).catch(() => undefined)
+      if (settled) {
+        break
+      }
+      if (!seen || seen.count > 0) {
+        previous = undefined
+      } else {
+        const near = asked.literal ? nearName(asked.literal, seen.names) : undefined
+        // Seen twice in a row: not a control that is about to be renamed or replaced.
+        if (near && previous?.near === near) {
+          throw stop(`The page has ${asked.role} "${near}", a letter or two away.`, seen.names)
+        }
+        const since = previous && previous.signature === seen.signature ? previous.since : Date.now()
+        if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && seen.names.length > 0) {
+          throw stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
+        }
+        previous = { signature: seen.signature, near, since }
+      }
+      await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_LOOK_EVERY_MS))
+    }
+    return call
+  })()
+  return Promise.race([call, watch])
+}
+
+/**
+ * Patch waitFor, click and fill of a Locator class once. Calls that end within 2 s are not touched. A
+ * stopped call is aborted, so an action never runs later in the background.
+ */
+export function installMissingControlStop(locator: Locator, runWithSignal: RunWithSignal): void {
+  const proto = Object.getPrototypeOf(locator)
+  if (!proto || proto[PATCHED]) {
+    return
+  }
+  proto[PATCHED] = true
+  for (const method of ['waitFor', 'click', 'fill'] as const) {
+    const original = proto[method]
+    if (typeof original !== 'function') {
+      continue
+    }
+    proto[method] = function (this: Locator, ...args: any[]) {
+      const options = method === 'fill' ? args[1] : args[0]
+      const asked = options?.state === 'hidden' || options?.state === 'detached' ? undefined : askedControl(String(this))
+      if (!asked) {
+        return original.apply(this, args)
+      }
+      const own = new AbortController()
+      const outer = scriptSignal.getStore()
+      const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
+      const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
+      return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')))
+    }
+  }
+}

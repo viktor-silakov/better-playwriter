@@ -45,6 +45,7 @@ import {
 } from './aria-snapshot.js'
 export type { SnapshotFormat }
 import { getCleanHTML, type GetCleanHTMLOptions } from './clean-html.js'
+import { installMissingControlStop, scriptSignal } from './missing-control.js'
 import { getPageMarkdown, type GetPageMarkdownOptions } from './page-markdown.js'
 import { createRecordingApi, type CaptureTargetOptions } from './screen-recording.js'
 import type { createStreamApi, StartStreamOptions } from './screen-stream.js'
@@ -788,7 +789,7 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
     }
     // A data attribute named like an id comes from the page's own data and survives a redraw; a plain id is
     // often made up by the framework on each render. Prefer it when it covers nearly as many rows.
-    const rank = (name: string) => (name.startsWith('data-') && /(?:^|-)(?:id|key|mid|uid)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
+    const rank = (name: string) => (name.startsWith('data-') && /(?:id|key)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
     const candidates = [...values]
       .map(([name, seen]) => ({ name, seen: seen.size, carried: carriers.get(name) ?? 0 }))
       .filter(({ seen, carried }) => carried >= 3 && carried >= sample.length * 0.4 && seen >= carried - 1)
@@ -880,7 +881,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by [${list.key}]${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''} Recipe: skill --ref snapshots, "Collect a list".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''} Recipe: skill --ref snapshots, "Collect a list".]`
     })
     .join('\n')
 }
@@ -1187,7 +1188,17 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   }
   const matchIndices = lines.flatMap((line, i) => (isMatch(line) ? [i] : []))
   if (matchIndices.length === 0) {
-    return 'No matches found'
+    // A guessed name usually shares a word with the real one: show controls that have one.
+    const words = ((typeof search === 'string' ? search : search.source).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).slice(0, 8)
+    const near = lines
+      .filter((line) => / @e\d+\b/.test(line))
+      .map((line) => line.trim().replace(/^- /, '').replace(/:$/, ''))
+      .filter((line) => {
+        const name = line.match(/"((?:[^"\\]|\\.)*)"/)?.[1]?.toLowerCase()
+        return name !== undefined && name.length <= 60 && words.some((word) => name.split(/[^\p{L}\p{N}]+/u).some((part) => part.length >= 3 && (part.startsWith(word) || word.startsWith(part))))
+      })
+      .slice(0, 8)
+    return near.length ? `No matches found. Controls that share a word with it: ${near.join(', ')}` : 'No matches found'
   }
 
   // In a tree the lines above a match that matter are its ancestors, which say where it is. Its
@@ -1262,6 +1273,7 @@ export class PlaywrightExecutor {
   private lastNavigationAt: WeakMap<Page, number> = new WeakMap()
   private outputEvents: OutputEvent[] = []
   private shownPageErrors = new Set<string>()
+  private pageErrorOwnerShown = false
   private nextOutputEventId = 0
   private lastDeliveredOutputEventId = 0
 
@@ -1535,6 +1547,11 @@ export class PlaywrightExecutor {
     if (hiddenPageErrors > 0) {
       lines.push(`[${hiddenPageErrors} more page errors: getLatestLogs({ page, search: /pageerror/ })]`)
     }
+    // Agents read a page error as a failure of their own code: say once whose it is.
+    if (pageErrors.size > 0 && !this.pageErrorOwnerShown) {
+      this.pageErrorOwnerShown = true
+      lines.push('[The page\'s own scripts threw this, not your code.]')
+    }
     return `${lines.join('\n')}\n`
   }
 
@@ -1711,6 +1728,57 @@ export class PlaywrightExecutor {
       })
       .catch(() => {})
     return notes.join('')
+  }
+
+  /**
+   * A CSS locator with attribute values that matched nothing: which value is wrong. Without it the same
+   * selector finds elements, so the agent fixes that value instead of scrolling or waiting longer.
+   */
+  private async describeAttributeMiss(message: string): Promise<string> {
+    const waiting = message.split('\n').find((line) => line.includes('waiting for ')) ?? ''
+    const css = [...waiting.matchAll(/(?:^|[\s.])locator\('((?:[^'\\]|\\.)*)'\)/g)].at(-1)?.[1]?.replace(/\\(.)/g, '$1')
+    if (!css) {
+      return ''
+    }
+    const parts = [...css.matchAll(/\[\s*([\w:-]+)\s*[~|^$*]?=\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\]\s]+)\s*[is]?\s*\]/g)]
+    if (parts.length === 0) {
+      return ''
+    }
+    const pages = [...new Set(Object.values(this.userState).filter((value): value is Page => this.pagesWithListeners.has(value as Page)))]
+      .reverse()
+      .slice(0, 4)
+    let note = ''
+    const chromium = await getChromium({ patchright: this.patchright })
+    await chromium
+      .runWithAbortSignal(AbortSignal.timeout(2000), async () => {
+        for (const page of pages) {
+          if (page.isClosed() || (await page.locator(css).count()) > 0) {
+            continue
+          }
+          const without = (index?: number) =>
+            parts.reduce((text, part, at) => (index === undefined || at === index ? text.replace(part[0], `[${part[1]}]`) : text), css)
+          const wrong: string[] = []
+          let matches = 0
+          for (const [index, part] of parts.entries()) {
+            const count = await page.locator(without(index)).count()
+            if (count > 0) {
+              wrong.push(`[${part[1]}]`)
+              matches = Math.max(matches, count)
+            }
+          }
+          if (wrong.length) {
+            note = ` Without the value of ${wrong.join(' or ')} it matches ${matches} element${matches === 1 ? '' : 's'}: ${wrong.length === 1 ? 'that value is' : 'one of these values is'} wrong.`
+            return
+          }
+          const all = parts.length > 1 ? await page.locator(without()).count() : 0
+          if (all > 0) {
+            note = ` Without the attribute values it matches ${all} element${all === 1 ? '' : 's'}: more than one value is wrong.`
+            return
+          }
+        }
+      })
+      .catch(() => {})
+    return note
   }
 
   private invalidateSnapshotState(page: Page) {
@@ -2365,6 +2433,15 @@ export class PlaywrightExecutor {
       }
       context.setDefaultTimeout(actionTimeoutFor(timeout))
       context.setDefaultNavigationTimeout(navigationTimeoutFor(timeout))
+      // A new session has no page yet: patch the Locator class when its first page comes.
+      const browserType = await getChromium({ patchright: this.patchright })
+      const installStop = (page: Page) => installMissingControlStop(page.locator('html'), (abortSignal, callback) => browserType.runWithAbortSignal(abortSignal, callback))
+      const anyPage = context.pages()[0]
+      if (anyPage) {
+        installStop(anyPage)
+      } else {
+        context.once('page', installStop)
+      }
 
       this.logger.log('Executing code:', code)
 
@@ -2639,9 +2716,17 @@ export class PlaywrightExecutor {
         if (typeof options?.by !== 'number' || !Number.isFinite(options.by)) {
           throw new Error('scrollRegion requires by: a number of pixels, negative to scroll up.')
         }
+        if (options.locator && !options.ref && (await options.locator.count()) === 0) {
+          // A selector that matches nothing must not cost the whole timeout, but a list may still be rendering.
+          await options.locator.first().waitFor({ state: 'attached', timeout: SNAPSHOT_SCOPE_WAIT_MS }).catch(() => {
+            throw new Error(
+              `scrollRegion: the locator matched 0 elements (${options.locator}). Take a snapshot to find the list, or pass the ref of a row in it.`,
+            )
+          })
+        }
         const handle = options.ref
           ? await elementForRef({ ref: options.ref, page: options.page })
-          : await options.locator?.first().elementHandle({ timeout: SNAPSHOT_SCOPE_WAIT_MS })
+          : await options.locator?.first().elementHandle()
         if (!handle) {
           throw new Error('scrollRegion requires a locator or a ref of the list, or of an element in it.')
         }
@@ -3303,7 +3388,7 @@ export class PlaywrightExecutor {
           const runScript = () =>
             runAsFaultOwner({ owner: this, run: () => script.runInContext(vmContext, { timeout, displayErrors: true }) })
           return await Promise.race([
-            chromium.runWithAbortSignal(abortController.signal, runScript),
+            chromium.runWithAbortSignal(abortController.signal, () => scriptSignal.run(abortController.signal, runScript)),
             new Promise((_, reject) => {
               // The race does not stop the script. Abort it so its running and later Playwright calls fail.
               const stop = (error: Error) => {
@@ -3409,8 +3494,15 @@ export class PlaywrightExecutor {
       const coveringDialog = /intercepts pointer events/.test(error instanceof Error ? error.message : String(error))
         ? await this.describeOpenDialog()
         : undefined
-      const failedRole = /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*getByRole\(/.test(String(error?.message))
+      // "locator resolved to" means the element was found: what timed out came after the lookup.
+      const resolvedThenTimedOut = /Timeout \d+ms exceeded/.test(String(error?.message)) && /locator resolved to/.test(String(error?.message))
+      const failedRole =
+        !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*getByRole\(/.test(String(error?.message))
       const liveRole = failedRole ? await this.describeLiveRole(String(error.message)).catch(() => '') : ''
+      const attributeMiss =
+        !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*locator\('[^\n]*\[[^\n]*=/.test(String(error?.message))
+          ? await this.describeAttributeMiss(String(error.message)).catch(() => '')
+          : ''
       const resetHint = (() => {
         const message = error instanceof Error ? error.message : String(error)
         if (/intercepts pointer events/.test(message)) {
@@ -3425,6 +3517,9 @@ export class PlaywrightExecutor {
         // such as an editable div without a role.
         // An index past the last match waits like a missing element. A list that keeps only the rows near
         // the viewport in the page is the usual cause.
+        if (resolvedThenTimedOut) {
+          return '\n\n[HINT: The locator found the element; the step after the lookup ran out of time. The call log says what it waited for. Keep the locator: on a busy page, run the step again or give it its own timeout.]'
+        }
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for .*\.nth\([1-9]\d*\)/.test(message)) {
           return '\n\n[HINT: The locator ends with an index. Fewer elements may match than the index needs: check count() first. A long list often keeps only the rows near the viewport in the page; load more with scrollRegion({ locator, by }).]'
         }
@@ -3440,6 +3535,9 @@ export class PlaywrightExecutor {
         }
         if (/net::ERR_/i.test(message)) {
           return '\n\n[HINT: Navigation failed. Check page.url() and the network error before retrying. Do not reset the session or replay a script that may have submitted a form or changed data.]'
+        }
+        if (attributeMiss) {
+          return `\n\n[HINT: Nothing matched this locator.${attributeMiss} Read the values from one element with getAttribute(), or act on a ref from a snapshot.]`
         }
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for /.test(message)) {
           return '\n\n[HINT: Nothing matched this locator. A list that scrolls inside the page drops the rows that leave the view and redraws the rest: bring the row back with scrollRegion({ locator, by }), or take a snapshot to see what is there now.]'

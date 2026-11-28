@@ -40,7 +40,7 @@ Use the ref with the page that returned it. A surviving DOM node keeps its ref w
 
 Plain text of one region: `await locator.innerText()`.
 
-**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing. Read the whole pane, not one element in it: some rows open in another layout. Open a row again if its text came back much shorter than the others. If "the first 10" are not all in the page, collect the ids with the next recipe first.
+**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing. Read the whole pane, not one element in it: some rows open in another layout. If "the first 10" are not all in the page, collect the ids with the next recipe first, then scroll the list back to the top.
 
 ```js
 const list = state.page.getByRole('listbox').first()
@@ -50,7 +50,9 @@ const ids = await list.locator('[data-id]').evaluateAll((rows) =>
 const sizes = []
 for (const id of ids.slice(0, 10)) {
   const before = await pane.innerText()
-  await list.locator(`[data-id="${id}"]`).click()
+  const row = list.locator(`[data-id="${id}"]`)
+  for (let i = 0; i < 20 && !(await row.count()); i++) await scrollRegion({ locator: list, by: 600 }) // a row below the view is not in the page yet
+  await row.click()
   let text = before
   for (let i = 0, same = 0; i < 60 && same < 4; i++) { // unchanged for a second: a loading state can hold for half of one
     await state.page.waitForTimeout(250)
@@ -58,12 +60,17 @@ for (const id of ids.slice(0, 10)) {
     same = now.trim() && now !== before && now === text ? same + 1 : 0
     text = now
   }
+  // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.
+  for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes); i++) {
+    await state.page.waitForTimeout(250)
+    text = await pane.innerText()
+  }
   sizes.push(text.length)
 }
 return sizes
 ```
 
-**Collect a list that loads more as it scrolls** (history, feed, long table). It keeps only the rows near the viewport in the page, and a snapshot ends with a `[scrolls: …]` note for it. Keep what you saw in `state`, keyed by a stable attribute of the row, and scroll until nothing new comes:
+**Collect a list that loads more as it scrolls** (history, feed, long table). It keeps only the rows near the viewport in the page, and a snapshot, also one with `search`, ends with a `[scrolls: …]` note for it. Keep what you saw in `state`, keyed by a stable attribute of the row, and scroll until nothing new comes:
 
 ```js
 state.rows ??= new Map()
@@ -79,7 +86,7 @@ for (let round = 0; round < 30 && state.rows.size < 100; round++) {
 return state.rows.size
 ```
 
-`scrollRegion` scrolls the element that really scrolls at, inside or above the locator and returns `{ scrolled, top, height, viewHeight, atStart, atEnd }`. Find the row attribute first with one `getCleanHTML` of a single row. Rows can sit in the page in another order than on screen and are reused as the list scrolls: track a row by its attribute, not by `nth()`, and sort by `getBoundingClientRect().top` for "the first 10".
+`scrollRegion` scrolls the element that really scrolls at, inside or above the locator and returns `{ scrolled, top, height, viewHeight, atStart, atEnd }`. The note names the row attribute when most rows have one; otherwise find it with one `getCleanHTML` of a single row. Rows can sit in the page in another order than on screen and are reused as the list scrolls: track a row by its attribute, not by `nth()`, and sort by `getBoundingClientRect().top` for "the first 10".
 
 **getCleanHTML** - get cleaned HTML from a locator or page, with search and diffing:
 

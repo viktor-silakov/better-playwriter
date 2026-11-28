@@ -206,6 +206,57 @@ describe('agent snapshot views', () => {
     expect(byPattern.text).toMatch(/The page has \d+ named button elements: "Send", "New"/)
     const noScope = await executor.execute(`await state.rolePage.getByRole('banner').getByRole('button').last().click({ timeout: 500 })`, { timeout: 10000 })
     expect(noScope.text).toContain('The page has no element with role banner, the scope of this locator.')
+    await executor.execute(`await state.rolePage.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<button disabled>Archive</button>'))`)
+    const found = await executor.execute(`await state.rolePage.getByRole('button', { name: 'Archive' }).click({ timeout: 500 })`, { timeout: 10000 })
+    expect(found.text).toContain('The locator found the element')
+    expect(found.text).not.toContain('No element matched')
+    // A guessed control name on a page that holds still stops in seconds, with the names the page has.
+    const quiet = await executor.execute(`
+      const started = Date.now()
+      const message = await state.rolePage.getByRole('button', { name: /^Compose mail$/ }).waitFor({ timeout: 20000 }).catch((error) => error.message)
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 30000 })
+    const stopped = JSON.parse(quiet.text.replace('[return value] ', ''))
+    expect(stopped.message).toContain('has not changed for 3 s')
+    expect(stopped.message).toMatch(/named button elements: .*"New"/)
+    expect(stopped.ms).toBeLessThan(9000)
+    const typo = await executor.execute(`
+      const started = Date.now()
+      const message = await state.rolePage.getByRole('button', { name: /^Sendd$/ }).waitFor({ timeout: 20000 }).catch((error) => error.message)
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 30000 })
+    const near = JSON.parse(typo.text.replace('[return value] ', ''))
+    expect(near.message).toContain('The page has button "Send", a letter or two away.')
+    // A control that comes while the page keeps changing is waited for.
+    const later = await executor.execute(`
+      await state.rolePage.evaluate(() => {
+        const timer = setInterval(() => document.body.insertAdjacentHTML('beforeend', '<span>tick</span>'), 400)
+        setTimeout(() => { clearInterval(timer); document.body.insertAdjacentHTML('beforeend', '<button>Discard draft</button>') }, 6000)
+      })
+      await state.rolePage.getByRole('button', { name: 'Discard draft' }).waitFor({ timeout: 15000 })
+      return 'came'
+    `, { timeout: 30000 })
+    expect(later.text).toContain('came')
+    // A click on a missing control stops too, and the stopped click does not happen later.
+    const clickMiss = await executor.execute(`
+      const started = Date.now()
+      const message = await state.rolePage.getByRole('button', { name: /^Compose mail$/ }).click({ timeout: 20000 }).catch((error) => error.message)
+      const ms = Date.now() - started
+      await state.rolePage.evaluate(() => {
+        const button = document.createElement('button')
+        button.textContent = 'Compose mail'
+        button.onclick = () => { window.composeClicked = true }
+        document.body.append(button)
+      })
+      await state.rolePage.waitForTimeout(1500)
+      const clicked = await state.rolePage.evaluate(() => Boolean(window.composeClicked))
+      await state.rolePage.evaluate(() => document.querySelectorAll('button').forEach((button) => button.textContent === 'Compose mail' && button.remove()))
+      return JSON.stringify({ message, ms, clicked })
+    `, { timeout: 30000 })
+    const stoppedClick = JSON.parse(clickMiss.text.replace('[return value] ', ''))
+    expect(stoppedClick.message).toContain('locator.click: No button named /^Compose mail$/')
+    expect(stoppedClick.ms).toBeLessThan(9000)
+    expect(stoppedClick.clicked).toBe(false)
   }, 60000)
 
   it('notes a list that scrolls inside the page and explains an index past the last row', async () => {
@@ -222,7 +273,7 @@ describe('agent snapshot views', () => {
     const { whole, scoped } = JSON.parse(result.text.replace('[return value] ', ''))
     expect(whole).toMatchInlineSnapshot(`
       [
-        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by [data-id]. Recipe: skill --ref snapshots, "Collect a list".]",
+        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. Recipe: skill --ref snapshots, "Collect a list".]",
       ]
     `)
     expect(scoped).toEqual(whole)
@@ -240,7 +291,7 @@ describe('agent snapshot views', () => {
     expect(again).toMatchObject({ scrolled: true, atEnd: true })
     expect(plain).toMatchInlineSnapshot(`
       [
-        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by [data-mid] (20 of 30 rows have it). Recipe: skill --ref snapshots, "Collect a list".]",
+        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). Recipe: skill --ref snapshots, "Collect a list".]",
       ]
     `)
     await executor.execute(`
@@ -250,6 +301,18 @@ describe('agent snapshot views', () => {
     const miss = await executor.execute(`await state.listPage.getByRole('option').nth(60).click({ timeout: 500 })`, { timeout: 10000 })
     expect(miss.isError).toBe(true)
     expect(miss.text).toContain('check count() first')
+    const keyed = await executor.execute(`await state.listPage.evaluate(() => document.querySelectorAll('[role=option]').forEach((row, i) => { row.dataset.id = 'row-' + i; row.dataset.pos = '0' }))`)
+    expect(keyed.isError).toBe(false)
+    const badValue = await executor.execute(`await state.listPage.locator('[role=option][data-id="row-1"][data-pos="1"]').click({ timeout: 500 })`, { timeout: 10000 })
+    expect(badValue.text).toContain('Without the value of [data-pos] it matches 1 element: that value is wrong.')
+    const noList = await executor.execute(`
+      const started = Date.now()
+      const message = await scrollRegion({ locator: state.listPage.getByRole('grid'), by: 100 }).catch((error) => error.message)
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 30000 })
+    const { message, ms } = JSON.parse(noList.text.replace('[return value] ', ''))
+    expect(message).toContain('scrollRegion: the locator matched 0 elements')
+    expect(ms).toBeLessThan(4000)
   }, 60000)
 
   it('searches with refs, fails fast on an empty scope, and points to the ref when a role finds nothing', async () => {

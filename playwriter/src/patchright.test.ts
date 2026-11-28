@@ -265,6 +265,7 @@ describe('Patchright and verification pages', () => {
       };
     `)).toMatchInlineSnapshot(`
       "[ERROR IN PAGE SCRIPT] Error: boom
+      [The page's own scripts threw this, not your code.]
       [return value] {
         first: [ '[log] boot 42', '[pageerror] Error: boom' ],
         second: [ '[warning] later' ],
