@@ -283,6 +283,17 @@ describe('searchSnapshot', () => {
   it('reports no matches', () => {
     expect(searchSnapshot({ snapshot, search: 'checkbox' })).toBe('No matches found')
   })
+
+  it('tests an anchored pattern against the name too', () => {
+    const form = '- form "New":\n  - textbox "To" @e1\n  - textbox "Subject" @e2\n  - text: Total 3\n  - button "Topics" @e3'
+    expect(searchSnapshot({ snapshot: form, search: /^To$|^Subject/ })).toMatchInlineSnapshot(`
+      "2 matches
+      - form "New":
+        - textbox "To" @e1
+        - textbox "Subject" @e2"
+    `)
+    expect(searchSnapshot({ snapshot: form, search: /^Total/ })).toContain('- text: Total 3')
+  })
 })
 
 describe('execute output', () => {

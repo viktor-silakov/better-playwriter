@@ -1165,9 +1165,15 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
     if (typeof search === 'string') {
       return text.toLowerCase().includes(needle)
     }
+    // The name alone too, so an anchored pattern such as /^To/ finds textbox "To".
+    const name = text.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1] ?? text.match(/^\s*- [\w-]+: (.*)$/)?.[1]
     // A /g or /y regex keeps lastIndex between test() calls and skips matches
     search.lastIndex = 0
-    return search.test(text)
+    if (search.test(text)) {
+      return true
+    }
+    search.lastIndex = 0
+    return name !== undefined && search.test(name)
   }
   const matchIndices = lines.flatMap((line, i) => (isMatch(line) ? [i] : []))
   if (matchIndices.length === 0) {
