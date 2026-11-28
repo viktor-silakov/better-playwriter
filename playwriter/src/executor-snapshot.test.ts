@@ -257,6 +257,22 @@ describe('agent snapshot views', () => {
     expect(stoppedClick.message).toContain('locator.click: No button named /^Compose mail$/')
     expect(stoppedClick.ms).toBeLessThan(9000)
     expect(stoppedClick.clicked).toBe(false)
+    const cssMiss = await executor.execute(`
+      const started = Date.now()
+      const message = await state.rolePage.locator('#toolbar button').last().click({ timeout: 20000 }).catch((error) => error.message)
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 30000 })
+    const stoppedCss = JSON.parse(cssMiss.text.replace('[return value] ', ''))
+    expect(stoppedCss.message).toContain("locator.click: Nothing matches locator('#toolbar button').last()")
+    expect(stoppedCss.ms).toBeLessThan(9000)
+    const readMiss = await executor.execute(`
+      const started = Date.now()
+      const message = await state.rolePage.locator('#account').getAttribute('aria-label', { timeout: 20000 }).catch((error) => error.message)
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 30000 })
+    const stoppedRead = JSON.parse(readMiss.text.replace('[return value] ', ''))
+    expect(stoppedRead.message).toContain("locator.getAttribute: Nothing matches locator('#account')")
+    expect(stoppedRead.ms).toBeLessThan(9000)
   }, 60000)
 
   it('notes a list that scrolls inside the page and explains an index past the last row', async () => {
@@ -277,6 +293,13 @@ describe('agent snapshot views', () => {
       ]
     `)
     expect(scoped).toEqual(whole)
+    // A search shows the note of a list once per document.
+    const searches = await executor.execute(`
+      const first = await snapshot({ page: state.listPage, search: /Row 1/ })
+      const second = await snapshot({ page: state.listPage, search: /Row 2/ })
+      return JSON.stringify({ first: first.includes('[scrolls'), second: second.includes('[scrolls') })
+    `, { timeout: 30000 })
+    expect(JSON.parse(searches.text.replace('[return value] ', ''))).toEqual({ first: true, second: false })
     // The scroller is the wrapper above the listbox, and a plain labelled div counts as a list too.
     const scrolled = await executor.execute(`
       const down = await scrollRegion({ locator: state.listPage.getByRole('listbox'), by: 300 })

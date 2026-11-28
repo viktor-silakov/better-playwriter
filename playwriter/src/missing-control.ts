@@ -28,6 +28,27 @@ export const MISSING_CONTROL_FIRST_LOOK_MS = 2000
 export const MISSING_CONTROL_QUIET_MS = 3000
 const MISSING_CONTROL_LOOK_EVERY_MS = 1000
 const PATCHED = Symbol.for('better-playwriter.missingControlStop')
+// Calls that wait for their element. Reads are in it: a read of a missing element waits as long as a click.
+const STOPPED_METHODS = [
+  'waitFor',
+  'click',
+  'dblclick',
+  'fill',
+  'press',
+  'pressSequentially',
+  'type',
+  'hover',
+  'check',
+  'uncheck',
+  'setChecked',
+  'selectOption',
+  'focus',
+  'getAttribute',
+  'innerText',
+  'textContent',
+  'innerHTML',
+  'inputValue',
+] as const
 
 export function editDistance(a: string, b: string): number {
   let previous = Array.from({ length: b.length + 1 }, (_, index) => index)
@@ -83,7 +104,7 @@ export function nearName(asked: string, names: string[]): string | undefined {
 
 type Look = { count: number; signature: string; names: string[] }
 
-async function look(locator: Locator, role: string): Promise<Look> {
+async function look(locator: Locator, role: string | undefined): Promise<Look> {
   const count = await locator.count()
   if (count > 0) {
     return { count, signature: '', names: [] }
@@ -94,6 +115,9 @@ async function look(locator: Locator, role: string): Promise<Look> {
     const doc = (globalThis as any).document
     return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
   })
+  if (!role) {
+    return { count, signature, names: [] }
+  }
   const names = await page.getByRole(role as Parameters<Locator['getByRole']>[0]).evaluateAll((elements: any[]) => {
     return elements
       .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
@@ -113,7 +137,7 @@ function listNames(role: string, names: string[], asked: string): string {
 function stopEarly(
   locator: Locator,
   call: Promise<unknown>,
-  asked: { role: string; name: string; literal?: string },
+  asked: { role: string; name: string; literal?: string } | undefined,
   method: string,
   abort: () => void,
 ): Promise<unknown> {
@@ -126,28 +150,34 @@ function stopEarly(
   const stop = (reason: string, names: string[]) => {
     call.catch(() => {})
     abort()
+    const seconds = Math.round((Date.now() - started) / 1000)
+    if (!asked) {
+      return new Error(
+        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
+      )
+    }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${Math.round((Date.now() - started) / 1000)} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]').`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]').`,
     )
   }
   const watch = (async () => {
     await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_FIRST_LOOK_MS))
     let previous: { signature: string; near?: string; since: number } | undefined
     while (!settled) {
-      const seen = await look(locator, asked.role).catch(() => undefined)
+      const seen = await look(locator, asked?.role).catch(() => undefined)
       if (settled) {
         break
       }
       if (!seen || seen.count > 0) {
         previous = undefined
       } else {
-        const near = asked.literal ? nearName(asked.literal, seen.names) : undefined
+        const near = asked?.literal ? nearName(asked.literal, seen.names) : undefined
         // Seen twice in a row: not a control that is about to be renamed or replaced.
         if (near && previous?.near === near) {
-          throw stop(`The page has ${asked.role} "${near}", a letter or two away.`, seen.names)
+          throw stop(`The page has ${asked!.role} "${near}", a letter or two away.`, seen.names)
         }
         const since = previous && previous.signature === seen.signature ? previous.since : Date.now()
-        if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && seen.names.length > 0) {
+        if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.names.length > 0)) {
           throw stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
         }
         previous = { signature: seen.signature, near, since }
@@ -160,8 +190,9 @@ function stopEarly(
 }
 
 /**
- * Patch waitFor, click and fill of a Locator class once. Calls that end within 2 s are not touched. A
- * stopped call is aborted, so an action never runs later in the background.
+ * Patch the calls of a Locator class that wait for their element. Calls that end within 2 s are not touched.
+ * A stopped call is aborted, so an action never runs later in the background. waitFor stops only for a
+ * control found by role and name; actions and reads stop for any locator.
  */
 export function installMissingControlStop(locator: Locator, runWithSignal: RunWithSignal): void {
   const proto = Object.getPrototypeOf(locator)
@@ -169,15 +200,19 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
     return
   }
   proto[PATCHED] = true
-  for (const method of ['waitFor', 'click', 'fill'] as const) {
+  for (const method of STOPPED_METHODS) {
     const original = proto[method]
     if (typeof original !== 'function') {
       continue
     }
     proto[method] = function (this: Locator, ...args: any[]) {
-      const options = method === 'fill' ? args[1] : args[0]
-      const asked = options?.state === 'hidden' || options?.state === 'detached' ? undefined : askedControl(String(this))
-      if (!asked) {
+      if (method === 'waitFor' && (args[0]?.state === 'hidden' || args[0]?.state === 'detached')) {
+        return original.apply(this, args)
+      }
+      const asked = askedControl(String(this))
+      // A wait may be for content that comes later while the page holds still, such as a new row: only a
+      // control is not on its way then. An action or a read of anything missing from a still page cannot succeed.
+      if (!asked && method === 'waitFor') {
         return original.apply(this, args)
       }
       const own = new AbortController()

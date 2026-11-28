@@ -1205,8 +1205,20 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   // neighbours are other controls: showing them spent the output on the page chrome.
   const isTree = lines.filter((line) => /^\s*- /.test(line)).length * 2 > lines.length
   // With more matches than fit, a control is the likelier target than a description line.
+  // A line whose whole name is the search, such as textbox "To" for /To|Cc/, comes before names that only contain it.
+  const single = typeof search === 'string' ? undefined : new RegExp(search.source, search.flags.replace(/[gy]/g, ''))
+  const isWholeName = (line: string) => {
+    const name = line.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1]
+    if (name === undefined) {
+      return false
+    }
+    return single ? single.exec(name)?.[0] === name : name.toLowerCase() === needle
+  }
+  const rank = (i: number) => (isWholeName(lines[i]!) ? 0 : / @e\d+\b/.test(lines[i]!) ? 1 : 2)
+  const wholeNames = isTree ? matchIndices.filter((i) => rank(i) === 0).slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES).length : 0
   const shown = isTree
-    ? [...matchIndices.filter((i) => / @e\d+\b/.test(lines[i]!)), ...matchIndices.filter((i) => !/ @e\d+\b/.test(lines[i]!))]
+    ? [...matchIndices]
+        .sort((a, b) => rank(a) - rank(b) || a - b)
         .slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES)
         .sort((a, b) => a - b)
     : matchIndices.slice(0, SNAPSHOT_SEARCH_MAX_MATCHES)
@@ -1234,7 +1246,7 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   const total = matchIndices.length
   const header =
     total > shown.length
-      ? `${total} matches (showing ${shown.length}). Use a more specific search to see the rest.`
+      ? `${total} matches (showing ${shown.length}${wholeNames ? `, the ${wholeNames} whose whole name matches among them` : ''}). Use a more specific search to see the rest.`
       : `${total} ${total === 1 ? 'match' : 'matches'}`
   const result: string[] = [header]
   const sortedIndices = [...includedLines].sort((a, b) => a - b)
@@ -1273,6 +1285,7 @@ export class PlaywrightExecutor {
   private lastNavigationAt: WeakMap<Page, number> = new WeakMap()
   private outputEvents: OutputEvent[] = []
   private shownPageErrors = new Set<string>()
+  private shownSearchNotes = new WeakMap<Page, { generation: number; notes: Set<string> }>()
   private pageErrorOwnerShown = false
   private nextOutputEventId = 0
   private lastDeliveredOutputEventId = 0
@@ -1530,13 +1543,15 @@ export class PlaywrightExecutor {
         lines.push(`[WARNING${event.late ? ' from an earlier call' : ''}] ${event.message}`)
         continue
       }
-      // The same error of a page's own script comes back on every call: say it once in a session.
-      if (pageErrors.has(event.message) || this.shownPageErrors.has(event.message)) {
+      // The same error of a page's own script comes back on every call: say it once in a session. Ids,
+      // counters and times in it change from one throw to the next.
+      const errorKey = event.message.replace(/[0-9a-f]{8,}|\d+/gi, '#')
+      if (pageErrors.has(errorKey) || this.shownPageErrors.has(errorKey)) {
         continue
       }
-      pageErrors.add(event.message)
+      pageErrors.add(errorKey)
       if (this.shownPageErrors.size < 500) {
-        this.shownPageErrors.add(event.message)
+        this.shownPageErrors.add(errorKey)
       }
       if (pageErrors.size > MAX_PAGE_ERRORS_PER_CALL) {
         hiddenPageErrors += 1
@@ -1779,6 +1794,23 @@ export class PlaywrightExecutor {
       })
       .catch(() => {})
     return note
+  }
+
+  /** A search shows the note of a scrolling list once per document: later searches are about something else. */
+  private firstSearchNote(page: Page, note: string): boolean {
+    const generation = this.pageDocumentGenerations.get(page) || 0
+    let shown = this.shownSearchNotes.get(page)
+    if (!shown || shown.generation !== generation) {
+      shown = { generation, notes: new Set() }
+      this.shownSearchNotes.set(page, shown)
+    }
+    // The counts change as the list scrolls: the same list is the same note.
+    const key = note.replace(/\d+/g, '#')
+    if (shown.notes.has(key)) {
+      return false
+    }
+    shown.notes.add(key)
+    return true
   }
 
   private invalidateSnapshotState(page: Page) {
@@ -2589,6 +2621,9 @@ export class PlaywrightExecutor {
                 )
               )
                 .filter(Boolean)
+                .join('\n')
+                .split('\n')
+                .filter((note) => !search || !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note))
                 .join('\n')
             : ''
         const withPageUrl = (body: string, { condense = false }: { condense?: boolean } = {}) => {
@@ -3540,7 +3575,7 @@ export class PlaywrightExecutor {
           return `\n\n[HINT: Nothing matched this locator.${attributeMiss} Read the values from one element with getAttribute(), or act on a ref from a snapshot.]`
         }
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for /.test(message)) {
-          return '\n\n[HINT: Nothing matched this locator. A list that scrolls inside the page drops the rows that leave the view and redraws the rest: bring the row back with scrollRegion({ locator, by }), or take a snapshot to see what is there now.]'
+          return '\n\n[HINT: Nothing matched this locator. Take a snapshot to see what is there now. If the target is a row of a list that scrolls inside the page, bring it back with scrollRegion({ locator, by }).]'
         }
         if (isTimeoutError) return ''
         if (NAVIGATION_RACE_ERROR.test(message)) {

@@ -549,3 +549,13 @@ describe('search without a match', () => {
     expect(searchSnapshot({ snapshot: snapshot.join('\n'), search: 'archive' })).toBe('No matches found')
   })
 })
+
+describe('search with many matches', () => {
+  it('shows lines whose whole name matches first', () => {
+    const filler = Array.from({ length: 40 }, (_, i) => `  - button "Total ${i}" @e${i + 10}`)
+    const snapshot = ['- main:', ...filler, '  - textbox "To" @e1', '  - textbox "Subject" @e2'].join('\n')
+    const result = searchSnapshot({ snapshot, search: /To|Subject/i })
+    expect(result).toContain('textbox "To" @e1')
+    expect(result).toContain('textbox "Subject" @e2')
+  })
+})

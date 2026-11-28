@@ -40,32 +40,35 @@ Use the ref with the page that returned it. A surviving DOM node keeps its ref w
 
 Plain text of one region: `await locator.innerText()`.
 
-**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing. Read the whole pane, not one element in it: some rows open in another layout. If "the first 10" are not all in the page, collect the ids with the next recipe first, then scroll the list back to the top.
+**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing. Read the whole pane, not one element in it: some rows open in another layout. For the body without the header, read the `document` or `article` inside the pane. For "the first 10", open rows in screen order and scroll down when the page has no more. The first row has nothing to compare with: open it again if its text is much shorter than the rest.
 
 ```js
 const list = state.page.getByRole('listbox').first()
 const pane = state.page.getByRole('main')
-const ids = await list.locator('[data-id]').evaluateAll((rows) =>
-  rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((row) => row.dataset.id))
+const opened = new Set()
 const sizes = []
-for (const id of ids.slice(0, 10)) {
-  const before = await pane.innerText()
-  const row = list.locator(`[data-id="${id}"]`)
-  for (let i = 0; i < 20 && !(await row.count()); i++) await scrollRegion({ locator: list, by: 600 }) // a row below the view is not in the page yet
-  await row.click()
-  let text = before
-  for (let i = 0, same = 0; i < 60 && same < 4; i++) { // unchanged for a second: a loading state can hold for half of one
-    await state.page.waitForTimeout(250)
-    const now = await pane.innerText()
-    same = now.trim() && now !== before && now === text ? same + 1 : 0
-    text = now
+for (let round = 0; round < 20 && sizes.length < 10; round++) {
+  const ids = await list.locator('[data-id]').evaluateAll((rows) =>
+    rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((row) => row.dataset.id))
+  for (const id of ids.filter((id) => !opened.has(id)).slice(0, 10 - sizes.length)) {
+    opened.add(id)
+    const before = await pane.innerText()
+    await list.locator(`[data-id="${id}"]`).click()
+    let text = before
+    for (let i = 0, same = 0; i < 60 && same < 4; i++) { // unchanged for a second: a loading state can hold for half of one
+      await state.page.waitForTimeout(250)
+      const now = await pane.innerText()
+      same = now.trim() && now !== before && now === text ? same + 1 : 0
+      text = now
+    }
+    // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.
+    for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes); i++) {
+      await state.page.waitForTimeout(250)
+      text = await pane.innerText()
+    }
+    sizes.push(text.length)
   }
-  // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.
-  for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes); i++) {
-    await state.page.waitForTimeout(250)
-    text = await pane.innerText()
-  }
-  sizes.push(text.length)
+  if (sizes.length < 10) await scrollRegion({ locator: list, by: 600 })
 }
 return sizes
 ```
@@ -78,7 +81,7 @@ const list = state.page.getByLabel('History', { exact: true }).first() // the li
 for (let round = 0; round < 30 && state.rows.size < 100; round++) {
   const seen = await list.locator('[data-id]').evaluateAll((rows) => rows.map((row) => [row.dataset.id, row.innerText]))
   const before = state.rows.size
-  seen.forEach(([id, text]) => state.rows.set(id, text))
+  seen.forEach(([id, text]) => text.length >= (state.rows.get(id)?.length ?? 0) && state.rows.set(id, text)) // a row seen half drawn comes back
   const moved = await scrollRegion({ locator: list, by: -1500 }) // negative is up; or { ref: '@e12', page, by }
   await state.page.waitForTimeout(600)
   if (!moved.scrolled && state.rows.size === before) break
@@ -87,7 +90,6 @@ return state.rows.size
 ```
 
 `scrollRegion` scrolls the element that really scrolls at, inside or above the locator and returns `{ scrolled, top, height, viewHeight, atStart, atEnd }`. The note names the row attribute when most rows have one; otherwise find it with one `getCleanHTML` of a single row. Rows can sit in the page in another order than on screen and are reused as the list scrolls: track a row by its attribute, not by `nth()`, and sort by `getBoundingClientRect().top` for "the first 10".
-
 **getCleanHTML** - get cleaned HTML from a locator or page, with search and diffing:
 
 ```js
