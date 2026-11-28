@@ -442,6 +442,24 @@ export function describeThrownObject(exception: Protocol.Runtime.RemoteObject | 
   return `${exception.description ?? 'Object'} { ${properties.join(', ')} }`
 }
 
+const UNCAUGHT_PREFIX = /^Uncaught (?:\(in promise\) )?/
+
+/**
+ * Playwright reads an exception as "Name: message", split at the first colon, and drops the character after
+ * it. When that character was not a space the message lost its first letter: a promise rejected with
+ * "Helper:create failed" showed "reate failed". The stack still starts with the whole text.
+ */
+export function restoreCutMessage(error: { name: string; message: string; stack?: string }): string | undefined {
+  if (!error.stack) {
+    return undefined
+  }
+  const lines = error.stack.split('\n')
+  const end = lines.findIndex((line) => line.startsWith('    at'))
+  const head = (end === -1 ? lines : lines.slice(0, end)).join('\n')
+  const cut = head.startsWith(`${error.name}:`) && head[error.name.length + 1] !== ' ' && head.slice(error.name.length + 2) === error.message
+  return cut ? head.replace(UNCAUGHT_PREFIX, '') : undefined
+}
+
 /** How long a page error that may be a thrown plain object waits for Chrome's preview of that object. */
 const THROWN_OBJECT_PREVIEW_WAIT_MS = 50
 
@@ -746,7 +764,7 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
     const carriers = new Map<string, number>()
     for (const row of sample) {
       const own = new Set<string>()
-      for (const element of [row, ...[...row.querySelectorAll('*')].slice(0, 60)] as any[]) {
+      for (const element of [row, ...[...row.querySelectorAll('*')].slice(0, 200)] as any[]) {
         for (const attribute of element.attributes as Iterable<any>) {
           const isKey = attribute.name === 'id' || attribute.name.startsWith('data-')
           if (!isKey || !attribute.value || attribute.value.length > 80 || own.has(attribute.name)) {
@@ -758,12 +776,17 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
         }
       }
     }
-    const idLike = (name: string) => (/(?:^|-)(?:id|key|mid|uid)$/i.test(name) ? 1 : 0)
+    // A data attribute named like an id comes from the page's own data and survives a redraw; a plain id is
+    // often made up by the framework on each render. Prefer it when it covers nearly as many rows.
+    const rank = (name: string) => (name.startsWith('data-') && /(?:^|-)(?:id|key|mid|uid)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
+    const candidates = [...values]
+      .map(([name, seen]) => ({ name, seen: seen.size, carried: carriers.get(name) ?? 0 }))
+      .filter(({ seen, carried }) => carried >= 3 && carried >= sample.length * 0.4 && seen >= carried - 1)
+    const most = Math.max(0, ...candidates.map(({ carried }) => carried))
     const key =
-      [...values]
-        .map(([name, seen]) => ({ name, seen: seen.size, carried: carriers.get(name) ?? 0 }))
-        .filter(({ seen, carried }) => carried >= 3 && carried >= sample.length * 0.4 && seen >= carried - 1)
-        .sort((a, b) => b.carried - a.carried || idLike(b.name) - idLike(a.name))[0]?.name ?? ''
+      candidates
+        .filter(({ carried }) => carried >= most * 0.8)
+        .sort((a, b) => rank(a.name) - rank(b.name) || b.carried - a.carried)[0]?.name ?? ''
     const selector = key ? `[${view.CSS.escape(key)}]` : ''
     const keyed = selector ? rows.filter((row) => row.matches(selector) || row.querySelector(selector)).length : 0
     return { key, keyed }
@@ -796,12 +819,18 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
     }
     let rowElements: any[] = [...scroller.querySelectorAll(rowSelector)]
     if (rowElements.length < 2) {
-      // Rows without a role: the children of the first element under the scroller that has several.
+      // Rows without a role: the children of the first element under the scroller that has several. A list
+      // that keeps only some rows in the page pads them with empty spacers: look past those.
+      const isSpacer = (element: any) => element.children.length === 0 && !element.textContent?.trim()
       let holder = scroller
-      for (let level = 0; level < 6 && holder.children.length === 1; level++) {
-        holder = holder.children[0]
+      for (let level = 0; level < 8; level++) {
+        const filled = [...holder.children].filter((child: any) => !isSpacer(child))
+        if (filled.length !== 1) {
+          break
+        }
+        holder = filled[0]
       }
-      rowElements = [...holder.children]
+      rowElements = [...holder.children].filter((child: any) => !isSpacer(child))
     }
     if (rowElements.length < 2) {
       continue
@@ -1782,15 +1811,16 @@ export class PlaywrightExecutor {
     const thrownStrings: string[] = []
     const takeThrownString = (error: Error) => {
       const index = thrownStrings.findIndex((text) => text.startsWith(`${error.name}:`) && text.endsWith(error.message))
-      return index === -1 ? undefined : thrownStrings.splice(index, 1)[0]
+      return index === -1 ? undefined : thrownStrings.splice(index, 1)[0].replace(UNCAUGHT_PREFIX, '')
     }
-    const takeThrown = (error: Error) => takeThrownObject(error.message) ?? takeThrownString(error)
+    const takeThrown = (error: Error) => takeThrownObject(error.message) ?? takeThrownString(error) ?? restoreCutMessage(error)
     let previewsArrive = false
     getCDPSessionForPage({ page })
       .then((cdp) => {
         cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
-          if (exceptionDetails.exception?.type === 'string') {
-            thrownStrings.push(String(exceptionDetails.exception.value))
+          // A promise rejected with a string can arrive with no exception object, only its text.
+          if (exceptionDetails.exception?.type === 'string' || !exceptionDetails.exception) {
+            thrownStrings.push(exceptionDetails.exception ? String(exceptionDetails.exception.value) : exceptionDetails.text)
             if (thrownStrings.length > 20) {
               thrownStrings.shift()
             }

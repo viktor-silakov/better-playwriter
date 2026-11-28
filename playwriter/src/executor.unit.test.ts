@@ -13,6 +13,7 @@ import {
   shortenUrlForOutput,
   describeActionCap,
   navigationTimeoutFor,
+  restoreCutMessage,
 } from './executor.js'
 import { trimStackForAgent } from './process-guard.js'
 
@@ -26,6 +27,17 @@ describe('a snapshot over its budget keeps the main region', () => {
     const count = (text: string) => out.split('\n').filter((line) => line.includes(text)).length
     expect(count('Content row')).toBeGreaterThan(count('Section number'))
     expect(count('Section number')).toBeGreaterThan(3)
+  })
+})
+
+describe('restoreCutMessage', () => {
+  it('takes the whole text from the stack when the split at the first colon cut a letter', () => {
+    const stack = 'Uncaught (in promise) Helper:create failed! id is not defined\n    at run (app.js:1:2)'
+    expect(restoreCutMessage({ name: 'Uncaught (in promise) Helper', message: 'reate failed! id is not defined', stack })).toBe('Helper:create failed! id is not defined')
+  })
+  it('leaves a regular error alone', () => {
+    expect(restoreCutMessage({ name: 'TypeError', message: 'x is not a function', stack: 'TypeError: x is not a function\n    at run (app.js:1:2)' })).toBeUndefined()
+    expect(restoreCutMessage({ name: 'Error', message: 'plain', stack: '' })).toBeUndefined()
   })
 })
 
