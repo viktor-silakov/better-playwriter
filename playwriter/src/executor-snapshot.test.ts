@@ -443,6 +443,24 @@ describe('agent snapshot views', () => {
     expect(JSON.parse(result.text.replace('[return value] ', ''))).toEqual({ first: true, second: true })
   }, 60000)
 
+  it('an early stop lists the names and points to the snapshot ref getByRole cannot see', async () => {
+    const result = await executor.execute(`
+      state.refPage = await context.newPage()
+      await state.refPage.setContent('<button>New</button><div contenteditable aria-label="To"></div><input aria-label="Subject">')
+      await snapshot({ page: state.refPage, showDiffSinceLastCall: false })
+      return 'ok'
+    `, { timeout: 30000 })
+    expect(result.isError).toBe(false)
+    const guessed = await executor.execute(`await state.refPage.getByRole('button', { name: /^New mail/ }).click({ timeout: 20000 })`, { timeout: 30000 })
+    expect(guessed.text).toContain('No button named /^New mail/')
+    expect(guessed.text).toContain('"New"')
+    expect(guessed.text).not.toContain('stopped: missing control')
+    const field = await executor.execute(`await state.refPage.getByRole('textbox', { name: /^To/ }).click({ timeout: 20000 })`, { timeout: 30000 })
+    expect(field.text).toContain('No textbox named /^To/')
+    expect(field.text).toMatch(/Your last snapshot has textbox "To" @e\d+: Playwright gives that element another role, so use the ref\./)
+    await executor.execute('await state.refPage.close()')
+  }, 90000)
+
   it('stops a missing control inside an iframe early and lists the names of that frame', async () => {
     const result = await executor.execute(`
       const framePage = await context.newPage()

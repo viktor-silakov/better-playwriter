@@ -204,10 +204,15 @@ function stopEarly(
     () => (settled = true),
   )
   const started = Date.now()
+  // The names first, then the abort: an aborted call rejects at once and would win the race with its bare
+  // "stopped" message before this explanation is ready.
   const stop = async (reason: string, seenNames: string[]) => {
+    const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
+    if (settled) {
+      return undefined
+    }
     call.catch(() => {})
     abort()
-    const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
     const seconds = Math.round((Date.now() - started) / 1000)
     if (!asked) {
       return new Error(
@@ -215,7 +220,7 @@ function stopEarly(
       )
     }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]').`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
     )
   }
   const watch = (async () => {
@@ -232,11 +237,15 @@ function stopEarly(
         const near = asked?.literal ? nearName(asked.literal, seen.names) : undefined
         // Seen twice in a row: not a control that is about to be renamed or replaced.
         if (near && previous?.near === near) {
-          throw await stop(`The page has ${asked!.role} "${near}", a letter or two away.`, seen.names)
+          const error = await stop(`The page has ${asked!.role} "${near}", a letter or two away.`, seen.names)
+          if (!error) break
+          throw error
         }
         const since = previous && previous.signature === seen.signature ? previous.since : Date.now()
         if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.roleCount > 0)) {
-          throw await stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
+          const error = await stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
+          if (!error) break
+          throw error
         }
         previous = { signature: seen.signature, near, since }
       }

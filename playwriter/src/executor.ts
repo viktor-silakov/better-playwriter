@@ -4067,6 +4067,13 @@ export class PlaywrightExecutor {
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for .*\.nth\([1-9]\d*\)/.test(message)) {
           return '\n\n[HINT: The locator ends with an index. Fewer elements may match than the index needs: check count() first. A long list often keeps only the rows near the viewport in the page; load more with scrollRegion({ locator, by }).]'
         }
+        // An early stop already lists the names the page has: add the ref of a snapshot line getByRole misses.
+        if (/^locator\.\w+: No [a-z]+ named /m.test(message)) {
+          const fromSnapshot = this.describeSnapshotRole(message)
+          if (fromSnapshot) {
+            return `\n\n[HINT:${fromSnapshot}]`
+          }
+        }
         // Only when the role is the last step: a row looked up inside a list found by role is another case.
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for .*getByRole\((?:(?!\)\.(?:locator|getBy)).)*$/m.test(message)) {
           return `\n\n[HINT: No element matched this role and name.${liveRole || this.describeSnapshotRole(message)} If it came from a snapshot, act on its ref instead: elementForRef({ ref, page }). A line without a ref can be found by its name: page.getByLabel(name, { exact: true }). Chrome and Playwright can name the role differently.]`
