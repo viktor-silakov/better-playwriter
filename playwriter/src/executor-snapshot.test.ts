@@ -322,9 +322,42 @@ describe('agent snapshot views', () => {
     expect(result.isError).toBe(false)
     const read = JSON.parse(result.text.replace('[return value] ', ''))
     expect(read.map((row: { id: string }) => row.id)).toEqual(['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9'])
-    expect(read.every((row: { fresh: boolean }) => row.fresh)).toBe(true)
+    expect(read.every((row: { fresh: boolean; from: string }) => row.fresh && row.from === 'body')).toBe(true)
     expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Same', 'Same', 'Body 5', 'Body 6', 'Body 7', 'Body 8', 'Body 9'])
   }, 90000)
+
+  it('marks the current item of a set', async () => {
+    const result = await executor.execute(`
+      const navPage = await context.newPage()
+      await navPage.setContent('<nav aria-label="Folders"><a href="#a" aria-current="page">Inbox</a><a href="#b" aria-current="false">Sent</a></nav>')
+      const text = await snapshot({ page: navPage, showDiffSinceLastCall: false })
+      await navPage.close()
+      return text
+    `, { timeout: 30000 })
+    expect(result.text).toMatch(/link "Inbox" \[current\]/)
+    expect(result.text).not.toMatch(/link "Sent" \[current\]/)
+  }, 60000)
+
+  it('says when a navigation ends on another host', async () => {
+    const server = await createSimpleServer({
+      routes: {
+        '/start': "<script>location.href = location.href.replace('127.0.0.1', 'localhost').replace('/start', '/landing')</script>",
+        '/landing': '<h1>Landing</h1>',
+      },
+    })
+    try {
+      const result = await executor.execute(`
+        state.hostPage = await context.newPage()
+        await state.hostPage.goto('${server.baseUrl}/start', { waitUntil: 'domcontentloaded' })
+        await state.hostPage.waitForURL(/landing/)
+        return 'ok'
+      `, { timeout: 30000 })
+      expect(result.text).toMatch(/Navigation to 127\.0\.0\.1:\d+ ended on localhost:\d+\./)
+      await executor.execute('await state.hostPage.close()')
+    } finally {
+      await server.close()
+    }
+  }, 60000)
 
   it('takes a Locator passed as the page as the scope', async () => {
     const result = await executor.execute(`

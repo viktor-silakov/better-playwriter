@@ -35,7 +35,7 @@ For an unfamiliar page, get a short accessibility snapshot. Act on a returned re
 return await snapshot({ page: state.page })
 ```
 
-To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills, use `state.rows = await openEachRow({ list, key: 'data-id', count: 10 })`; it returns `[{ id, row, text }]`.
+To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills, use `state.rows = await openEachRow({ list, key: 'data-id', count: 10 })`; it returns `[{ id, row, text, fresh }]`, and `fresh: true` means the pane changed after the click, so the text is not left over from the row before.
 
 When you already know the unique control and expected outcome, combine the action and verification in the same execute. Return just the result:
 

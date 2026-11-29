@@ -881,7 +881,8 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
       const name = list.name ? ` "${list.name}"` : ''
       const count = list.total > list.rows ? `${list.rows} of about ${list.total} rows` : `${list.rows} rows`
       // The start of the name: a list often appends its state ("3 selected") to it.
-      const start = list.name.slice(0, 24).replace(/\s+\S*$/, (tail) => (list.name.length > 24 ? '' : tail)).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+      // Its first two words: the rest often says what is selected and changes after a click.
+      const start = list.name.split(/\s+/).slice(0, 2).join(' ').slice(0, 24).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
       const locator = !list.name
         ? 'a row of it'
         : LOCATABLE_REGION_ROLES.has(list.role)
@@ -1305,6 +1306,8 @@ export class PlaywrightExecutor {
   private pagesWithListeners = new WeakSet<Page>()
   /** Pages whose main frame navigated during the running execute script; null outside of one. */
   private navigatedPages: Set<Page> | null = null
+  /** The host each page was first sent to in this execute, to say when it ended on another one. */
+  private navigationStartHosts: Map<Page, string> | null = null
   private suppressPageCloseWarnings = false
   private operationTail: Promise<void> = Promise.resolve()
   /** Queued or running operations. Used with lastActivityAt for idle cleanup. */
@@ -1636,6 +1639,15 @@ export class PlaywrightExecutor {
         this.invalidateSnapshotState(page)
         this.navigatedPages?.add(page)
       }
+    })
+    page.on('request', (request) => {
+      const starts = this.navigationStartHosts
+      if (!starts || starts.has(page) || !request.isNavigationRequest() || request.frame() !== page.mainFrame() || request.redirectedFrom()) {
+        return
+      }
+      try {
+        starts.set(page, new URL(request.url()).host)
+      } catch {}
     })
     page.on('framedetached', (frame) => {
       const references = this.snapshotReferences.get(page)
@@ -3297,12 +3309,12 @@ export class PlaywrightExecutor {
           return text !== before
         }
         let pane = options.pane
-        const readBody = async () => {
+        const readBody = async (): Promise<{ text: string; from: 'body' | 'pane' }> => {
           const body = pane!.locator('[role=document], article').first()
-          return ((await body.count()) ? await body.innerText() : await pane!.innerText()).trim()
+          return (await body.count()) ? { text: (await body.innerText()).trim(), from: 'body' } : { text: (await pane!.innerText()).trim(), from: 'pane' }
         }
         await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
-        const results: Array<{ id: string; row: string; text: string; fresh: boolean }> = []
+        const results: Array<{ id: string; row: string; text: string; from: 'body' | 'pane'; fresh: boolean }> = []
         const opened = new Set<string>()
         let step = 300
         for (let round = 0; round < 60 && results.length < count; round++) {
@@ -3356,7 +3368,7 @@ export class PlaywrightExecutor {
               // Found again for each row: a pane can replace its body element on each click.
               pane = landmarks.nth(best)
             }
-            results.push({ id, row: rowText, text: await readBody(), fresh })
+            results.push({ id, row: rowText, ...(await readBody()), fresh })
           }
           if (results.length >= count || redrawn) {
             continue
@@ -3542,6 +3554,7 @@ export class PlaywrightExecutor {
 
       scriptStartedAt = Date.now()
       this.navigatedPages = new Set()
+      this.navigationStartHosts = new Map()
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
         let onCallerAbort: (() => void) | undefined
@@ -3604,6 +3617,7 @@ export class PlaywrightExecutor {
       }
 
       await this.reportBotChallenges({ pages: this.navigatedPages, deadline: challengeDeadline(), signal })
+      this.reportHostChanges()
 
       const responseText = boundExecuteOutput({
         before: this.flushOutputForScope(outputScope) + formatConsoleLogs({ logs: consoleLogs }),
@@ -3736,6 +3750,7 @@ export class PlaywrightExecutor {
       }
     } finally {
       this.navigatedPages = null
+      this.navigationStartHosts = null
     }
   }
 
@@ -3768,6 +3783,19 @@ export class PlaywrightExecutor {
       }
     }
     return undefined
+  }
+
+  /** A navigation that ends on another host was usually sent to a sign-in or start page. */
+  private reportHostChanges() {
+    for (const [page, start] of this.navigationStartHosts ?? []) {
+      let final = ''
+      try {
+        final = new URL(page.url()).host
+      } catch {}
+      if (final && start && final !== start && !page.isClosed()) {
+        this.enqueueWarning(`Navigation to ${start} ended on ${final}.`)
+      }
+    }
   }
 
   private async reportBotChallenges({

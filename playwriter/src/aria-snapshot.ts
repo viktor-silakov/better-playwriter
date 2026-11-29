@@ -418,6 +418,13 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
   return parts.length > 0 ? parts.join(' ') : undefined
 }
 
+/** aria-current (the open item of a set) is not among Chrome's accessibility properties: read it from the DOM. */
+function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined): string | undefined {
+  const current = dom?.attributes.get('aria-current')
+  if (!current || current === 'false') return state
+  return state ? `${state} [current]` : '[current]'
+}
+
 export type SnapshotLine = {
   text: string
   ref?: string
@@ -682,7 +689,7 @@ export function filterInteractiveSnapshotTree(options: {
   const nodeEntry: SnapshotNode = {
     role: isSignal && !includeInteractive && !SIGNAL_ROLES.has(role) ? 'status' : role,
     name: nameToUse,
-    state: options.node.state,
+    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined),
     baseLocator,
     ref: ref ?? undefined,
     backendNodeId: options.node.backendNodeId,
@@ -792,7 +799,7 @@ export function filterFullSnapshotTree(options: {
   const nodeEntry: SnapshotNode = {
     role: options.preserveSignals && options.node.live && !includeInteractive && !SIGNAL_ROLES.has(role) ? 'status' : role,
     name: nameToUse,
-    state: options.node.state,
+    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined),
     baseLocator,
     ref: ref ?? undefined,
     backendNodeId: options.node.backendNodeId,

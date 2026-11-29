@@ -13,14 +13,19 @@ export function skillSection(markdown: string, words: string): { text: string; f
   const lines = markdown.split('\n')
   const wanted = words.trim().toLowerCase()
   const titles: string[] = []
+  const parts: Array<{ title: string; text: string }> = []
   for (let start = 0; start < lines.length; start++) {
     const title = partTitle(lines[start]!)
     if (!title) continue
-    titles.push(title)
-    if (!title.toLowerCase().includes(wanted)) continue
     let end = start + 1
     while (end < lines.length && !partTitle(lines[end]!)) end++
-    return { text: lines.slice(start, end).join('\n').trim() + '\n', found: true }
+    titles.push(title)
+    parts.push({ title, text: lines.slice(start, end).join('\n').trim() + '\n' })
+  }
+  // A title first; then a part that mentions the words, such as the name of a helper it shows.
+  const part = parts.find(({ title }) => title.toLowerCase().includes(wanted)) ?? parts.find(({ text }) => text.toLowerCase().includes(wanted))
+  if (part) {
+    return { text: part.text, found: true }
   }
   return { text: `No part titled "${words}". Parts: ${titles.map((title) => `"${title.replace(/[.:]$/, '')}"`).join(', ')}\n`, found: false }
 }
