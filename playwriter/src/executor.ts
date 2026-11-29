@@ -2519,6 +2519,11 @@ export class PlaywrightExecutor {
         /** Right after a navigation, wait up to 3 s for the page to stop loading. Default true. */
         waitForLoad?: boolean
       } = {}) => {
+        // A Locator passed as the page is the scope the caller meant.
+        const given = options.page as unknown as Locator | undefined
+        if (given && typeof (given as any).mainFrame !== 'function' && typeof given.count === 'function' && !options.locator) {
+          options = { ...options, page: undefined, locator: given }
+        }
         const usesLegacyView = options.interactiveOnly !== undefined || options.format === 'raw'
         const {
           page: targetPage,

@@ -40,7 +40,7 @@ Use the ref with the page that returned it. A surviving DOM node keeps its ref w
 
 Plain text of one region: `await locator.innerText()`.
 
-**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing. Read the whole pane, not one element in it: some rows open in another layout. For the body without the header, read the `document` or `article` inside the pane. For "the first 10", open rows in screen order and scroll down when the page has no more. The first row has nothing to compare with: open it again if its text is much shorter than the rest.
+**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing; two rows can hold the same text, so a row that says `aria-selected="true"` counts as changed. Read the whole pane, not one element in it: some rows open in another layout. For the body without the header, read the `document` or `article` inside the pane. For "the first 10", open rows in screen order and scroll down when the page has no more. The first row has nothing to compare with: open it again if its text is much shorter than the rest.
 
 ```js
 const list = state.page.getByRole('listbox').first()
@@ -53,12 +53,14 @@ for (let round = 0; round < 20 && sizes.length < 10; round++) {
   for (const id of ids.filter((id) => !opened.has(id)).slice(0, 10 - sizes.length)) {
     opened.add(id)
     const before = await pane.innerText()
-    await list.locator(`[data-id="${id}"]`).click()
+    const row = list.locator(`[data-id="${id}"]`)
+    await row.click()
     let text = before
     for (let i = 0, same = 0; i < 60 && same < 4; i++) { // unchanged for a second: a loading state can hold for half of one
       await state.page.waitForTimeout(250)
       const now = await pane.innerText()
-      same = now.trim() && now !== before && now === text ? same + 1 : 0
+      const changed = now !== before || (i >= 4 && (await row.getAttribute('aria-selected')) === 'true')
+      same = now.trim() && changed && now === text ? same + 1 : 0
       text = now
     }
     // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.

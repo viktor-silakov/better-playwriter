@@ -292,6 +292,19 @@ describe('agent snapshot views', () => {
     expect(result.text).not.toMatch(/"Empty" \[value/)
   }, 60000)
 
+  it('takes a Locator passed as the page as the scope', async () => {
+    const result = await executor.execute(`
+      const scopePage = await context.newPage()
+      await scopePage.setContent('<nav><button>Outside</button></nav><form aria-label="Lookup"><button>Inside</button></form>')
+      const text = await snapshot({ page: scopePage.getByRole('form'), showDiffSinceLastCall: false })
+      await scopePage.close()
+      return text
+    `, { timeout: 30000 })
+    expect(result.isError).toBe(false)
+    expect(result.text).toContain('Inside')
+    expect(result.text).not.toContain('Outside')
+  }, 60000)
+
   it('says when every row of a scrolling list has the same aria-posinset', async () => {
     const result = await executor.execute(`
       const listPage = await context.newPage()
