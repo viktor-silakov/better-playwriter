@@ -457,7 +457,8 @@ describe('agent snapshot views', () => {
     expect(guessed.text).not.toContain('stopped: missing control')
     const field = await executor.execute(`await state.refPage.getByRole('textbox', { name: /^To/ }).click({ timeout: 20000 })`, { timeout: 30000 })
     expect(field.text).toContain('No textbox named /^To/')
-    expect(field.text).toMatch(/Your last snapshot has textbox "To" @e\d+: Playwright gives that element another role, so use the ref\./)
+    // Other tests of this file leave pages with a "To" field in state: their refs may be listed too.
+    expect(field.text).toMatch(/Your last snapshot has textbox "To" @e\d+.*: Playwright gives that element another role, so use the ref\./)
     await executor.execute('await state.refPage.close()')
   }, 90000)
 
