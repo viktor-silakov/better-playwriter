@@ -61,7 +61,16 @@ export async function getCleanHTML(options: GetCleanHTMLOptions): Promise<string
     rawHtml = await locator.content()
   } else {
     page = locator.page()
-    rawHtml = await locator.innerHTML()
+    // The element itself too: its own attributes, such as a row's id, are often what the caller wants.
+    // Not the attributes that hide it: the caller asked for this element, hidden or not.
+    rawHtml = await locator.evaluate((element: any) => {
+      const tag = element.localName
+      const attributes = [...element.attributes]
+        .filter((attribute: any) => !['aria-hidden', 'hidden', 'inert'].includes(attribute.name))
+        .map((attribute: any) => ` ${attribute.name}="${attribute.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`)
+        .join('')
+      return `<${tag}${attributes}>${element.innerHTML}</${tag}>`
+    })
   }
 
   // Clean the HTML using formatHtmlForPrompt

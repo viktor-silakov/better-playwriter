@@ -292,6 +292,18 @@ describe('agent snapshot views', () => {
     expect(result.text).not.toMatch(/"Empty" \[value/)
   }, 60000)
 
+  it('getCleanHTML of a locator keeps the element\'s own attributes', async () => {
+    const result = await executor.execute(`
+      const rowPage = await context.newPage()
+      await rowPage.setContent('<div role="listbox"><div role="option" data-key="k-1"><span>First</span></div></div>')
+      const html = await getCleanHTML({ locator: rowPage.getByRole('option'), showDiffSinceLastCall: false })
+      await rowPage.close()
+      return html
+    `, { timeout: 30000 })
+    expect(result.text).toContain('data-key="k-1"')
+    expect(result.text).toContain('First')
+  }, 60000)
+
   it('takes a Locator passed as the page as the scope', async () => {
     const result = await executor.execute(`
       const scopePage = await context.newPage()
