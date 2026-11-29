@@ -758,7 +758,7 @@ export async function describeDraggables(page: Page): Promise<string> {
   })) as { count: number; texts: string[] }
   if (!found.count) return ''
   const texts = found.texts.filter(Boolean)
-  return `[${found.count} draggable element${found.count > 1 ? 's' : ''} without a role ${found.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${found.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target).]`
+  return `[${found.count} draggable element${found.count > 1 ? 's' : ''} without a role ${found.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${found.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target), and if that changes nothing, with page.mouse.down() and mouse.move(x, y, { steps: 10 }) to the target, then mouse.up().]`
 }
 
 export async function describeChildFrames(page: Page): Promise<string> {
@@ -1032,7 +1032,9 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         .map((element: any) => clean(element.innerText, 100))
         .filter((text: string) => text.length > 1)
         .slice(0, 6)
+      // :user-invalid only with a value: a form that resets after a submit leaves required fields empty and "invalid".
       const invalid = [...doc.querySelectorAll('[aria-invalid="true"], :user-invalid')]
+        .filter((field: any) => field.getAttribute('aria-invalid') === 'true' || String(field.value ?? '') !== '')
         .map((field: any) => clean(field.getAttribute('aria-label') || field.labels?.[0]?.innerText || field.getAttribute('placeholder') || field.getAttribute('name') || field.id, 40) || 'a field')
         .slice(0, 6)
       // Anything the page adds, removes, rewrites, ticks or fills changes this.
@@ -1522,6 +1524,16 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   for (const idx of shown) {
     if (isTree) {
       includedLines.add(idx)
+      // A matched cell comes with the rest of its row: a label cell's value is the next cell.
+      if (/^\s*- (?:cell|gridcell|rowheader)\b/.test(lines[idx]!)) {
+        const cellIndent = lines[idx]!.search(/\S/)
+        let row = idx - 1
+        while (row >= 0 && lines[row]!.search(/\S/) >= cellIndent) row--
+        if (row >= 0 && /^\s*- row\b/.test(lines[row]!)) {
+          const rowIndent = lines[row]!.search(/\S/)
+          for (let i = row + 1; i < lines.length && lines[i]!.search(/\S/) > rowIndent; i++) includedLines.add(i)
+        }
+      }
       // A label in its own text line ("Total Paid", "Confirmation #") has its value in the next one: show it.
       const next = lines[idx + 1]
       if (/^\s*- text: /.test(lines[idx]!) && next !== undefined && /^\s*- text: /.test(next) && next.search(/\S/) === lines[idx]!.search(/\S/)) {
@@ -1614,20 +1626,32 @@ export class PlaywrightExecutor {
   private actionStates: Map<Page, PageActionState | undefined> | null = null
   /** Trusted input events each page had seen when this execute first clicked or typed in it. */
   private inputChecks: Map<Page, { base: number; at: number; done?: boolean; reported?: boolean } | undefined> | null = null
+  /** Pages this execute dragged or pressed the mouse in by hand: checked for input that stopped coming through. */
+  private mousePages: Set<Page> | null = null
   /** Fields this execute filled, checked again when it ends. */
-  private filledFields: Array<{ page: Page; locator: Locator; text: string }> | null = null
+  private filledFields: Array<{ page: Page; locator: Locator; text: string; url: string; at: number }> | null = null
+  /** When this execute last clicked in each page. */
+  private lastClickAt = new WeakMap<Page, number>()
   /** Pages this execute clicked in: a click that changed nothing is worth a line. */
   private clickedPages: Set<Page> | null = null
 
   private fixedWaitHintShown = false
 
   private onAgentAction = async (page: Page, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> => {
+    if (method === 'typingIgnored') {
+      this.enqueueWarning(`keyboard typing into the focused field (${String(args?.[0]).slice(0, 60)}) left its value unchanged: the field ignores typed keys (often a date picker or a masked input). Try locator.fill(), or pick the value in the widget's popup.`)
+      return
+    }
+    if (method === 'rawMouse') {
+      this.mousePages?.add(page)
+      return
+    }
     if (method === 'emptyRead') {
       this.enqueueWarning(`${String(args?.[0]).slice(0, 120)} matched no elements, so ${args?.[1]}() returned []. Check the selector against a snapshot, or wait for the elements first.`)
       return
     }
     if (method === 'filled') {
-      this.filledFields?.push({ page, locator: args?.[1] as Locator, text: String(args?.[0]) })
+      this.filledFields?.push({ page, locator: args?.[1] as Locator, text: String(args?.[0]), url: page.url(), at: Date.now() })
       return
     }
     if (method === 'fillHadNoEffect') {
@@ -1666,7 +1690,10 @@ export class PlaywrightExecutor {
     }
     // Only a click that went through: a click that failed did nothing on purpose.
     return async () => {
-      if (CLICK_METHODS.has(method)) this.clickedPages?.add(page)
+      if (CLICK_METHODS.has(method)) {
+        this.clickedPages?.add(page)
+        this.lastClickAt.set(page, Date.now())
+      }
       await markInputDone?.()
     }
   }
@@ -1714,11 +1741,11 @@ export class PlaywrightExecutor {
 
   /** One line per page that this execute acted on, with what changed: address, new status, dialogs, focus. */
   private async describeActionEffects(): Promise<string> {
-    const states = this.actionStates
-    if (!states || states.size === 0) {
+    const states = this.actionStates ?? new Map<Page, PageActionState | undefined>()
+    if (states.size === 0 && !this.mousePages?.size) {
       return ''
     }
-    const lines: string[] = [...(await this.describeLostInput()), ...(await this.describeUndoneFills())]
+    const lines: string[] = [...(await this.describeLostInput()), ...(await this.describeHeldMouse()), ...(await this.describeUndoneFills())]
     for (const [page, before] of states) {
       if (!before || page.isClosed()) {
         continue
@@ -1744,13 +1771,31 @@ export class PlaywrightExecutor {
     return lines.length > 0 ? `${lines.join('\n')}\n` : ''
   }
 
+  /** A drag done in this call that left Chrome in a drag: input stops reaching the page until the mouse is let go. */
+  private async describeHeldMouse(): Promise<string[]> {
+    const lines: string[] = []
+    for (const page of this.mousePages ?? []) {
+      if (page.isClosed() || this.inputChecks?.get(page)?.reported) continue
+      if (await inputComesThrough(page)) continue
+      await releaseMouse(page)
+      lines.push(
+        (await inputComesThrough(page))
+          ? '[WARNING: a drag in this call left the mouse held and the page stopped taking input; the mouse is released now. If the drop did not happen, the page may need its drag events from a script (dragstart, dragover, drop with a DataTransfer).]'
+          : `[WARNING: after a drag in this call the page takes no input any more. Go on in a new tab: state.page = await context.newPage(); await state.page.goto(${JSON.stringify(page.url())}).]`,
+      )
+    }
+    return lines
+  }
+
   /** Fields this call filled that are empty again now: a widget (a date picker) took the value back on blur. */
   private async describeUndoneFills(): Promise<string[]> {
     const undone: string[] = []
-    for (const { page, locator, text } of this.filledFields ?? []) {
-      if (page.isClosed() || (this.lastDocumentAt.get(page) ?? 0) > (this.lastActionAt.get(page) ?? 0)) continue
+    for (const { page, locator, text, url, at } of this.filledFields ?? []) {
+      // A form that sent its values (a click after the fill) or moved on clears its fields: that is no lost value.
+      if (page.isClosed() || page.url() !== url || (this.lastClickAt.get(page) ?? 0) > at || (this.lastDocumentAt.get(page) ?? 0) > (this.lastActionAt.get(page) ?? 0)) continue
       const value = await scriptActions
-        .exit(() => locator.first().evaluate((el: any) => ('value' in el ? String(el.value) : null), undefined, { timeout: 500 }))
+        // A type-ahead input empties itself once an option is picked: that is how it works, not a lost value.
+        .exit(() => locator.first().evaluate((el: any) => ('value' in el && el.checkVisibility?.() !== false && el.getAttribute('role') !== 'combobox' && !el.getAttribute('aria-autocomplete') ? String(el.value) : null), undefined, { timeout: 500 }))
         .catch(() => null)
       if (value === '' && !undone.includes(text)) undone.push(text)
     }
@@ -3240,7 +3285,7 @@ export class PlaywrightExecutor {
           // The region may still be rendering, but a selector that matches nothing must not cost the whole timeout.
           await locator.first().waitFor({ state: 'attached', timeout: SNAPSHOT_SCOPE_WAIT_MS }).catch(() => {
             throw new Error(
-              `snapshot: the locator matched 0 elements (${locator}). Take a snapshot of the page to find the region, or find it by its label with getByLabel().`,
+              `snapshot: the locator matched 0 elements (${locator}). Take a snapshot of the page to find the region, or find it by its label with getByLabel().${/getByRole\('(?:form|region)'/.test(String(locator)) ? " A <form> or <section> without a name has no role for getByRole: use locator('form') or locator('section')." : ''}`,
             )
           })
         }
@@ -4382,6 +4427,7 @@ export class PlaywrightExecutor {
       this.inputChecks = new Map()
       this.clickedPages = new Set()
       this.filledFields = []
+      this.mousePages = new Set()
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
         let onCallerAbort: (() => void) | undefined
@@ -4501,6 +4547,11 @@ export class PlaywrightExecutor {
       const logsText = formatConsoleLogs({ logs: consoleLogs, title: 'Console output (before error)' })
       // A wait that failed after clicks the page never got: the real cause comes first, not a locator hint.
       const lostInput = (await this.describeLostInput().catch(() => [] as string[])).join('\n')
+      // A step that failed after an earlier one navigated: the agent looked for the old page's element.
+      const moved = [...(this.actionStates ?? [])]
+        .filter(([page, before]) => before && !page.isClosed() && page.url() !== before.url)
+        .map(([page, before]) => `[The page's address changed during this call: ${shortUrl(before!.url, page.url())} → ${shortUrl(page.url(), before!.url)}. A later step may have looked for the old page.]`)
+        .join('\n')
       const outputText = this.flushOutputForScope(outputScope)
 
       const coveringDialog = /intercepts pointer events/.test(error instanceof Error ? error.message : String(error))
@@ -4609,7 +4660,7 @@ export class PlaywrightExecutor {
       return {
         text: boundExecuteOutput({
           before: outputText + logsText,
-          after: `${lostInput ? `\n${lostInput}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.lostResultsNote(consoleLogs.length)}`,
+          after: `${lostInput ? `\n${lostInput}` : ''}${moved ? `\n${moved}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.lostResultsNote(consoleLogs.length)}`,
         }),
         images: [],
         screenshots: [],
@@ -4622,6 +4673,7 @@ export class PlaywrightExecutor {
       this.inputChecks = null
       this.clickedPages = null
       this.filledFields = null
+      this.mousePages = null
     }
   }
 

@@ -641,6 +641,7 @@ export function collapseLongOptionLists(nodes: SnapshotNode[]): SnapshotNode[] {
     }
     let shown = 0
     const children: SnapshotNode[] = []
+    const last = options[options.length - 1]
     for (const child of node.children) {
       if (child.role !== 'option') {
         children.push(child)
@@ -649,8 +650,10 @@ export function collapseLongOptionLists(nodes: SnapshotNode[]): SnapshotNode[] {
         children.push(child)
       }
     }
-    const hidden = options.length - shown
+    const hidden = options.length - shown - (children.includes(last!) ? 0 : 1)
     children.push({ role: 'text', name: `${hidden} more options; selectOption({ label }) picks one, or snapshot({ page, search: /words/ }) lists the ones you need`, children: [] })
+    // The last one too: "the last option" is a common ask, and it shows where the list ends.
+    if (!children.includes(last!)) children.push(last!)
     return { ...node, children }
   })
 }

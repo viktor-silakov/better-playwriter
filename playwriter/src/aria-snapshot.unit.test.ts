@@ -748,7 +748,8 @@ describe('snapshot text and option lists', () => {
       'Country 2',
       'Country 3',
       'Country 20',
-      '25 more options; selectOption({ label }) picks one, or snapshot({ page, search: /words/ }) lists the ones you need',
+      '24 more options; selectOption({ label }) picks one, or snapshot({ page, search: /words/ }) lists the ones you need',
+      'Country 29',
     ])
     const short: SnapshotNode[] = options.slice(0, 5)
     expect(collapseLongOptionLists([{ role: 'combobox', name: 'Size', children: short }])[0]!.children).toHaveLength(5)

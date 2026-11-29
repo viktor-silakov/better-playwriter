@@ -65,6 +65,49 @@ export function installPageActionNotice(page: Page): void {
       return response
     }
   }
+  // Typing into a field that keeps its value (a date picker, a masked input): the agent read on as if it had worked.
+  const keyboardProto = (page as any).keyboard ? Object.getPrototypeOf((page as any).keyboard) : undefined
+  if (keyboardProto && !keyboardProto[PAGE_PATCHED]) {
+    keyboardProto[PAGE_PATCHED] = true
+    for (const method of ['type', 'insertText']) {
+      const original = keyboardProto[method]
+      if (typeof original !== 'function') continue
+      keyboardProto[method] = async function (this: any, text: string, ...rest: any[]) {
+        const owner = this._page as Page | undefined
+        const read = () =>
+          owner
+            ? scriptActions.exit(() =>
+                owner.evaluate(() => {
+                  const el = (globalThis as any).document.activeElement
+                  return el && 'value' in el && !el.readOnly ? `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` : null
+                }),
+              ).catch(() => null)
+            : Promise.resolve(null)
+        const before = text ? await read() : null
+        const result = await original.call(this, text, ...rest)
+        if (before !== null && owner) {
+          const after = await read()
+          if (after === before) await notifyAction(owner, 'typingIgnored', [before.split('|')[1] || before.split('|')[0]])
+        }
+        return result
+      }
+    }
+  }
+  // Raw mouse moves and presses: a drag done by hand can leave Chrome in a drag that blocks later input.
+  const mouseProto = (page as any).mouse ? Object.getPrototypeOf((page as any).mouse) : undefined
+  if (mouseProto && !mouseProto[PAGE_PATCHED]) {
+    mouseProto[PAGE_PATCHED] = true
+    for (const method of ['down', 'up']) {
+      const original = mouseProto[method]
+      if (typeof original !== 'function') continue
+      mouseProto[method] = async function (this: any, ...args: any[]) {
+        const result = await original.apply(this, args)
+        const owner = this._page as Page | undefined
+        if (owner) await notifyAction(owner, 'rawMouse')
+        return result
+      }
+    }
+  }
   const dragAndDrop = proto.dragAndDrop
   if (typeof dragAndDrop === 'function') {
     proto.dragAndDrop = async function (this: Page, ...args: any[]) {
@@ -418,6 +461,7 @@ function stopEarly(
     await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_FIRST_LOOK_MS))
     let previous: { signature: string; near?: string; since: number } | undefined
     let lockedSince: number | undefined
+    let looks = 0
     let coveredBy: string | undefined
     let coveredSince = 0
     while (!settled) {
@@ -459,6 +503,17 @@ function stopEarly(
       } else if (!seen || seen.count > 0) {
         previous = undefined
       } else {
+        // The name exists under another role (a "Logout" button asked as a link): the guess is wrong, whatever
+        // the page is still loading.
+        if (asked?.literal && looks++ < 3) {
+          const elsewhere = await scriptActions.exit(() => otherWaysToFind(locator, asked)).catch(() => '')
+          if (settled) break
+          if (/^The page has /.test(elsewhere) && !/ but it is hidden/.test(elsewhere)) {
+            const error = await stop('', seen.names)
+            if (!error) break
+            throw error
+          }
+        }
         const near = asked?.literal ? nearName(asked.literal, seen.names) : undefined
         // Seen twice in a row: not a control that is about to be renamed or replaced.
         if (near && previous?.near === near) {
@@ -468,6 +523,12 @@ function stopEarly(
         }
         // A reply the page asked for and still waits for can bring the element.
         const since = previous && previous.signature === seen.signature && !waitingForReply(page) ? previous.since : Date.now()
+        // No element of the asked role at all: a page still loading may add it, so wait twice as long for that.
+        if (asked && seen.roleCount === 0 && Date.now() - since >= 2 * MISSING_CONTROL_QUIET_MS) {
+          const error = await stop(`The page has no ${asked.role} at all and has not changed for ${Math.round((2 * MISSING_CONTROL_QUIET_MS) / 1000)} s.`, seen.names)
+          if (!error) break
+          throw error
+        }
         if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.roleCount > 0)) {
           const error = await stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
           if (!error) break
@@ -547,7 +608,9 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
   if (typeof dragTo === 'function') {
     proto.dragTo = async function (this: Locator, ...args: any[]) {
       try {
-        return await dragTo.apply(this, args)
+        const result = await dragTo.apply(this, args)
+        await notifyAction(this.page(), 'rawMouse')
+        return result
       } catch (error) {
         await releaseMouse(this.page())
         throw error
