@@ -11,17 +11,18 @@ export const scriptSignal = new AsyncLocalStorage<AbortSignal>()
 type RunWithSignal = <R>(signal: AbortSignal, callback: () => R) => R
 
 /** The running agent script's hook, called before each of its actions and evaluations on a page. */
-export const scriptActions = new AsyncLocalStorage<(page: Page, method: string) => Promise<void>>()
+export const scriptActions = new AsyncLocalStorage<(page: Page, method: string, args?: unknown[]) => Promise<void | (() => Promise<void>)>>()
 /** Calls that change the page, as opposed to reads and waits. */
 export const ACTION_METHODS = new Set(['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'type', 'check', 'uncheck', 'setChecked', 'selectOption', 'tap', 'setInputFiles', 'clear', 'dispatchEvent'])
 const NOTICED_LOCATOR_METHODS = ['evaluate', 'evaluateAll', 'evaluateHandle', 'dispatchEvent', 'tap', 'setInputFiles', 'clear']
-const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles']
+const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles', 'waitForTimeout']
 const PAGE_PATCHED = Symbol.for('better-playwriter.pageActionNotice')
 
-export async function notifyAction(page: Page | null | undefined, method: string): Promise<void> {
+/** Tells the running script's hook; what the hook returns runs after the call, such as a note on a wait. */
+export async function notifyAction(page: Page | null | undefined, method: string, args?: unknown[]): Promise<void | (() => Promise<void>)> {
   const hook = scriptActions.getStore()
   if (hook && page) {
-    await hook(page, method).catch(() => {})
+    return await hook(page, method, args).catch(() => undefined)
   }
 }
 
@@ -37,8 +38,13 @@ export function installPageActionNotice(page: Page): void {
     if (typeof original !== 'function') {
       continue
     }
-    proto[method] = function (this: Page, ...args: any[]) {
-      return notifyAction(this, method).then(() => original.apply(this, args))
+    proto[method] = async function (this: Page, ...args: any[]) {
+      const after = await notifyAction(this, method, args)
+      const result = await original.apply(this, args)
+      if (after) {
+        await after().catch(() => {})
+      }
+      return result
     }
   }
 }

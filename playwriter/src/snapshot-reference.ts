@@ -6,7 +6,12 @@ export interface SnapshotReference {
   frame: Frame
   documentId: string
   backendNodeId: number
+  /** The element's own row id when the snapshot was taken, such as data-convid="AAQk…". */
+  rowKey?: { name: string; value: string }
 }
+
+/** A list reused the node for another row: acting on it would hit the wrong row. */
+class RecycledReferenceError extends Error {}
 
 /** Resolve the original DOM node to a Playwright handle without re-running a selector. */
 export async function resolveSnapshotReference({
@@ -30,6 +35,19 @@ export async function resolveSnapshotReference({
     documentObjectId = document.object.objectId
     const element = await cdp.send('DOM.resolveNode', { backendNodeId, objectGroup: key })
     if (!documentObjectId || !element.object.objectId) throw stale()
+    if (reference.rowKey) {
+      const now = await cdp.send('Runtime.callFunctionOn', {
+        objectId: element.object.objectId,
+        functionDeclaration: 'function(name) { return this.getAttribute(name) }',
+        arguments: [{ value: reference.rowKey.name }],
+        returnByValue: true,
+      })
+      if (now.result.value !== reference.rowKey.value) {
+        throw new RecycledReferenceError(
+          `Snapshot ref now shows another row: its ${reference.rowKey.name} changed since the snapshot, as a list reuses its rows when it scrolls. Take a fresh snapshot, or find the row by that attribute.`,
+        )
+      }
+    }
 
     const argumentsForBridge = [{ objectId: documentObjectId }, { value: key }]
     bridged = true
@@ -70,6 +88,7 @@ export async function resolveSnapshotReference({
     return handle
   } catch (cause) {
     await handle?.dispose().catch(() => {})
+    if (cause instanceof RecycledReferenceError) throw cause
     throw stale(cause)
   } finally {
     if (bridged && documentObjectId) {

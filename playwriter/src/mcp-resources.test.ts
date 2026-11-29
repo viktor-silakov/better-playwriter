@@ -39,6 +39,12 @@ test('MCP reads the fork’s bundled documentation without the upstream package'
       }
       expect(contents).toEqual([{ uri, mimeType: 'text/plain', text: expect.stringMatching(/\S/) }])
     }
+    // One part of a reference, as skill --section prints it.
+    const sectionUri = 'better-playwriter://resources/skill-snapshots.md/section/Collect%20a%20list'
+    const { contents: section } = await client.readResource({ uri: sectionUri })
+    const sectionText = String((section[0] as { text?: string }).text)
+    expect(sectionText).toMatch(/^\*\*Collect a list that loads more as it scrolls\*\*/)
+    expect(sectionText).not.toContain('## Screenshots')
   } finally {
     await client.close()
   }

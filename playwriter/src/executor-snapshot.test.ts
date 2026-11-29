@@ -416,7 +416,7 @@ describe('agent snapshot views', () => {
       expect(loaded.text).toContain("[The page's scripts threw 1 error while it loaded, not your code")
       expect(loaded.text).not.toContain('startup-noise')
       const later = await executor.execute(`
-        await state.noisy.waitForTimeout(2200)
+        await new Promise((resolve) => setTimeout(resolve, 2200)) // not page.waitForTimeout: that would use up the once-a-session wait hint
         await state.noisy.evaluate(() => setTimeout(() => { throw new Error('after-load-error') }, 0))
         await state.noisy.waitForTimeout(300)
         await state.noisy.close()
@@ -503,6 +503,53 @@ describe('agent snapshot views', () => {
       return JSON.stringify({ smallHasLast: small.includes('Button number 59'), largerHasLast: larger.includes('Button number 59'), sameNoChange: same.includes('No changes') })
     `, { timeout: 30000 })
     expect(JSON.parse(result.text.replace('[return value] ', ''))).toEqual({ smallHasLast: false, largerHasLast: true, sameNoChange: true })
+  }, 60000)
+
+  it('waitForSettled returns when the page holds still, and a long fixed wait says so once', async () => {
+    const result = await executor.execute(`
+      state.still = await context.newPage()
+      await state.still.setContent('<h1>Still</h1>')
+      const settled = await waitForSettled({ page: state.still })
+      return JSON.stringify(settled)
+    `, { timeout: 30000 })
+    expect(JSON.parse(result.text.replace(/^[\s\S]*\[return value\] /, '')).waitedMs).toBeLessThan(2500)
+    const waited = await executor.execute(`await state.still.waitForTimeout(3000)`, { timeout: 30000 })
+    expect(waited.text).toMatch(/waitForTimeout\(3000\) went on \d\.\d s after the page stopped changing/)
+    const again = await executor.execute(`await state.still.waitForTimeout(3000); await state.still.close()`, { timeout: 30000 })
+    expect(again.text).not.toContain('went on')
+  }, 60000)
+
+  it('refuses a ref whose row a list reused for another item', async () => {
+    const result = await executor.execute(`
+      state.reuse = await context.newPage()
+      await state.reuse.setContent('<div role="listbox" aria-label="Mail"><div role="option" data-convid="c1" tabindex="0">First mail</div><div role="option" data-convid="c2" tabindex="0">Second mail</div></div>')
+      const text = await snapshot({ page: state.reuse, showDiffSinceLastCall: false })
+      state.firstRef = text.match(/option "First mail".*?@(e\\d+)/)[1]
+      await state.reuse.evaluate(() => { const row = document.querySelector('[data-convid=c1]'); row.dataset.convid = 'c9'; row.textContent = 'Ninth mail' })
+      return await (await elementForRef({ page: state.reuse, ref: state.firstRef })).click().then(() => 'clicked', (error) => error.message)
+    `, { timeout: 30000 })
+    expect(result.text).toContain('Snapshot ref now shows another row: its data-convid changed')
+    const same = await executor.execute(`
+      const text = await snapshot({ page: state.reuse, showDiffSinceLastCall: false })
+      const ref = text.match(/option "Second mail".*?@(e\\d+)/)[1]
+      await (await elementForRef({ page: state.reuse, ref })).click()
+      await state.reuse.close()
+      return 'clicked'
+    `, { timeout: 30000 })
+    expect(same.text).toContain('clicked')
+  }, 60000)
+
+  it('says when a named form closes after an action', async () => {
+    const result = await executor.execute(`
+      state.formFx = await context.newPage()
+      await state.formFx.setContent('<form aria-label="New message"><input aria-label="Subject"><button type="button" id="send">Send</button></form>')
+      await state.formFx.evaluate(() => document.querySelector('#send').addEventListener('click', () => setTimeout(() => document.querySelector('form').remove(), 100)))
+      return 'ready'
+    `, { timeout: 30000 })
+    expect(result.isError).toBe(false)
+    const sent = await executor.execute(`await state.formFx.getByRole('button', { name: 'Send' }).click()`, { timeout: 30000 })
+    expect(sent.text).toContain('form "New message" closed')
+    await executor.execute('await state.formFx.close()')
   }, 60000)
 
   it('says what an action changed, and nothing when it changed nothing', async () => {

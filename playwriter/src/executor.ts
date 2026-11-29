@@ -629,6 +629,22 @@ const URL_QUERY_MAX_CHARS = 80
  * redirect: it costs output and puts ids into the reader's context. page.url() still has all of it.
  */
 export function shortenUrlForOutput(url: string): string {
+  // An id in the path (a message or document id) costs tokens and can be private: page.url() has it.
+  let hidden = false
+  url = url.replace(/^([a-z]+:\/\/[^/?#]*)([^?#]*)/i, (_, origin: string, path: string) =>
+    origin +
+    path
+      .split('/')
+      .map((segment) => {
+        if (!ID_LIKE_SEGMENT.test(segment)) return segment
+        hidden = true
+        return '…'
+      })
+      .join('/'),
+  )
+  if (hidden && !/[?#]/.test(url)) {
+    return `${url} (ids cut: page.url())`
+  }
   const at = url.search(/[?#]/)
   if (at === -1 || url.length - at <= URL_QUERY_MAX_CHARS) {
     return url.length > 512 ? `${url.slice(0, 512)}…` : url
@@ -646,6 +662,8 @@ const SNAPSHOT_SETTLE_WINDOW_MS = 5000
 const PAGE_LOADING_CAP_MS = 15_000
 const MAX_SNAPSHOT_BASELINES = 20
 const ACTION_EFFECT_WAIT_MS = 400
+const FIXED_WAIT_HINT_MIN_MS = 2000
+const FIXED_WAIT_HINT_SPARE_MS = 1500
 const PAGE_LOADED_GRACE_MS = 2000
 const SNAPSHOT_SETTLE_TIMEOUT_MS = 4000
 const SNAPSHOT_SETTLE_QUIET_MS = 500
@@ -898,7 +916,11 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
           60,
         )
       }
-      const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open]')].filter(shown).map(nameOf).slice(0, 5)
+      // A named form counts too: a compose form that closes after Send is the sign the send went through.
+      const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[role=form],form[aria-label],form[aria-labelledby]')]
+        .filter(shown)
+        .map((element: any) => `${element.matches('[role=form],form') ? 'form' : 'dialog'}:${nameOf(element)}`)
+        .slice(0, 6)
       const statuses = [...doc.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')]
         .filter(shown)
         .map((element: any) => clean(element.innerText, 100))
@@ -942,7 +964,10 @@ export function describeStateChange(before: PageActionState, after: PageActionSt
   for (const status of after.statuses.filter((text) => !before.statuses.includes(text)).slice(0, 2)) {
     parts.push(`status ${JSON.stringify(status)}`)
   }
-  const named = (name: string) => (name ? `dialog ${JSON.stringify(name)}` : 'a dialog')
+  const named = (entry: string) => {
+    const [kind, name] = entry.includes(':') ? [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)] : ['dialog', entry]
+    return name ? `${kind} ${JSON.stringify(name)}` : `a ${kind}`
+  }
   for (const dialog of after.dialogs.filter((name) => !before.dialogs.includes(name))) {
     parts.push(`${named(dialog)} opened`)
   }
@@ -1456,7 +1481,12 @@ export class PlaywrightExecutor {
   /** The state of each page before this execute's first action on it, to say what the actions changed. */
   private actionStates: Map<Page, PageActionState | undefined> | null = null
 
-  private onAgentAction = async (page: Page, method: string): Promise<void> => {
+  private fixedWaitHintShown = false
+
+  private onAgentAction = async (page: Page, method: string, args?: unknown[]): Promise<void | (() => Promise<void>)> => {
+    if (method === 'waitForTimeout') {
+      return this.watchFixedWait(page, Number(args?.[0]))
+    }
     this.touchedAt.set(page, Date.now())
     if (!ACTION_METHODS.has(method)) {
       return
@@ -1465,6 +1495,47 @@ export class PlaywrightExecutor {
     if (this.actionStates && !this.actionStates.has(page)) {
       this.actionStates.set(page, undefined)
       this.actionStates.set(page, await capturePageActionState(page).catch(() => undefined))
+    }
+  }
+
+  /**
+   * A fixed wait of 2 s or more: watch the page while it runs, and say once per session when the page held
+   * still long before the wait ended, so the agent learns to wait for the page instead of the clock.
+   */
+  private watchFixedWait(page: Page, ms: number): (() => Promise<void>) | undefined {
+    if (!Number.isFinite(ms) || ms < FIXED_WAIT_HINT_MIN_MS || this.fixedWaitHintShown) {
+      return undefined
+    }
+    const started = Date.now()
+    let lastChange = started
+    let last = ''
+    let done = false
+    const sampling = (async () => {
+      while (!done && Date.now() - started < ms) {
+        const size = await evaluateIsolated({
+          target: page,
+          fn: () => {
+            const doc = (globalThis as any).document
+            return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+          },
+        }).catch(() => last)
+        if (size !== last) {
+          last = size
+          lastChange = Date.now()
+        }
+        await sleep(250)
+      }
+    })()
+    return async () => {
+      done = true
+      await sampling
+      const stillAfter = lastChange - started
+      if (ms - stillAfter >= FIXED_WAIT_HINT_SPARE_MS && !this.fixedWaitHintShown) {
+        this.fixedWaitHintShown = true
+        this.enqueueWarning(
+          `waitForTimeout(${ms}) went on ${((ms - stillAfter) / 1000).toFixed(1)} s after the page stopped changing. await waitForSettled({ page }) returns as soon as it holds still; or wait for the element you need.`,
+        )
+      }
     }
   }
 
@@ -1981,6 +2052,76 @@ export class PlaywrightExecutor {
       })
       .catch(() => {})
     return notes.join('')
+  }
+
+  /**
+   * Wait until the page's content stops changing, up to timeoutMs; returns how long it waited. Mail and chat
+   * apps keep fetching for many seconds after their content is on screen, so a quiet network is a late signal.
+   * The content itself is the signal: its size stops changing.
+   */
+  private async settlePage(page: Page, timeoutMs: number): Promise<number> {
+    const settleUntil = Date.now() + timeoutMs
+    // Mail and chat apps keep fetching for many seconds after their content is on screen, so a quiet
+    // network is a late signal. The content itself is the signal: its size stops changing.
+    const measure = () => {
+      return evaluateIsolated({
+        target: page,
+        fn: () => {
+          const doc = (globalThis as any).document
+          const body = doc?.body
+          return {
+            text: body ? body.innerText.trim().length : 0,
+            controls: body ? body.querySelectorAll('a[href],button,input,select,textarea,[contenteditable]').length : 0,
+            // A splash screen can hold the app's hidden controls: only one that shows counts as content.
+            shown: body
+              ? [...body.querySelectorAll('a[href],button,input,select,textarea,[contenteditable]')]
+                  .slice(0, 50)
+                  .some((element: any) => {
+                    return element.checkVisibility
+                      ? element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+                      : element.getClientRects().length > 0
+                  })
+              : false,
+            complete: doc?.readyState === 'complete',
+            scripts: doc?.scripts?.length ?? 0,
+          }
+        },
+        // A redirect destroyed the document under the check: the next one is still on its way.
+      }).catch(() => undefined)
+    }
+    const settleStart = Date.now()
+    let base: { text: number; controls: number } | undefined
+    let stableSince = 0
+    while (Date.now() < settleUntil) {
+      const size = await measure()
+      const network = getNetworkActivity(page)
+      const networkIdle = network.inFlight === 0 && network.quietForMs >= SNAPSHOT_SETTLE_QUIET_MS
+      // No text and nothing to act on: a splash screen, complete and quiet while the app's scripts start.
+      if (!size || (size.text === 0 && !size.shown)) {
+        base = undefined
+        // An image or an empty document stays blank for good: once nothing has been fetched for a
+        // second, this is the page. A blank page with scripts is an app starting, and a chat app's
+        // splash was seen to fetch nothing for almost two seconds before its content came.
+        const blankQuietMs = size && size.scripts > 0 ? SNAPSHOT_SETTLE_APP_START_MS : 1000
+        if (size && Date.now() - settleStart >= blankQuietMs && network.inFlight === 0 && network.quietForMs >= blankQuietMs) {
+          break
+        }
+        await sleep(SNAPSHOT_SETTLE_POLL_MS)
+        continue
+      }
+      if (base && isSameContentSize(base, size)) {
+        const stableFor = Date.now() - stableSince
+        // A loaded page that fetches nothing is ready after one confirming look.
+        if (stableFor >= SNAPSHOT_SETTLE_STABLE_MS || (size.complete && networkIdle)) {
+          break
+        }
+      } else {
+        base = size
+        stableSince = Date.now()
+      }
+      await sleep(SNAPSHOT_SETTLE_POLL_MS)
+    }
+    return Date.now() - settleStart
   }
 
   /** Elements of the pages in state whose name or text has a word of a locator that matched nothing. */
@@ -2869,67 +3010,7 @@ export class PlaywrightExecutor {
         // A snapshot taken then would show a progress bar and cost the agent a second call.
         const navigatedAt = this.lastNavigationAt.get(resolvedPage)
         if (options.waitForLoad !== false && navigatedAt !== undefined && Date.now() - navigatedAt < SNAPSHOT_SETTLE_WINDOW_MS) {
-          const settleUntil = Date.now() + SNAPSHOT_SETTLE_TIMEOUT_MS
-          // Mail and chat apps keep fetching for many seconds after their content is on screen, so a quiet
-          // network is a late signal. The content itself is the signal: its size stops changing.
-          const measure = () => {
-            return evaluateIsolated({
-              target: resolvedPage,
-              fn: () => {
-                const doc = (globalThis as any).document
-                const body = doc?.body
-                return {
-                  text: body ? body.innerText.trim().length : 0,
-                  controls: body ? body.querySelectorAll('a[href],button,input,select,textarea,[contenteditable]').length : 0,
-                  // A splash screen can hold the app's hidden controls: only one that shows counts as content.
-                  shown: body
-                    ? [...body.querySelectorAll('a[href],button,input,select,textarea,[contenteditable]')]
-                        .slice(0, 50)
-                        .some((element: any) => {
-                          return element.checkVisibility
-                            ? element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-                            : element.getClientRects().length > 0
-                        })
-                    : false,
-                  complete: doc?.readyState === 'complete',
-                  scripts: doc?.scripts?.length ?? 0,
-                }
-              },
-              // A redirect destroyed the document under the check: the next one is still on its way.
-            }).catch(() => undefined)
-          }
-          const settleStart = Date.now()
-          let base: { text: number; controls: number } | undefined
-          let stableSince = 0
-          while (Date.now() < settleUntil) {
-            const size = await measure()
-            const network = getNetworkActivity(resolvedPage)
-            const networkIdle = network.inFlight === 0 && network.quietForMs >= SNAPSHOT_SETTLE_QUIET_MS
-            // No text and nothing to act on: a splash screen, complete and quiet while the app's scripts start.
-            if (!size || (size.text === 0 && !size.shown)) {
-              base = undefined
-              // An image or an empty document stays blank for good: once nothing has been fetched for a
-              // second, this is the page. A blank page with scripts is an app starting, and a chat app's
-              // splash was seen to fetch nothing for almost two seconds before its content came.
-              const blankQuietMs = size && size.scripts > 0 ? SNAPSHOT_SETTLE_APP_START_MS : 1000
-              if (size && Date.now() - settleStart >= blankQuietMs && network.inFlight === 0 && network.quietForMs >= blankQuietMs) {
-                break
-              }
-              await sleep(SNAPSHOT_SETTLE_POLL_MS)
-              continue
-            }
-            if (base && isSameContentSize(base, size)) {
-              const stableFor = Date.now() - stableSince
-              // A loaded page that fetches nothing is ready after one confirming look.
-              if (stableFor >= SNAPSHOT_SETTLE_STABLE_MS || (size.complete && networkIdle)) {
-                break
-              }
-            } else {
-              base = size
-              stableSince = Date.now()
-            }
-            await sleep(SNAPSHOT_SETTLE_POLL_MS)
-          }
+          await this.settlePage(resolvedPage, SNAPSHOT_SETTLE_TIMEOUT_MS)
         }
         const frameNotes =
           !frame && mode !== undefined
@@ -3871,6 +3952,10 @@ export class PlaywrightExecutor {
         elementForRef,
         scrollRegion,
         openEachRow,
+        waitForSettled: async (options: { page?: Page; timeout?: number } = {}) => {
+          const targetPage = resolveSandboxPage({ helper: 'waitForSettled', page: options.page })
+          return { waitedMs: await this.settlePage(targetPage, options.timeout ?? 8000) }
+        },
         collectRows,
         getCleanHTML: async (options: GetCleanHTMLOptions) => {
           if (options?.ref) {

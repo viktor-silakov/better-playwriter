@@ -9,7 +9,7 @@ import { readEnv } from './runtime-config.js'
  * one with `session_list` and `session_new`.
  */
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { createExecutionId, getExecutionRelayId, isExecutionId } from './execution-runs.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 import dedent from 'string-dedent'
 import { VERSION, parseRelayHost } from './utils.js'
 import { getInstalledPlaywriterPackageDir } from './package-paths.js'
-import { skillReferenceNames } from './skill-references.js'
+import { skillReferenceNames, skillSection } from './skill-references.js'
 import { ensureRelayServer, waitForConnectedExtensions, RELAY_PORT } from './relay-client.js'
 import { boundExecuteOutput } from './execute-output.js'
 import { installProcessGuard } from './process-guard.js'
@@ -226,6 +226,21 @@ for (const name of resources) {
     return { contents: [{ uri, text, mimeType: 'text/plain' }] }
   })
 }
+// One part of a reference, as `skill --ref <topic> --section "<words>"` prints it on the command line.
+server.resource(
+  'skill-section',
+  new ResourceTemplate('better-playwriter://resources/{name}.md/section/{words}', { list: undefined }),
+  { mimeType: 'text/plain', description: 'One part of a reference whose title or text has these words, e.g. better-playwriter://resources/skill-snapshots.md/section/Collect%20a%20list' },
+  async (uri, variables) => {
+    const name = String(variables.name)
+    if (!resources.includes(name)) {
+      throw new Error(`Unknown reference ${name}. References: ${resources.join(', ')}`)
+    }
+    const packageDir = getInstalledPlaywriterPackageDir()
+    const text = fs.readFileSync(path.join(packageDir, 'dist', `${name}.md`), 'utf-8')
+    return { contents: [{ uri: uri.href, text: skillSection(text, decodeURIComponent(String(variables.words))).text, mimeType: 'text/plain' }] }
+  },
+)
 
 const promptContent = fs.readFileSync(path.join(__dirname, '..', 'dist', 'prompt.md'), 'utf-8')
 

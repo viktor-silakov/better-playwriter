@@ -1527,7 +1527,11 @@ export async function getAriaSnapshot({
     if (reference && documentId && mode !== 'full') {
       for (const entry of renderedRefs) {
         if (entry.backendNodeId !== undefined) {
-          const shortRef = reference({ frame: captureFrame, documentId, backendNodeId: entry.backendNodeId })
+          // The row's own id, such as data-convid: a list that reuses this node for another row changes it.
+          const attributes = domByBackendId.get(entry.backendNodeId)?.attributes
+          const rowKeyName = attributes ? [...attributes.keys()].find((name) => /^data-[\w-]*(?:id|key)$/i.test(name) && attributes.get(name)) : undefined
+          const rowKey = rowKeyName ? { name: rowKeyName, value: attributes!.get(rowKeyName)! } : undefined
+          const shortRef = reference({ frame: captureFrame, documentId, backendNodeId: entry.backendNodeId, ...(rowKey && { rowKey }) })
           references.set(entry.ref, shortRef)
           shortRefMap.set(entry.ref, shortRef)
         }

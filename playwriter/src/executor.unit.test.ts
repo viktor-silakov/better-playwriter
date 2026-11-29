@@ -78,6 +78,12 @@ describe('shortenUrlForOutput', () => {
       'https://example.com/signin?… (306 more characters: page.url())',
     )
   })
+  it('cuts ids out of the path and keeps its words', () => {
+    expect(shortenUrlForOutput('https://mail.example.com/mail/inbox/id/AAQkADk3NzQ5YjQ4LTE2ZWEtNGI2Ny04MTdh')).toBe(
+      'https://mail.example.com/mail/inbox/id/… (ids cut: page.url())',
+    )
+    expect(shortenUrlForOutput('https://example.com/docs/getting-started')).toBe('https://example.com/docs/getting-started')
+  })
 })
 
 describe('error text for an agent', () => {

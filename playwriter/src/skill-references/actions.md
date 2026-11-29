@@ -120,7 +120,7 @@ await snapshot({ page: state.page, search: /expected text/i })
 ```
 
 **7. Assuming page content loaded**
-Even after `goto()`, dynamic content may not be ready. Wait for the element you need, or take a snapshot: one taken right after a navigation waits for the page to hold still. No fixed `waitForTimeout`:
+Even after `goto()`, dynamic content may not be ready. Wait for the element you need, or take a snapshot: one taken right after a navigation waits for the page to hold still, and `await waitForSettled({ page })` waits the same way without one. No fixed `waitForTimeout`:
 
 ```js
 await state.page.goto('https://example.com', { waitUntil: 'domcontentloaded' })
