@@ -400,7 +400,8 @@ function getAxRole(node: Protocol.Accessibility.AXNode): string {
 // Chrome reports an implicit level for every listitem, so only show it where it means something
 const LEVEL_ROLES = new Set(['heading', 'treeitem'])
 // Fields whose value is what the user typed or picked: the line shows it, so a check needs no extra read.
-const VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton'])
+// A slider's value too: agents set one and could not see where it ended.
+const VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider'])
 
 /** Element state in Playwright aria snapshot syntax, e.g. `[checked] [level=2]`. */
 export function getAxState(node: Protocol.Accessibility.AXNode): string | undefined {

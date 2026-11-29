@@ -246,7 +246,15 @@ async function roleNames(locator: Locator, role: string): Promise<string[]> {
     .evaluateAll((elements: any[]) => {
       return elements
         .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
-        .map((element) => (element.getAttribute('aria-label') || element.innerText || element.value || element.title || '').trim().replace(/\s+/g, ' ').slice(0, 40))
+        .map((element) => {
+          // A field's name comes from its label or placeholder, never from what was typed into it: listing
+          // a value as a name sent agents to getByRole('textbox', { name: '<the value>' }).
+          const labelledBy = element.getAttribute('aria-labelledby')
+          const byId = labelledBy ? element.ownerDocument.getElementById(labelledBy.split(/\s+/)[0])?.innerText : ''
+          const field = /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)
+          const name = element.getAttribute('aria-label') || byId || (field ? element.labels?.[0]?.innerText || element.placeholder : element.innerText) || element.title || ''
+          return String(name).trim().replace(/\s+/g, ' ').slice(0, 40)
+        })
         .filter(Boolean)
     })
   return [...new Set(names as string[])]
@@ -370,6 +378,10 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     }
     if (await count(frame.getByPlaceholder(label))) {
       return `getByPlaceholder(${JSON.stringify(label)}) finds it. `
+    }
+    // The label text is there but tied to no field: a snapshot shows the field as (no name, after "<label>").
+    if (await count(frame.getByText(label, { exact: true }))) {
+      return `The text ${JSON.stringify(label)} is on the page but is not linked to a field. In a snapshot the field shows as (no name, after ${JSON.stringify(label)}): act on its ref. `
     }
   }
   return ''
@@ -598,6 +610,16 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         return original.apply(this, args)
       }
       const run = () => {
+        if ((method === 'pressSequentially' || method === 'type') && typeof args[0] === 'string' && args[0]) {
+          // Typing into a field that keeps its value (a date picker, a masked input): say so.
+          const read = () => scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
+          return read().then((before) =>
+            runStopped().then(async (result) => {
+              if (before !== null && (await read()) === before) await notifyAction(this.page(), 'typingIgnored', [String(this)])
+              return result
+            }),
+          )
+        }
         if (method === 'fill' && typeof args[0] === 'string' && args[0]) {
           return runStopped().then(async (result) => {
             const value = await scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)

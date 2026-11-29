@@ -579,7 +579,8 @@ function countTrustedInput(): number {
 /** Whether a mouse move reaches the page: the tool's own probe, not an action of the agent. */
 async function inputComesThrough(page: Page): Promise<boolean> {
   const seen = () => evaluateIsolated({ target: page, fn: () => (globalThis as any).__betterPlaywriterMoves ?? 0 }) as Promise<number>
-  await evaluateIsolated({
+  // A point of the page's own document: a move over an iframe goes to that frame's document.
+  const point = (await evaluateIsolated({
     target: page,
     fn: () => {
       const w = globalThis as any
@@ -587,12 +588,20 @@ async function inputComesThrough(page: Page): Promise<boolean> {
         w.__betterPlaywriterMoves = 0
         w.addEventListener('pointermove', (event: any) => { if (event.isTrusted) w.__betterPlaywriterMoves++ }, true)
       }
+      const doc = w.document
+      for (const [x, y] of [[4, 4], [w.innerWidth / 2, w.innerHeight / 2], [w.innerWidth - 6, w.innerHeight - 6], [w.innerWidth / 2, 6], [6, w.innerHeight / 2]]) {
+        const hit = doc.elementFromPoint(x, y)
+        if (hit && !/^(IFRAME|FRAME|FRAMESET|EMBED|OBJECT)$/.test(hit.tagName)) return { x: Math.round(x), y: Math.round(y) }
+      }
+      return null
     },
-  }).catch(() => {})
+  }).catch(() => null)) as { x: number; y: number } | null
+  // Frames cover the whole page: nothing to tell from a move.
+  if (!point) return true
   const before = await seen().catch(() => -1)
   await scriptActions.exit(async () => {
-    await page.mouse.move(2, 2)
-    await page.mouse.move(4, 4)
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.move(point.x + 2, point.y + 2)
   }).catch(() => {})
   await sleep(100)
   const after = await seen().catch(() => -1)
@@ -1039,7 +1048,10 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         .slice(0, 6)
       // Anything the page adds, removes, rewrites, ticks or fills changes this.
       const fields = [...doc.querySelectorAll('input, textarea, select')] as any[]
-      const signature = `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}`
+      // Class names too: a list that marks its rows right or wrong changes only those.
+      let classes = 0
+      for (const element of doc.getElementsByTagName('*') as any) classes += typeof element.className === 'string' ? element.className.length : 0
+      const signature = `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}`
       return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature }
     },
   })) as PageActionState
@@ -1690,10 +1702,9 @@ export class PlaywrightExecutor {
     }
     // Only a click that went through: a click that failed did nothing on purpose.
     return async () => {
-      if (CLICK_METHODS.has(method)) {
-        this.clickedPages?.add(page)
-        this.lastClickAt.set(page, Date.now())
-      }
+      if (CLICK_METHODS.has(method)) this.clickedPages?.add(page)
+      // A click or a key (Enter in a tag or search box) after a fill may hand the value to the page, which clears the field.
+      if (CLICK_METHODS.has(method) || method === 'press') this.lastClickAt.set(page, Date.now())
       await markInputDone?.()
     }
   }
@@ -4264,6 +4275,8 @@ export class PlaywrightExecutor {
         elementForRef,
         scrollRegion,
         openEachRow,
+        // Agents reach for sleep() out of habit; a ReferenceError midway lost the steps before it.
+        sleep: (ms: number) => sleep(Math.max(0, Number(ms) || 0)),
         waitForSettled: async (options: { page?: Page; timeout?: number } = {}) => {
           const targetPage = resolveSandboxPage({ helper: 'waitForSettled', page: options.page })
           return { waitedMs: await this.settlePage(targetPage, options.timeout ?? 8000) }
