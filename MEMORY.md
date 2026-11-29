@@ -238,9 +238,11 @@ tests can still flake under full-suite load.
 Browser and Page domains` fails on clean HEAD too (verified via worktree, Apr
 2026): hasBrowserDownloadWillBegin/Progress come back false. `relay-session.test.ts
 > list scripts with Debugger class` flakes intermittently (passes on retry).
-Neither is a regression signal for unrelated changes. Careful: `pnpm test`
-passes `-u`, so these failing snapshot tests get rewritten with wrong values —
-always review the test-file git diff after a full run.
+Neither is a regression signal for unrelated changes. `pnpm test` no longer
+passes `-u` (Nov 2026): a test failing under load rewrote its inline snapshot
+in the working copy and a later `git add` could commit it (seen with the
+recorder and tab-group tests). Update expectations with `pnpm test:update -t
+"<name>"` for the test you changed and review the test-file diff.
 
 ## Toolbar plus menus (Oct 2026)
 

@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "test": "pnpm --filter better-playwriter test",
+    "test:update": "pnpm --filter better-playwriter test:update",
     "watch": "pnpm -r watch",
     "format": "prettier --write .",
     "cli": "pnpm --filter better-playwriter cli",

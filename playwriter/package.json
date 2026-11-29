@@ -12,7 +12,8 @@
     "cli": "vite-node src/cli.ts",
     "typecheck": "tsc",
     "mcp": "vite-node src/mcp.ts",
-    "test": "vitest run -u",
+    "test": "vitest run",
+    "test:update": "vitest run -u",
     "test:watch": "vitest"
   },
   "bin": {
