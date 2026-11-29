@@ -393,6 +393,8 @@ function getAxRole(node: Protocol.Accessibility.AXNode): string {
 
 // Chrome reports an implicit level for every listitem, so only show it where it means something
 const LEVEL_ROLES = new Set(['heading', 'treeitem'])
+// Fields whose value is what the user typed or picked: the line shows it, so a check needs no extra read.
+const VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton'])
 
 /** Element state in Playwright aria snapshot syntax, e.g. `[checked] [level=2]`. */
 export function getAxState(node: Protocol.Accessibility.AXNode): string | undefined {
@@ -409,6 +411,10 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
   if (pressed === 'true') parts.push('[pressed]')
   if (pressed === 'mixed') parts.push('[pressed=mixed]')
   if (props.get('selected') === 'true') parts.push('[selected]')
+  const value = getAxValueString(node.value).replace(/\s+/g, ' ').trim()
+  if (value && VALUE_ROLES.has(getAxRole(node)) && value !== getAxValueString(node.name).trim()) {
+    parts.push(`[value=${JSON.stringify(value.length > 60 ? `${value.slice(0, 60)}…` : value)}]`)
+  }
   return parts.length > 0 ? parts.join(' ') : undefined
 }
 
@@ -1363,6 +1369,11 @@ export async function getAriaSnapshot({
     // interactive elements the AI can target.
     const promotedContentEditableIds = new Set<Protocol.DOM.BackendNodeId>()
     for (const [, domInfo] of domByBackendId) {
+      // A password never goes into a snapshot, not even masked.
+      if (domInfo.nodeName.toUpperCase() === 'INPUT' && domInfo.attributes.get('type')?.toLowerCase() === 'password') {
+        const axNode = axByBackendId.get(domInfo.backendNodeId)
+        if (axNode) delete axNode.value
+      }
       if (!isContentEditable(domInfo.attributes.get('contenteditable'))) {
         continue
       }

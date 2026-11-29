@@ -746,7 +746,7 @@ export async function describeHiddenRegions(page: Page): Promise<string> {
  * Lists that scroll inside the page. An app often keeps only the rows near the viewport in the page, so a
  * snapshot of such a list looks complete while most of its rows are missing.
  */
-function findScrollingLists(root: any): Array<{ role: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number }> {
+function findScrollingLists(root: any): Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number }> {
   const view = (globalThis as any).window
   const listSelector = '[role=listbox],[role=list],[role=grid],[role=treegrid],[role=tree],[role=feed],[role=log],[role=table],ul,ol,table,[aria-label],[aria-labelledby]'
   const rowSelector = '[role=option],[role=row],[role=listitem],[role=treeitem],[role=article],li,tr'
@@ -802,7 +802,7 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
     const keyed = selector ? rows.filter((row) => row.matches(selector) || row.querySelector(selector)).length : 0
     return { key, keyed }
   }
-  const found: Array<{ role: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number; height: number }> = []
+  const found: Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number; height: number }> = []
   for (const scroller of all) {
     if (scroller.clientHeight <= 40 || scroller.scrollHeight <= scroller.clientHeight * 1.5 || scroller === view.document.body) {
       continue
@@ -846,8 +846,14 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
     if (rowElements.length < 2) {
       continue
     }
+    // A position the page sets to one value on every row, often 0, tells nothing about the order.
+    const positions = rowElements
+      .slice(0, 50)
+      .map((row) => row.getAttribute('aria-posinset') ?? row.querySelector('[aria-posinset]')?.getAttribute('aria-posinset'))
+      .filter((value) => value != null)
     found.push({
       role: list.getAttribute('role') || list.tagName.toLowerCase(),
+      flat: positions.length >= Math.min(3, rowElements.length) && new Set(positions).size === 1 ? positions[0] : '',
       name: nameOf(list),
       rows: rowElements.length,
       // The page may say how many rows the whole list has.
@@ -862,7 +868,7 @@ function findScrollingLists(root: any): Array<{ role: string; name: string; rows
   return found
     .sort((a, b) => b.height - a.height)
     .slice(0, 3)
-    .map(({ role, name, rows, total, shown, atEnd, key, keyed }) => ({ role, name, rows, total, shown, atEnd, key, keyed }))
+    .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
 }
 
 export async function describeScrollingLists(target: Page | Locator): Promise<string> {
@@ -881,7 +887,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''} Recipe: skill --ref snapshots, "Collect a list".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''} Recipe: skill --ref snapshots, "Collect a list".]`
     })
     .join('\n')
 }

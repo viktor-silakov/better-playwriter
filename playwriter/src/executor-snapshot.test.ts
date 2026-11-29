@@ -275,6 +275,35 @@ describe('agent snapshot views', () => {
     expect(stoppedRead.ms).toBeLessThan(9000)
   }, 60000)
 
+  it('shows what a field holds, except a password', async () => {
+    const result = await executor.execute(`
+      const fieldPage = await context.newPage()
+      await fieldPage.setContent('<main><input aria-label="Title" value="Weekly notes"><input type="password" aria-label="Secret" value="hunter2"><div contenteditable aria-label="To"><span contenteditable="false">Ann Lee</span>; Bo Kim</div><select aria-label="Size"><option>Small</option><option selected>Large</option></select><input aria-label="Empty"></main>')
+      const text = await snapshot({ page: fieldPage, showDiffSinceLastCall: false })
+      await fieldPage.close()
+      return text
+    `, { timeout: 30000 })
+    expect(result.isError).toBe(false)
+    expect(result.text).toMatch(/textbox "Title" \[value="Weekly notes"\]/)
+    expect(result.text).toMatch(/textbox "To" \[value="Ann Lee; Bo Kim"\] \[use ref\]/)
+    expect(result.text).toMatch(/combobox "Size" \[value="Large"\]/)
+    expect(result.text).not.toContain('hunter2')
+    expect(result.text).not.toMatch(/"Secret" \[value/)
+    expect(result.text).not.toMatch(/"Empty" \[value/)
+  }, 60000)
+
+  it('says when every row of a scrolling list has the same aria-posinset', async () => {
+    const result = await executor.execute(`
+      const listPage = await context.newPage()
+      const rows = Array.from({ length: 40 }, (_, i) => '<div role="option" aria-posinset="0" data-id="r' + i + '" style="height:30px">Row ' + i + '</div>').join('')
+      await listPage.setContent('<div style="height:120px;overflow-y:auto"><div role="listbox" aria-label="Rows">' + rows + '</div></div>')
+      const text = await snapshot({ page: listPage, mode: 'compact', showDiffSinceLastCall: false })
+      await listPage.close()
+      return text.split('\\n').filter((line) => line.startsWith('[scrolls')).join('\\n')
+    `, { timeout: 30000 })
+    expect(result.text).toContain('Every row has aria-posinset="0", so it gives no order: keep rows in screen order.')
+  }, 60000)
+
   it('notes a list that scrolls inside the page and explains an index past the last row', async () => {
     const result = await executor.execute(`
       const listPage = await context.newPage()
