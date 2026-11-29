@@ -3382,7 +3382,7 @@ export class PlaywrightExecutor {
           return (await body.count()) ? { text: (await body.innerText()).trim(), from: 'body' } : { text: (await pane!.innerText()).trim(), from: 'pane' }
         }
         await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
-        const results: Array<{ id: string; row: string; text: string; from: 'body' | 'pane'; fresh: boolean }> = []
+        const results: Array<{ id: string; row: string; text: string; from: 'body' | 'pane'; fresh: boolean; check?: string }> = []
         const opened = new Set<string>()
         let step = 300
         for (let round = 0; round < 60 && results.length < count; round++) {
@@ -3436,7 +3436,17 @@ export class PlaywrightExecutor {
               // Found again for each row: a pane can replace its body element on each click.
               pane = landmarks.nth(best)
             }
-            results.push({ id, row: rowText, ...(await readBody()), fresh })
+            const read = await readBody()
+            // A read that may be wrong says why, so the caller checks those rows and trusts the rest.
+            const same = results.findIndex((earlier) => earlier.text === read.text)
+            const check = !fresh
+              ? 'the pane did not change after the click'
+              : read.from === 'pane'
+                ? 'no separate body: the text is the whole pane'
+                : same >= 0
+                  ? `same text as row ${same}`
+                  : undefined
+            results.push({ id, row: rowText, ...read, fresh, ...(check && { check }) })
           }
           if (results.length >= count || redrawn) {
             continue

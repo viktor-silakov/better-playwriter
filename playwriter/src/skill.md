@@ -35,7 +35,7 @@ For an unfamiliar page, get a short accessibility snapshot. Act on a returned re
 return await snapshot({ page: state.page })
 ```
 
-To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills: `state.rows = await openEachRow({ page: state.page, count: 10 })` with `--timeout 60000`, passing `list` when the page has several. It returns `[{ id, row, text, from, fresh }]`; with `from: 'body'` and `fresh: true` a short text is the whole message: no need to check it again. `await collectRows({ page: state.page, count: 100 })` collects the rows of such a list as `[{ id, text }]`.
+To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills: `state.rows = await openEachRow({ page: state.page, count: 10 })` with `--timeout 60000`, passing `list` when the page has several. It returns `[{ id, row, text, from, fresh, check }]`: look again only at rows with `check`, which says why the read may be wrong. `await collectRows({ page: state.page, count: 100 })` collects the rows of such a list as `[{ id, text }]`.
 
 When you already know the unique control and expected outcome, combine the action and verification in the same execute. Return just the result:
 
