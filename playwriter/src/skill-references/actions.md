@@ -69,7 +69,7 @@ await snapshot({ page: state.page, search: /my text/ })
 // If verifying visual layout specifically, use screenshotWithAccessibilityLabels instead
 ```
 
-**2. Assuming paste/upload worked**
+**2. Uploading files: file chooser or setInputFiles, then check it worked**
 Clipboard paste (`Meta+v`) can silently fail. For file uploads, prefer file input:
 
 ```js
