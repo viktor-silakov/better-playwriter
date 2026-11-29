@@ -835,6 +835,8 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
       list = inside ?? scroller
     }
     let rowElements: any[] = [...scroller.querySelectorAll(rowSelector)]
+    // A row can hold items of its own (reactions, attachments): only the outermost ones are rows.
+    rowElements = rowElements.filter((row) => !row.parentElement?.closest(rowSelector) || !scroller.contains(row.parentElement.closest(rowSelector)))
     if (rowElements.length < 2) {
       // Rows without a role: the children of the first element under the scroller that has several. A list
       // that keeps only some rows in the page pads them with empty spacers: look past those.
@@ -2833,7 +2835,10 @@ export class PlaywrightExecutor {
                 .map((note) =>
                   !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note)
                     ? note
-                    : note.replace(/ More rows load[\s\S]*\]$/, " Its scrollRegion, openEachRow and collectRows calls are in this page's first [scrolls] note.]"),
+                    : note.replace(/ More rows load[\s\S]*\]$/, (tail) => {
+                        const rowKey = /Track rows by their (\S+) attribute/.exec(tail)?.[1]
+                        return `${rowKey ? ` Rows carry ${rowKey}.` : ''} Its scrollRegion, openEachRow and collectRows calls are in this page's first [scrolls] note.]`
+                      }),
                 )
                 .join('\n')
             : ''
@@ -3514,31 +3519,45 @@ export class PlaywrightExecutor {
             throw new Error(`${helper}: the list locator matched 0 elements (${list}). Take a snapshot to find the list.`)
           })
         }
-        // No key given: the id or data attribute that most rows carry, each with its own value.
+        // No key given for a list passed in: the row attribute the [scrolls] note finds, when the note is about
+        // this list. Both must agree, or the helper tracks parts of rows the note does not mean.
+        if (!key) {
+          const main = await mainScrollingList(listEl.page()).catch(() => undefined)
+          const mainHandle = main?.key ? await main.list.elementHandle().catch(() => null) : null
+          const sameList = mainHandle ? await listEl.evaluate((node: any, other: any) => node.contains(other) || other.contains(node), mainHandle).catch(() => false) : false
+          key = sameList ? main!.key : undefined
+        }
+        // Else the id or data attribute that most rows carry, each with its own value: the row's own first, then
+        // a data attribute inside it. A plain id inside a row is usually on one of its parts.
         key ||= await listEl.evaluate((listNode: any) => {
           let rows: any[] = [...listNode.querySelectorAll('[role=option],[role=row],[role=listitem],[role=treeitem],[role=article],li,tr')]
+          rows = rows.filter((row) => !rows.some((other) => other !== row && other.contains(row)))
           if (rows.length < 2) rows = [...listNode.children]
-          const carriers = new Map<string, number>()
-          const values = new Map<string, Set<string>>()
-          for (const row of rows.slice(0, 60)) {
-            const seen = new Set<string>()
-            for (const element of [row, ...row.querySelectorAll('*')].slice(0, 200)) {
-              for (const attribute of element.attributes) {
-                const name = attribute.name
-                if ((name !== 'id' && !name.startsWith('data-')) || !attribute.value || attribute.value.length > 80 || seen.has(name)) continue
-                seen.add(name)
-                carriers.set(name, (carriers.get(name) ?? 0) + 1)
-                values.set(name, (values.get(name) ?? new Set()).add(attribute.value))
+          const sample = rows.slice(0, 60)
+          const rank = (name: string) => (name.startsWith('data-') && /(?:id|key)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
+          const pick = (inside: boolean) => {
+            const carriers = new Map<string, number>()
+            const values = new Map<string, Set<string>>()
+            for (const row of sample) {
+              const seen = new Set<string>()
+              for (const element of inside ? [...row.querySelectorAll('*')].slice(0, 200) : [row]) {
+                for (const attribute of element.attributes) {
+                  const name = attribute.name
+                  const allowed = inside ? name.startsWith('data-') : name === 'id' || name.startsWith('data-')
+                  if (!allowed || !attribute.value || attribute.value.length > 80 || seen.has(name)) continue
+                  seen.add(name)
+                  carriers.set(name, (carriers.get(name) ?? 0) + 1)
+                  values.set(name, (values.get(name) ?? new Set()).add(attribute.value))
+                }
               }
             }
+            return (
+              [...carriers]
+                .filter(([name, carried]) => carried >= 2 && carried >= sample.length * 0.6 && (values.get(name)?.size ?? 0) >= carried - 1)
+                .sort((a, b) => rank(a[0]) - rank(b[0]) || b[1] - a[1])[0]?.[0] ?? ''
+            )
           }
-          const sample = Math.min(rows.length, 60)
-          const rank = (name: string) => (name.startsWith('data-') && /(?:id|key)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
-          return (
-            [...carriers]
-              .filter(([name, carried]) => carried >= 2 && carried >= sample * 0.6 && (values.get(name)?.size ?? 0) >= carried - 1)
-              .sort((a, b) => rank(a[0]) - rank(b[0]) || b[1] - a[1])[0]?.[0] ?? ''
-          )
+          return pick(false) || pick(true)
         })
         if (!key) {
           throw new Error(`${helper}: found no attribute that tells the rows apart. Pass key: one, e.g. key: 'data-id'; getCleanHTML of one row shows its attributes.`)
@@ -3596,7 +3615,8 @@ export class PlaywrightExecutor {
               await listEl.locator(`[${key}]`).evaluateAll(
                 (rows: any[], name: string) =>
                   rows
-                    .filter((row) => row.getBoundingClientRect().height > 0)
+                    // Only the outermost element with the key is a row: one nested in another is a part of it.
+                    .filter((row) => row.getBoundingClientRect().height > 0 && !row.parentElement?.closest(`[${name}]`))
                     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
                     .map((row) => row.getAttribute(name) as string),
                 key,
@@ -3686,7 +3706,8 @@ export class PlaywrightExecutor {
           listEl.locator(`[${key}]`).evaluateAll(
             (rows: any[], name: string) =>
               rows
-                .filter((row) => row.getBoundingClientRect().height > 0)
+                // Only the outermost element with the key is a row: one nested in another is a part of it.
+                    .filter((row) => row.getBoundingClientRect().height > 0 && !row.parentElement?.closest(`[${name}]`))
                 .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
                 .map((row) => [row.getAttribute(name) as string, String(row.innerText).trim()] as [string, string]),
             key,

@@ -376,6 +376,22 @@ describe('agent snapshot views', () => {
     ])
   }, 120000)
 
+  it('collectRows tracks whole rows, not their parts with ids or nested items', async () => {
+    const result = await executor.execute(`
+      const chatPage = await context.newPage()
+      const rows = Array.from({ length: 60 }, (_, i) => '<div role="listitem" data-mid="m' + i + '" style="height:40px"><span id="author-' + i + '">Ann</span> <span id="time-' + i + '">10:' + i + '</span><p id="body-' + i + '">Message ' + i + '</p><div role="listitem" id="reaction-' + i + '"></div></div>').join('')
+      await chatPage.setContent('<div role="list" aria-label="Chat history" style="height:200px;overflow-y:auto">' + rows + '</div>')
+      await chatPage.evaluate(() => { const list = document.querySelector('[role=list]'); list.scrollTop = list.scrollHeight })
+      const collected = await collectRows({ list: chatPage.getByRole('list', { name: 'Chat history' }), count: 50 })
+      await chatPage.close()
+      return JSON.stringify(collected.map((row) => row.id))
+    `, { timeout: 60000 })
+    const ids = JSON.parse(result.text.replace('[return value] ', ''))
+    expect(ids).toHaveLength(50)
+    expect(ids[0]).toBe('m10')
+    expect(ids[49]).toBe('m59')
+  }, 90000)
+
   it('marks the current item of a set', async () => {
     const result = await executor.execute(`
       const navPage = await context.newPage()
@@ -562,7 +578,7 @@ describe('agent snapshot views', () => {
       ]
     `)
     expect(scoped).toEqual([
-      '[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. Its scrollRegion, openEachRow and collectRows calls are in this page\'s first [scrolls] note.]',
+      '[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. Rows carry data-id. Its scrollRegion, openEachRow and collectRows calls are in this page\'s first [scrolls] note.]',
     ])
     // The whole note comes once per document; later snapshots, searches too, get its first sentence.
     const searches = await executor.execute(`
