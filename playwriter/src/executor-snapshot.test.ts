@@ -910,18 +910,21 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))).toEqual({ failed: 'failed', text: 'clicked' })
   }, 60000)
 
-  it('names the options of a select that lacks the asked one', async () => {
+  it('names the options of a select that lacks the asked one, and marks a control in a closed shadow root', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
-      await p.setContent('<a href="#x">Home</a><select aria-label="Size"><option>Small</option><option>Large</option></select>')
+      await p.setContent('<a href="#x">Home</a><select aria-label="Size"><option>Small</option><option>Large</option></select><div id="host"></div>')
+      await p.evaluate(() => { const root = document.querySelector('#host').attachShadow({ mode: 'closed' }); root.innerHTML = '<button>Hidden action</button>' })
       const run = async (action) => { const started = Date.now(); const message = await action().catch((error) => error.message); return { message, ms: Date.now() - started } }
       const select = await run(() => p.getByLabel('Size').selectOption('Medium', { timeout: 20000 }))
+      const view = await snapshot({ page: p })
       await p.close()
-      return JSON.stringify({ select })
+      return JSON.stringify({ select, view })
     `, { timeout: 90000 })
-    const { select } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    const { select, view } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect(select.message).toContain('has no option "Medium". Its options: "Small", "Large".')
     expect(select.ms).toBeLessThan(9000)
+    expect(view, view).toMatch(/button "Hidden action" \[use ref\] @e\d+/)
   }, 120000)
 
   it('names visible iframes that a page snapshot does not include', async () => {

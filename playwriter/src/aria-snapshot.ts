@@ -306,6 +306,8 @@ type DomNodeInfo = {
   backendNodeId: Protocol.DOM.BackendNodeId
   nodeName: string
   attributes: Map<string, string>
+  /** 'closed' on the root of a closed shadow tree: Playwright cannot look inside it. */
+  shadowRootType?: string
 }
 
 function toAttributeMap(attributes?: string[]): Map<string, string> {
@@ -1129,6 +1131,7 @@ function buildDomIndex(nodes: Protocol.DOM.Node[]): {
       backendNodeId: node.backendNodeId,
       nodeName: node.nodeName,
       attributes: toAttributeMap(node.attributes),
+      shadowRootType: node.shadowRootType,
     }
     domById.set(node.nodeId, info)
     domByBackendId.set(node.backendNodeId, info)
@@ -1200,12 +1203,18 @@ function findSnapshotScope(marker: string) {
  */
 async function getFlattenedDocument(session: ICDPSession): Promise<Protocol.DOM.Node[]> {
   const release = await holdDomains(session, ['DOM'])
-  const document = session.send('DOM.getFlattenedDocument', { depth: -1, pierce: true })
-  const released = release()
   try {
-    return (await document).nodes
+    const { nodes } = await session.send('DOM.getFlattenedDocument', { depth: -1, pierce: true })
+    // The flattened document leaves shadow roots out: a parent id it lacks is one. Ask for those while the
+    // DOM agent is on, so a control inside a closed root (which Playwright cannot locate) can say "use ref".
+    const known = new Set(nodes.map((node) => node.nodeId))
+    const roots = [...new Set(nodes.flatMap((node) => (node.parentId !== undefined && !known.has(node.parentId) ? [node.parentId] : [])))].slice(0, 20)
+    const described = await Promise.all(
+      roots.map((nodeId) => session.send('DOM.describeNode', { nodeId }).then(({ node }) => ({ ...node, nodeId }), () => undefined)),
+    )
+    return [...nodes, ...described.filter((node): node is Protocol.DOM.Node => Boolean(node?.shadowRootType))]
   } finally {
-    await released
+    await release()
   }
 }
 
@@ -1700,8 +1709,17 @@ export async function getAriaSnapshot({
     // Playwright gives it no role, and getByRole('textbox') does not find it.
     const refOnly = new Set<string>()
     if (references.size) {
+      // Inside a closed shadow root Playwright's locators find nothing: only the ref reaches the element.
+      const byNodeId = new Map([...domByBackendId.values()].map((info) => [info.nodeId, info]))
+      const inClosedShadow = (info: DomNodeInfo | undefined) => {
+        for (let current = info, hops = 0; current && hops < 60; current = current.parentId !== undefined ? byNodeId.get(current.parentId) : undefined, hops++) {
+          if (current.shadowRootType === 'closed') return true
+        }
+        return false
+      }
       for (const entry of renderedRefs) {
         const dom = entry.backendNodeId === undefined ? undefined : domByBackendId.get(entry.backendNodeId)
+        if (inClosedShadow(dom)) refOnly.add(entry.ref)
         if (entry.role === 'textbox' && dom && !['INPUT', 'TEXTAREA'].includes(dom.nodeName.toUpperCase()) && !dom.attributes.get('role')) {
           refOnly.add(entry.ref)
         }
