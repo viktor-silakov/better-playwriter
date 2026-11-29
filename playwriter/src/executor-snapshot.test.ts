@@ -315,7 +315,7 @@ describe('agent snapshot views', () => {
         document.querySelector('#ribbon').textContent = 'Selected ' + i
         setTimeout(() => { document.querySelector('h2').textContent = 'Subject ' + i; const article = document.createElement('article'); article.textContent = i === 3 || i === 4 ? 'Same' : 'Body ' + i; document.querySelector('article').replaceWith(article) }, 300)
       })))
-      const read = await openEachRow({ list: paneTest.getByRole('listbox'), key: 'data-key', count: 10 })
+      const read = await openEachRow({ page: paneTest, count: 10 })
       await paneTest.close()
       return JSON.stringify(read)
     `, { timeout: 60000 })
@@ -423,7 +423,7 @@ describe('agent snapshot views', () => {
     expect(again).toMatchObject({ scrolled: true, atEnd: true })
     expect(plain).toMatchInlineSnapshot(`
       [
-        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). To open each row and read the pane it fills: await openEachRow({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
+        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it; tracking by it leaves out the others, often dividers or headers). To open each row and read the pane it fills: await openEachRow({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
       ]
     `)
     await executor.execute(`

@@ -871,6 +871,20 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
     .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
 }
 
+/** The tallest named list that scrolls inside the page, as a locator, with the attribute its rows carry. */
+async function mainScrollingList(page: Page): Promise<{ list: Locator; key: string } | undefined> {
+  const lists = (await evaluateIsolated({ target: page, fn: `(${findScrollingLists.toString()})(document)` })) as ReturnType<typeof findScrollingLists>
+  const found = lists.find((list) => list.name)
+  if (!found) {
+    return undefined
+  }
+  const start = new RegExp(`^${found.name.split(/\s+/).slice(0, 2).join(' ').slice(0, 24).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`)
+  const list = LOCATABLE_REGION_ROLES.has(found.role)
+    ? page.getByRole(found.role as Parameters<Page['getByRole']>[0], { name: start }).first()
+    : page.getByLabel(start).first()
+  return { list, key: found.key }
+}
+
 export async function describeScrollingLists(target: Page | Locator): Promise<string> {
   const lists =
     'goto' in target
@@ -888,7 +902,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''} To collect rows: skill --ref snapshots --section "Collect a list".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''} To collect rows: skill --ref snapshots --section "Collect a list".]`
     })
     .join('\n')
 }
@@ -3267,19 +3281,55 @@ export class PlaywrightExecutor {
 
       // Open each row of a list in screen order and read the pane the click fills. The pane is the region
       // whose text changes after the first click, unless the caller names it.
-      const openEachRow = async (options: { list: Locator; key: string; pane?: Locator; count?: number }) => {
-        const { list, key, count = 10 } = options ?? ({} as { list: Locator; key: string })
-        if (!list || typeof (list as Locator).count !== 'function') {
-          throw new Error("openEachRow requires list: a locator of the list, e.g. openEachRow({ list: state.page.getByRole('listbox').first(), key: 'data-id' }).")
+      const openEachRow = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
+        const { count = 10 } = options ?? {}
+        let { list, key } = options ?? {}
+        // No list given: the tallest named list that scrolls inside the page, the one a [scrolls] note names first.
+        if (!list && options?.page) {
+          const main = await mainScrollingList(options.page)
+          list = main?.list
+          key ||= main?.key || undefined
         }
-        if (typeof key !== 'string' || !key) {
-          throw new Error("openEachRow requires key: the row attribute the [scrolls] note names, e.g. key: 'data-id'.")
+        if (!list || typeof (list as Locator).count !== 'function') {
+          throw new Error("openEachRow requires list: a locator of the list, e.g. openEachRow({ list: state.page.getByRole('listbox').first() }), or page: a page with a named list that scrolls.")
+        }
+        if (key !== undefined && (typeof key !== 'string' || !key)) {
+          throw new Error("openEachRow: key is the row attribute the [scrolls] note names, e.g. key: 'data-id', or leave it out.")
         }
         const listEl = list.first()
         if ((await list.count()) === 0) {
           await listEl.waitFor({ state: 'attached', timeout: SNAPSHOT_SCOPE_WAIT_MS }).catch(() => {
             throw new Error(`openEachRow: the list locator matched 0 elements (${list}). Take a snapshot to find the list.`)
           })
+        }
+        // No key given: the id or data attribute that most rows carry, each with its own value.
+        key ||= await listEl.evaluate((listNode: any) => {
+          let rows: any[] = [...listNode.querySelectorAll('[role=option],[role=row],[role=listitem],[role=treeitem],[role=article],li,tr')]
+          if (rows.length < 2) rows = [...listNode.children]
+          const carriers = new Map<string, number>()
+          const values = new Map<string, Set<string>>()
+          for (const row of rows.slice(0, 60)) {
+            const seen = new Set<string>()
+            for (const element of [row, ...row.querySelectorAll('*')].slice(0, 200)) {
+              for (const attribute of element.attributes) {
+                const name = attribute.name
+                if ((name !== 'id' && !name.startsWith('data-')) || !attribute.value || attribute.value.length > 80 || seen.has(name)) continue
+                seen.add(name)
+                carriers.set(name, (carriers.get(name) ?? 0) + 1)
+                values.set(name, (values.get(name) ?? new Set()).add(attribute.value))
+              }
+            }
+          }
+          const sample = Math.min(rows.length, 60)
+          const rank = (name: string) => (name.startsWith('data-') && /(?:id|key)$/i.test(name) ? 0 : name === 'id' ? 1 : 2)
+          return (
+            [...carriers]
+              .filter(([name, carried]) => carried >= 2 && carried >= sample * 0.6 && (values.get(name)?.size ?? 0) >= carried - 1)
+              .sort((a, b) => rank(a[0]) - rank(b[0]) || b[1] - a[1])[0]?.[0] ?? ''
+          )
+        })
+        if (!key) {
+          throw new Error("openEachRow: found no attribute that tells the rows apart. Pass key: one, e.g. key: 'data-id'; getCleanHTML of one row shows its attributes.")
         }
         const listPage = listEl.page()
         const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
