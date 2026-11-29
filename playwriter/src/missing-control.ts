@@ -214,6 +214,15 @@ function stopEarly(
   // "stopped" message before this explanation is ready.
   const stop = async (reason: string, seenNames: string[]) => {
     const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
+    // A field that getByRole cannot see (an editable div) is often found by its label.
+    const byLabel = asked
+      ? await scriptActions
+          .exit(async () => {
+            const label = asked.literal ?? new RegExp(asked.name.slice(1, asked.name.lastIndexOf('/')))
+            return lookupFrame(locator).getByLabel(label).count() as Promise<number>
+          })
+          .catch(() => 0)
+      : 0
     if (settled) {
       return undefined
     }
@@ -226,7 +235,7 @@ function stopEarly(
       )
     }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
     )
   }
   const watch = (async () => {

@@ -271,6 +271,8 @@ const data = await state.page.evaluate(async (url) => {
 }, 'https://example.com/protected/resource')
 ```
 
+**Type-ahead fields** (recipients, tags, search with suggestions): after typing, click the matching `option` the field offers and check it turned into a chip or token; Enter alone can leave plain text.
+
 **Read and set cookies** - `context.cookies(url)`, `context.addCookies()` and `route.fetch()` work. Always pass a URL to `context.cookies()`: without one it returns every cookie in the user profile. `context.clearCookies()` throws, because it would delete cookies for every site.
 
 ```js
