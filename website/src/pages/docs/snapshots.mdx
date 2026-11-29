@@ -25,6 +25,8 @@ await snapshot({ page: state.page })
 
 Each interactive line ends with a **Playwright locator** you can pass directly to `state.page.locator()`. If multiple elements share the same locator, a `>> nth=N` suffix is added to make it unique.
 
+Lines can carry marks: `[value="…"]` shows what a text field, combobox or spin button holds (a password never), `[current]` marks the current item of a set (`aria-current`), and `[use ref]` marks an element `getByRole` does not find, so act on its ref.
+
 ## Options
 
 | Parameter | Type | Default | Description |
@@ -122,6 +124,18 @@ await state.page.locator('[data-testid="docs-link"]').click()
 
 **Never invent selectors.** The snapshot output IS the selector. Use it directly.
 
+## Lists that scroll inside the page
+
+Mail, chat and history views keep only the rows near the viewport in the page. A snapshot of such a page ends with a `[scrolls: …]` note: which list scrolls, how much of it is shown, the row attribute to track rows by, and ready calls for the helpers below.
+
+```js
+await scrollRegion({ locator: state.page.getByRole('list').first(), by: -1500 })  // load older rows
+const rows = await collectRows({ page: state.page, count: 100 })   // [{ id, text }] in screen order
+const read = await openEachRow({ page: state.page, count: 10 })     // [{ id, row, text, from, fresh, check }]
+```
+
+`collectRows` scrolls the way new rows load (up in a history) and keeps each row's whole text. `openEachRow` clicks rows in screen order from the top, finds the pane that changes, and waits until it holds still and its body has come; `check` marks a read that may be wrong (the pane did not change, it had no separate body, or the text repeats an earlier row). Both find the tallest named list and its row attribute by themselves; pass `list` or `key` to choose. Give such an execute `--timeout 60000`.
+
 ## Alternative content methods
 
 ### getCleanHTML
@@ -135,7 +149,7 @@ await getCleanHTML({ locator: state.page, showDiffSinceLastCall: false })
 await getCleanHTML({ locator: state.page, includeStyles: true })  // keep class/style attrs
 ```
 
-Supports the same **search** and **diffing** behavior as `snapshot()`.
+With a locator, the result starts with the element itself, so its own attributes, such as a row's id, are there too. Supports the same **search** and **diffing** behavior as `snapshot()`.
 
 ### getPageMarkdown
 

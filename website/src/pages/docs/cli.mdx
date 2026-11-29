@@ -165,6 +165,7 @@ better-playwriter recorder status                # list active recordings and th
 ```bash
 better-playwriter logfile                        # print log file path
 better-playwriter skill                          # print agent instructions
+better-playwriter skill --ref snapshots --section "Collect a list"  # print one part of a topic
 better-playwriter completions install            # install shell completions (zsh/bash)
 ```
 
@@ -190,6 +191,9 @@ Code executed with `-e` or `-f` has access to:
 | `require` | Load Node.js modules (e.g. `require('node:fs')`) |
 | `snapshot` | Get a short interactive accessibility snapshot |
 | `elementForRef` | Resolve a snapshot ref to its DOM element |
+| `scrollRegion` | Scroll the element that really scrolls, such as a list inside the page |
+| `openEachRow` | Open each row of a list in screen order and read the pane it fills |
+| `collectRows` | Collect the rows of a list that loads more as it scrolls |
 | `getCDPSession` | Send raw CDP commands |
 | `createDebugger` | Set breakpoints, step through code |
 | `createEditor` | Live-edit page scripts and CSS |
