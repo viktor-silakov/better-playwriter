@@ -331,7 +331,7 @@ describe('agent snapshot views', () => {
     const { whole, scoped } = JSON.parse(result.text.replace('[return value] ', ''))
     expect(whole).toMatchInlineSnapshot(`
       [
-        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. Recipes in skill --ref snapshots: "Collect a list", or "Open each row of a list" to read the pane each row fills.]",
+        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. Recipe: skill --ref snapshots --section "Collect a list"; to read the pane each row fills, --section "Open each row".]",
       ]
     `)
     expect(scoped).toEqual(whole)
@@ -356,7 +356,7 @@ describe('agent snapshot views', () => {
     expect(again).toMatchObject({ scrolled: true, atEnd: true })
     expect(plain).toMatchInlineSnapshot(`
       [
-        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). Recipes in skill --ref snapshots: "Collect a list", or "Open each row of a list" to read the pane each row fills.]",
+        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). Recipe: skill --ref snapshots --section "Collect a list"; to read the pane each row fills, --section "Open each row".]",
       ]
     `)
     await executor.execute(`

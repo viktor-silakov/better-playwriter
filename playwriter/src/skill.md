@@ -19,7 +19,7 @@ better-playwriter -s 1 -e 'state.page = await context.newPage(); await state.pag
 
 An execute stops after 10 seconds. For a slow page or a long wait pass `--timeout 30000`; there is no upper limit. Navigation waits three quarters of it, 60 seconds at most; actions give up after 15 seconds at most unless you pass them a `timeout`.
 
-Use one short word for tab groups. To load details, run `better-playwriter skill --ref snapshots` and substitute another topic from the table below.
+Use one short word for tab groups. To load details, run `better-playwriter skill --ref snapshots` and substitute another topic from the table below; add `--section "<words>"` to print one part.
 
 ## Use the requested browser and tab
 

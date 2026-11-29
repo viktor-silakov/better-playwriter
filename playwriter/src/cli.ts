@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { COMMAND_NAME } from './brand.js'
-import { skillReferenceNames } from './skill-references.js'
+import { skillReferenceNames, skillSection } from './skill-references.js'
 import { readEnv, dataPath } from './runtime-config.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1278,10 +1278,18 @@ cli.command('logfile', 'Print the path to the relay server log file').action(() 
 cli
   .command('skill', 'Print core agent instructions or a topic reference')
   .option('--ref <topic>', z.enum(skillReferenceNames).optional().describe(`Print one topic: ${skillReferenceNames.join(', ')}`))
-  .action(({ ref }) => {
+  .option('--section <words>', z.string().optional().describe('With --ref, print only the part whose title contains these words'))
+  .action(({ ref, section }) => {
     const sourceDir = path.join(__dirname, '..', 'src')
     const skillPath = ref ? path.join(sourceDir, 'skill-references', `${ref}.md`) : path.join(sourceDir, 'skill.md')
-    process.stdout.write(fs.readFileSync(skillPath, 'utf-8'))
+    const text = fs.readFileSync(skillPath, 'utf-8')
+    if (!section) {
+      process.stdout.write(text)
+      return
+    }
+    const part = skillSection(text, section)
+    process.stdout.write(part.text)
+    if (!part.found) process.exitCode = 1
   })
 
 cli.help()
