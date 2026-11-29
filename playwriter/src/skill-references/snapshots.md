@@ -51,7 +51,7 @@ await scrollRegion({ locator: list, by: -100000 }) // "the first 10" start at th
 let step = 300
 for (let round = 0; round < 20 && sizes.length < 10; round++) {
   const ids = await list.locator('[data-id]').evaluateAll((rows) =>
-    rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((row) => row.dataset.id))
+    rows.filter((row) => row.getBoundingClientRect().height > 0).sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((row) => row.dataset.id))
   let redrawn = false
   for (const id of ids.filter((id) => !opened.has(id)).slice(0, 10 - sizes.length)) {
     const row = list.locator(`[data-id="${id}"]`)
@@ -68,11 +68,13 @@ for (let round = 0; round < 20 && sizes.length < 10; round++) {
       text = now
     }
     // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.
-    for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes); i++) {
+    for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes.map((size) => size.pane)); i++) {
       await state.page.waitForTimeout(250)
       text = await pane.innerText()
     }
-    sizes.push(text.length)
+    // The header can be most of the pane: the body is the document or article inside it, when there is one.
+    const body = pane.locator('[role=document], article').first()
+    sizes.push({ pane: text.length, body: (await body.count()) ? (await body.innerText()).length : null })
   }
   // Less than the visible height: a longer jump skips rows the page never drew.
   if (sizes.length < 10 && !redrawn) step = Math.round((await scrollRegion({ locator: list, by: step })).viewHeight * 0.7) || step
