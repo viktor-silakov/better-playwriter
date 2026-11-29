@@ -355,7 +355,8 @@ let remoteTunnel: RemoteTunnelRuntime | null = null
  * A message sink for relay-bound responses: the local relay, or a tunneled relay
  * bound to the runtime that accepted it (so work can check it was not revoked).
  */
-type RelayMessageSink = { send(message: any): void; remoteRuntime?: RemoteTunnelRuntime }
+/** local: the relay on this machine, as opposed to a Remote control tunnel. */
+type RelayMessageSink = { send(message: any): void; remoteRuntime?: RemoteTunnelRuntime; local?: true }
 /** Active relay connections arriving through the tunnel, keyed by tunnelId:connId. */
 const remoteRelayConnections = new Map<string, { send(message: any): void }>()
 
@@ -502,7 +503,16 @@ class ConnectionManager {
           sendToLocalRelay({ error: { code: -32700, message: `Error parsing message: ${error.message}` } })
           return
         }
-        await dispatchRelayMessage(message, localRelaySink)
+        // A reply goes back on the socket its command came from. After a reconnect the relay numbers
+        // requests afresh, so a late reply sent on the new socket could answer someone else's command.
+        await dispatchRelayMessage(message, {
+          ...localRelaySink,
+          send: (reply: any) => {
+            if (connectionManager.ws === socket) {
+              sendToLocalRelay(reply)
+            }
+          },
+        })
       }
 
       socket.onerror = (event: Event) => {
@@ -869,7 +879,7 @@ function sendToLocalRelay(message: any): void {
   }
 }
 
-const localRelaySink: RelayMessageSink = { send: sendToLocalRelay }
+const localRelaySink: RelayMessageSink = { send: sendToLocalRelay, local: true }
 const executionBadges = new Map<number, { targetId: string; badge: ExecutionBadge }>()
 
 function resolveTabGroupKey({ key, remote }: { key: string | undefined; remote: boolean }): string | undefined {
@@ -907,7 +917,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
   }
 
   if (message.method === 'tabAssignmentOptions') {
-    if (sink === localRelaySink) {
+    if (sink.local) {
       const { choices, assignments } = message.params as { choices: TabAssignmentChoice[]; assignments: Array<{ targetId: string; sessionId: string }> }
       tabAssignments = new Map(assignments.map(({ targetId, sessionId }) => [targetId, sessionId]))
       if (resetAssignmentRequestsOnSnapshot) {
@@ -920,7 +930,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
   }
 
   if (message.method === 'tabAssignmentResult') {
-    if (sink === localRelaySink) {
+    if (sink.local) {
       const { targetId, sessionId, error } = message.params
       pendingTabAssignments.delete(targetId)
       const tabId = [...store.getState().tabs].find(([, info]) => info.targetId === targetId)?.[0]
@@ -930,7 +940,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
   }
 
   if (message.method === 'executionBadge') {
-    if (sink !== localRelaySink) return
+    if (!sink.local) return
     const { targetId, badge } = (message as ExecutionBadgeMessage).params
     const target = getTabByTargetId(targetId)
     if (!target) return
@@ -954,7 +964,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
 
   if (message.method === 'setTabRecorderState') {
     const { targetId, recordingId } = message.params ?? {}
-    if (sink === localRelaySink && typeof targetId === 'string') {
+    if (sink.local && typeof targetId === 'string') {
       if (typeof recordingId === 'string') {
         skillRecordings.set(targetId, recordingId)
       } else {
