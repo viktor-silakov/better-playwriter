@@ -887,7 +887,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''} Recipe: skill --ref snapshots, "Collect a list".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''} Recipes in skill --ref snapshots: "Collect a list", or "Open each row of a list" to read the pane each row fills.]`
     })
     .join('\n')
 }

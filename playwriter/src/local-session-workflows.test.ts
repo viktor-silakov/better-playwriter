@@ -157,6 +157,11 @@ it('restores session IDs, ownership and assignments, and leaves an assigned tab 
     })
     expect(await next.request('/cli/session/delete', { sessionId: one.id, closeCreatedTabs: true })).toEqual({ success: true })
     expect(await targets(unscoped, 2)).toEqual(['borrowed'])
+    const afterDelete = await fetch(next.wsUrl.replace('ws:', 'http:') + '/cli/execute', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: one.id, code: 'return 1' }),
+    })
+    expect(await afterDelete.text()).toContain(`Session ${one.id} was deleted with session delete.`)
     expect((await next.request<{ deleted: unknown[] }>('/cli/session/prune', { idleMs: 1 })).deleted).toEqual([{ sessionId: two.id }])
     expect((await next.request<{ sessions: unknown[] }>('/cli/sessions')).sessions).toEqual([])
     expect(JSON.parse(await fs.readFile(path.join(dir, 'counter.sessions.json'), 'utf8')).sessions).toEqual([])

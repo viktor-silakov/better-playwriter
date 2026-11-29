@@ -2991,7 +2991,18 @@ export async function startPlayWriterCDPRelayServer({
     return sessionId
   }
 
+  // Why a session of this relay process ended, so a later call does not blame a restart.
+  const endedSessions = new Map<string, string>()
+  function rememberEndedSession(sessionId: string, reason: string): void {
+    endedSessions.set(sessionId, reason)
+    if (endedSessions.size > 500) endedSessions.delete(endedSessions.keys().next().value!)
+  }
+
   function sessionNotFoundMessage(sessionId: string): string {
+    const ended = endedSessions.get(sessionId)
+    if (ended) {
+      return `Session ${sessionId} was ${ended}. Run 'better-playwriter session new' to get a new one.`
+    }
     if (Number(sessionId) < nextSessionNumber) {
       return `Session ${sessionId} ended or was lost when the relay restarted. Run 'better-playwriter session new' to get a new one.`
     }
@@ -3932,6 +3943,7 @@ export async function startPlayWriterCDPRelayServer({
         sharedTabSessionIds.delete(sessionId)
         executionRuns.deleteSession(sessionId)
         if (extensionId) releaseSessionAssignments(sessionId, extensionId)
+        rememberEndedSession(sessionId, 'deleted with session delete')
       }
       return { sessionId, warning, closedTabs }
     } finally {
@@ -4258,6 +4270,7 @@ export async function startPlayWriterCDPRelayServer({
       const deleted = (await executorManager?.deleteIdleHeadlessSessions({ idleTimeoutMs: HEADLESS_IDLE_TIMEOUT_MS })) ?? []
       for (const sessionId of deleted) {
         executionRuns.deleteSession(sessionId)
+        rememberEndedSession(sessionId, 'deleted after 30 minutes without use')
         logger?.log(pc.yellow(`[Headless] Deleted idle session ${sessionId} (idle > 30 min)`))
       }
     } catch (error) {
