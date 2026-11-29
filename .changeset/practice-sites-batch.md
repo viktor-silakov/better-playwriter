@@ -1,0 +1,15 @@
+---
+'better-playwriter': patch
+---
+
+Fixes from end-to-end runs of agents on public UI practice sites through the extension:
+
+- A drag that fails half way (its target covered, a timeout) no longer leaves the mouse button down: the tab used to take no keys afterwards and later clicks returned without reaching the page. A call whose clicks or keys reach none of the page now says so and lets go of the mouse.
+- A snapshot of an iframe that is out of view no longer hangs until the execute timeout; a frame snapshot shows the frame's address.
+- An interactive snapshot says how many lines of page text it leaves out and how to read them; prices split by the page ("$" and "29.99") are one line that a search finds; a select with a page of options shows its first few and a count; the page footer is cut first.
+- Unnamed controls say where they are in words that cannot pass for a name (`(in row "…")`, `(no name, href "…")`, `name="…"`, `data-testid="…"`); fields marked read-only or `aria-invalid` and multi-select lists say so.
+- A guessed role that the page has under another role, a clickable element without a role, or a field getByLabel misses is named in the error; a strict-mode error says how to pick the visible match; a waitForURL timeout says where the page is.
+- fill() on a read-only or disabled field and a click on a target a modal covers stop after a few seconds with the reason; a fill the page undoes is reported; a wait no longer stops early while a reply the page asked for is still loading.
+- The after-actions line reports new field errors and invalid fields, and says when a click changed nothing on the page.
+- A blocked navigation (Chrome's "Always use secure connections" page, an extension) gets a hint that retrying will not help; several goto calls in one execute no longer warn that the first one ended on the last site; goBack() and goForward() return once a page restored from the back-forward cache is back.
+- iframe notes leave out ad frames and name srcdoc and nested frames; draggable elements without a role are counted with a locator; the note on errors a page throws while it loads appears once per session; the first failed multi-step script says to log results as it goes; a snapshot of an app that draws itself after DOMContentLoaded waits for its first control.

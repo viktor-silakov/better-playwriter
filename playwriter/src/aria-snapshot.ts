@@ -211,6 +211,8 @@ export interface AriaSnapshotResult {
   getRefsForLocators: (locators: Array<Locator | ElementHandle>) => Promise<Array<AriaRef | null>>
   getRefForLocator: (locator: Locator | ElementHandle) => Promise<AriaRef | null>
   getRefStringForLocator: (locator: Locator | ElementHandle) => Promise<string | null>
+  /** Lines of page text an interactive snapshot left out (descriptions, prices, messages). */
+  hiddenText?: number
 }
 
 type LabelBox = {
@@ -261,6 +263,10 @@ const LABEL_ROLES = new Set(['labeltext'])
 const SIGNAL_ROLES = new Set(['alert', 'alertdialog', 'dialog', 'log', 'progressbar', 'status'])
 const EMPTY_SIGNAL_ROLES = new Set(['alert', 'log', 'status'])
 const CONTROL_CONTEXT_ROLES = new Set(['article', 'form', 'group', 'listitem', 'region', 'row', 'section'])
+/** Fields an agent fills: a nameless one is told by the text before it. */
+const FIELD_HINT_ROLES = new Set(['textbox', 'combobox', 'searchbox', 'spinbutton', 'listbox', 'slider'])
+/** Containers whose first text tells one apart from its siblings. */
+const ROW_CONTEXT_ROLES = new Set(['article', 'listitem', 'region', 'row', 'section'])
 
 const MAX_LABEL_POSITION_CONCURRENCY = 24
 const BOX_MODEL_TIMEOUT_MS = 5000
@@ -411,6 +417,10 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
   if (pressed === 'true') parts.push('[pressed]')
   if (pressed === 'mixed') parts.push('[pressed=mixed]')
   if (props.get('selected') === 'true') parts.push('[selected]')
+  // selectOption takes a list there, and a click replaces the selection unless a modifier key is held.
+  if (props.get('multiselectable') === 'true') parts.push('[multiple]')
+  // fill() on a read-only field waits for its whole timeout: say so on the line.
+  if (props.get('readonly') === 'true' && VALUE_ROLES.has(getAxRole(node))) parts.push('[readonly]')
   const value = getAxValueString(node.value).replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim()
   if (value && VALUE_ROLES.has(getAxRole(node)) && value !== getAxValueString(node.name).trim()) {
     parts.push(`[value=${JSON.stringify(value.length > 60 ? `${value.slice(0, 60)}…` : value)}]`)
@@ -421,8 +431,11 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
 /** aria-current (the open item of a set) is not among Chrome's accessibility properties: read it from the DOM. */
 function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined): string | undefined {
   const current = dom?.attributes.get('aria-current')
-  if (!current || current === 'false') return state
-  return state ? `${state} [current]` : '[current]'
+  // A field the page marked wrong after a submit: the reason a Next or Save button did nothing.
+  const invalid = dom?.attributes.get('aria-invalid') === 'true' ? '[invalid]' : ''
+  const marks = [current && current !== 'false' ? '[current]' : '', invalid].filter(Boolean).join(' ')
+  if (!marks) return state
+  return state ? `${state} ${marks}` : marks
 }
 
 export type SnapshotLine = {
@@ -569,6 +582,74 @@ export function buildRawSnapshotTree(options: {
     ...(live && { live }),
     children,
   }
+}
+
+/** Text lines in a tree: raw ones (Chrome's static text) or rendered ones. */
+function countTextNodes(node: SnapshotNode, raw: boolean): number {
+  // The text of a button or a link is its name, already on its line.
+  if (raw && INTERACTIVE_ROLES.has(node.role)) return 0
+  const own = (raw ? isTextRole(node.role) && node.name.trim().length > 1 : node.role === 'text') ? 1 : 0
+  return own + node.children.reduce((sum, child) => sum + countTextNodes(child, raw), 0)
+}
+
+function isSymbol(text: string): boolean {
+  return /^[^\p{L}\p{N}\s]{1,2}$/u.test(text.trim())
+}
+/** "$" + "29.99" is "$29.99", "29.99" + "€" is "29.99€", "(51)" + "Records Found" is "(51) Records Found"; a sentence stays apart. */
+function joinTextPieces(first: string, second: string): string | undefined {
+  const a = first.trim()
+  const b = second.trim()
+  if (isSymbol(a)) return /^\p{N}/u.test(b) ? `${a}${b}` : undefined
+  if (isSymbol(b)) return /\p{N}$/u.test(a) ? `${a}${b}` : undefined
+  if (a.length > 40 || b.length > 40 || /[.!?]$/.test(a)) return undefined
+  // A bare number or a count in brackets is a word of the text next to it; so is a one- or two-letter word.
+  const number = /^\(?[+-]?\d[\d.,]*\)?$/
+  return number.test(a) || number.test(b) || a.length <= 2 || b.length <= 2 ? `${a} ${b}` : undefined
+}
+
+/**
+ * One line for text the page split into pieces, such as "$" and "29.99": a search for /\$\d/ finds it then.
+ * Only a short or letterless piece joins, so two sentences stay two lines.
+ */
+export function mergeAdjacentText(nodes: SnapshotNode[]): SnapshotNode[] {
+  const merged: SnapshotNode[] = []
+  for (const node of nodes) {
+    const current = node.children.length ? { ...node, children: mergeAdjacentText(node.children) } : node
+    const last = merged[merged.length - 1]
+    const joined = last?.role === 'text' && current.role === 'text' && !last.children.length && !current.children.length ? joinTextPieces(last.name, current.name) : undefined
+    if (joined !== undefined) {
+      merged[merged.length - 1] = { ...last!, name: joined }
+      continue
+    }
+    merged.push(current)
+  }
+  return merged
+}
+
+const OPTION_LIST_SHOWN = 4
+const OPTION_LIST_MAX = 12
+
+/** A select with a page of options: its first few and the selected ones, then a count. */
+export function collapseLongOptionLists(nodes: SnapshotNode[]): SnapshotNode[] {
+  return nodes.map((node) => {
+    const options = node.children.filter((child) => child.role === 'option')
+    if (options.length <= OPTION_LIST_MAX) {
+      return node.children.length ? { ...node, children: collapseLongOptionLists(node.children) } : node
+    }
+    let shown = 0
+    const children: SnapshotNode[] = []
+    for (const child of node.children) {
+      if (child.role !== 'option') {
+        children.push(child)
+      } else if (shown < OPTION_LIST_SHOWN || /\[selected\]/.test(child.state ?? '')) {
+        shown += 1
+        children.push(child)
+      }
+    }
+    const hidden = options.length - shown
+    children.push({ role: 'text', name: `${hidden} more options; selectOption({ label }) picks one, or snapshot({ page, search: /words/ }) lists the ones you need`, children: [] })
+    return { ...node, children }
+  })
 }
 
 export function filterInteractiveSnapshotTree(options: {
@@ -869,26 +950,76 @@ function controlHints({
     }
   }
   const hints = new Map<string, string>()
+  const clean = (text: string) => JSON.stringify(text.replace(/\s+/g, ' ').slice(0, 72))
+  /** The nearest text before a node, among the earlier siblings of it and of its first few ancestors. */
+  function textBefore(nodeId: string | undefined): string | undefined {
+    let current = nodeId ? axById.get(nodeId) : undefined
+    for (let level = 0; current && level < 3; level++) {
+      const parent = current.parentId ? axById.get(current.parentId) : undefined
+      const siblings = parent?.childIds ?? []
+      const at = siblings.indexOf(current.nodeId)
+      for (let index = at - 1; index >= 0; index--) {
+        const sibling = axById.get(siblings[index]!)
+        if (!sibling) continue
+        const role = getAxRole(sibling)
+        if (INTERACTIVE_ROLES.has(role)) return undefined
+        const text = getAxValueString(sibling.name).trim() || (sibling.childIds ?? []).map((id) => getAxValueString(axById.get(id)?.name).trim()).find(Boolean)
+        if (text) return text
+      }
+      current = parent
+    }
+    return undefined
+  }
   for (const ref of refs) {
     if (ref.backendNodeId === undefined || (ref.name && names.get(identity(ref)) === 1)) continue
     let ancestorId = axByBackendId.get(ref.backendNodeId)?.parentId
     let hint: string | undefined
+    // A field without a name is told by the label text the page put before it.
+    const before = !ref.name && FIELD_HINT_ROLES.has(ref.role) ? textBefore(axByBackendId.get(ref.backendNodeId)?.nodeId) : undefined
+    if (before && before.length <= 60) {
+      hint = `after ${clean(before)}`
+      ancestorId = undefined
+    }
+    // An image link without text is told apart by where it goes.
+    const href = ref.role === 'link' ? domByBackendId.get(ref.backendNodeId)?.attributes?.get('href') : undefined
+    if (href && !ref.name && !href.startsWith('javascript:')) {
+      hint = `href ${clean(href)}`
+      ancestorId = undefined
+    }
     while (ancestorId) {
       const ancestor = axById.get(ancestorId)
       if (!ancestor) break
       const tag = ancestor.backendDOMNodeId && domByBackendId.get(ancestor.backendDOMNodeId)?.nodeName
-      if (CONTROL_CONTEXT_ROLES.has(getAxRole(ancestor)) || tag === 'ARTICLE' || tag === 'SECTION') {
-        hint = content(ancestor, ref.name, 4)
-        if (hint) break
+      const role = getAxRole(ancestor)
+      if (CONTROL_CONTEXT_ROLES.has(role) || tag === 'ARTICLE' || tag === 'SECTION') {
+        // A row or a card is told apart by its first text. The first text of a form or a group is the label
+        // of its first field, which agents took for the control's own name: only their own name counts.
+        const own = getAxValueString(ancestor.name).trim()
+        const text = ROW_CONTEXT_ROLES.has(role) || tag === 'ARTICLE' || tag === 'SECTION' ? content(ancestor, ref.name, 4) : own && own !== ref.name ? own : undefined
+        if (text) {
+          // Says where the control is, in words that cannot pass for its name.
+          hint = `in ${CONTROL_CONTEXT_ROLES.has(role) ? role : String(tag).toLowerCase()} ${clean(text)}`
+          break
+        }
       }
       ancestorId = ancestor.parentId
     }
     if (!hint) {
       const attributes = domByBackendId.get(ref.backendNodeId)?.attributes
-      hint = attributes?.get('title') || attributes?.get('data-icon') ||
-        attributes?.get('name') || (attributes && getStableRefFromAttributes(attributes)?.value)
+      const title = attributes?.get('title')
+      const icon = attributes?.get('data-icon')
+      const field = attributes?.get('name')
+      const stable = attributes ? getStableRefFromAttributes(attributes) : null
+      hint =
+        title && title !== ref.name ? `title ${clean(title)}`
+        : icon ? `icon ${clean(icon)}`
+        : field ? `name=${clean(field)}`
+        : href && href !== '#' && !href.startsWith('javascript:') ? `href ${clean(href)}`
+        // The attribute by its own name: a data-testid value read as an id sent agents to locator('#…').
+        : stable ? `${stable.attr}=${clean(stable.value)}`
+        : undefined
     }
-    if (hint) hints.set(ref.ref, hint.replace(/\s+/g, ' ').slice(0, 72))
+    if (hint) hints.set(ref.ref, ref.name ? hint : `no name, ${hint}`)
   }
   return hints
 }
@@ -943,8 +1074,7 @@ export function finalizeSnapshotOutput(
         } else {
           text = buildLocatorLineText({ line, locator })
         }
-        // A hint that only repeats the control's own name tells nothing.
-        if (hint && hint !== line.name) text += ` (in ${JSON.stringify(hint)})`
+        if (hint) text += ` (${hint})`
       }
       if (line.hasChildren) {
         text += ':'
@@ -1193,8 +1323,15 @@ function waitForRenderedFrame(): Promise<void> {
       resolve()
       return
     }
+    // Chrome does not render a frame that is out of view (a cross-origin iframe below the fold): its animation
+    // frames never come. A forced layout is enough for the accessibility tree there.
+    const timer = window.setTimeout(() => {
+      document.documentElement.getBoundingClientRect()
+      resolve()
+    }, 300)
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
+        window.clearTimeout(timer)
         resolve()
       })
     })
@@ -1263,7 +1400,10 @@ export async function getAriaSnapshot({
   maxDepth,
   reference,
   cdp,
+  collapseOptions = false,
 }: {
+  /** Show a long list of options as its first few and a count: a page-long country list hides the fields after it. */
+  collapseOptions?: boolean
   page: Page
   frame?: Frame | FrameLocator
   locator?: Locator
@@ -1278,6 +1418,7 @@ export async function getAriaSnapshot({
   const scopeHandle = await locator?.elementHandle()
   const scopeAttr = 'data-pw-scope-' + crypto.randomUUID()
   let scopeApplied = false
+  let hiddenText = 0
   let releaseDomains: Promise<() => Promise<void>> | undefined
 
   try {
@@ -1513,10 +1654,17 @@ export async function getAriaSnapshot({
         }).nodes
       })
       snapshotNodes = filtered
+      if (mode === 'interactive') {
+        hiddenText = Math.max(0, rawRoots.reduce((sum, node) => sum + countTextNodes(node, true), 0) - snapshotNodes.reduce((sum, node) => sum + countTextNodes(node, false), 0))
+      }
     }
 
     if (mode === 'compact' || maxDepth !== undefined) {
       snapshotNodes = limitSnapshotTree(snapshotNodes, mode === 'compact', maxDepth ?? Infinity)
+    }
+    snapshotNodes = mergeAdjacentText(snapshotNodes)
+    if (collapseOptions) {
+      snapshotNodes = collapseLongOptionLists(snapshotNodes)
     }
     const snapshotLines = buildSnapshotLines(snapshotNodes)
     const visibleRefs = new Set(snapshotLines.map((line) => line.ref))
@@ -1672,6 +1820,7 @@ export async function getAriaSnapshot({
       getRefsForLocators,
       getRefForLocator: async (loc) => (await getRefsForLocators([loc]))[0],
       getRefStringForLocator: async (loc) => (await getRefsForLocators([loc]))[0]?.ref ?? null,
+      hiddenText,
     }
   } finally {
     await releaseDomains?.then((release) => release(), () => {})

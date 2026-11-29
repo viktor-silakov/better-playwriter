@@ -11,19 +11,31 @@ export const scriptSignal = new AsyncLocalStorage<AbortSignal>()
 type RunWithSignal = <R>(signal: AbortSignal, callback: () => R) => R
 
 /** The running agent script's hook, called before each of its actions and evaluations on a page. */
-export const scriptActions = new AsyncLocalStorage<(page: Page, method: string, args?: unknown[]) => Promise<void | (() => Promise<void>)>>()
+export const scriptActions = new AsyncLocalStorage<(page: Page, method: string, args?: unknown[], frame?: unknown) => Promise<void | (() => Promise<void>)>>()
 /** Calls that change the page, as opposed to reads and waits. */
 export const ACTION_METHODS = new Set(['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'type', 'check', 'uncheck', 'setChecked', 'selectOption', 'tap', 'setInputFiles', 'clear', 'dispatchEvent'])
 const NOTICED_LOCATOR_METHODS = ['evaluate', 'evaluateAll', 'evaluateHandle', 'dispatchEvent', 'tap', 'setInputFiles', 'clear']
-const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles', 'waitForTimeout']
+const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles', 'waitForTimeout', 'goto']
 const PAGE_PATCHED = Symbol.for('better-playwriter.pageActionNotice')
 
 /** Tells the running script's hook; what the hook returns runs after the call, such as a note on a wait. */
-export async function notifyAction(page: Page | null | undefined, method: string, args?: unknown[]): Promise<void | (() => Promise<void>)> {
+export async function notifyAction(page: Page | null | undefined, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> {
   const hook = scriptActions.getStore()
   if (hook && page) {
-    return await hook(page, method, args).catch(() => undefined)
+    return await hook(page, method, args, frame).catch(() => undefined)
   }
+}
+
+/** Runs what the hook returned once the call succeeded; a failed call did not do what the hook watches for. */
+async function afterSuccess<T>(call: Promise<T> | T, after: void | (() => Promise<void>)): Promise<T> {
+  const result = await call
+  if (after) await after().catch(() => {})
+  return result
+}
+
+/** Lets go of a mouse button a failed drag or press left down; the tool's own call, not one of the agent's. */
+export async function releaseMouse(page: Page): Promise<void> {
+  await scriptActions.exit(() => page.mouse.up()).catch(() => {})
 }
 
 /** Tell the running script's hook about page.click(), page.evaluate() and the like. */
@@ -33,6 +45,29 @@ export function installPageActionNotice(page: Page): void {
     return
   }
   proto[PAGE_PATCHED] = true
+  // A page restored from the back-forward cache sends no load event: goBack() waited out its timeout
+  // after the page was already back. Return when it commits, then give it a moment to draw.
+  for (const method of ['goBack', 'goForward']) {
+    const original = proto[method]
+    if (typeof original !== 'function') continue
+    proto[method] = async function (this: Page, options?: { waitUntil?: string; timeout?: number }) {
+      if (options?.waitUntil) return original.call(this, options)
+      const response = await original.call(this, { ...options, waitUntil: 'commit' })
+      await this.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
+      return response
+    }
+  }
+  const dragAndDrop = proto.dragAndDrop
+  if (typeof dragAndDrop === 'function') {
+    proto.dragAndDrop = async function (this: Page, ...args: any[]) {
+      try {
+        return await dragAndDrop.apply(this, args)
+      } catch (error) {
+        await releaseMouse(this)
+        throw error
+      }
+    }
+  }
   for (const method of PAGE_NOTICED_METHODS) {
     const original = proto[method]
     if (typeof original !== 'function') {
@@ -148,6 +183,11 @@ function lookupFrame(locator: Locator): any {
   return (locator as any)._frame ?? locator.page().mainFrame()
 }
 
+/** The frame an action lands in: a frameLocator() locator belongs to its parent frame but acts inside the iframe. */
+function actionFrame(locator: Locator): unknown {
+  return /enter-frame/.test(String((locator as any)._selector ?? '')) ? 'child frame' : lookupFrame(locator)
+}
+
 /** The visible names of a role, as the error lists them. */
 async function roleNames(locator: Locator, role: string): Promise<string[]> {
   const names = await lookupFrame(locator)
@@ -197,13 +237,123 @@ function listNames(role: string, names: string[], asked: string): string {
   return `The page has ${names.length} named ${role} elements: ${sorted.slice(0, 12).map((name) => `"${name}"`).join(', ')}${names.length > 12 ? ', …' : ''}.`
 }
 
+/** Calls that need the pointer on the element: they wait for nothing to lie over it. */
+const POINTER_METHODS = new Set(['click', 'dblclick', 'check', 'uncheck', 'setChecked', 'hover'])
+
+/** What lies over the middle of an element in view, described for the error; '' when nothing does. */
+function coveringElement(el: any): string {
+  const doc = el.ownerDocument
+  const view = doc.defaultView
+  const rect = el.getBoundingClientRect()
+  const x = rect.left + rect.width / 2
+  const y = rect.top + rect.height / 2
+  if (!rect.width || !rect.height || x < 0 || y < 0 || x >= view.innerWidth || y >= view.innerHeight) return ''
+  const root = el.getRootNode()
+  const hit = (typeof root.elementFromPoint === 'function' ? root : doc).elementFromPoint(x, y)
+  if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return ''
+  // A label wrapped around the target, or a pseudo-checkbox drawn over it, takes the click for it.
+  if (hit.closest('label') && (hit.closest('label').contains(el) || hit.closest('label').control === el)) return ''
+  const describe = (box: any) => {
+    const role = box.getAttribute('role') || box.tagName.toLowerCase()
+    const name = (box.getAttribute('aria-label') || box.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 50)
+    return name ? `${role} "${name}"` : `${role}${box.className && typeof box.className === 'string' ? '.' + box.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
+  }
+  const dialogs = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal'
+  const box = hit.closest(dialogs)
+  if (box) return describe(box)
+  // The backdrop of a modal takes the click: name the modal the agent has to close.
+  const modal = [...doc.querySelectorAll(dialogs)].find((el: any) => el.getBoundingClientRect().width > 0 && view.getComputedStyle(el).visibility !== 'hidden')
+  return modal ? `${describe(hit)}, the backdrop of ${describe(modal)}` : describe(hit)
+}
+
+/** Calls that type into a field: they wait for it to be editable. */
+const EDIT_METHODS = new Set(['fill', 'pressSequentially', 'type', 'clear'])
+const OTHER_ROLES = ['button', 'link', 'menuitem', 'tab', 'checkbox', 'radio', 'option', 'textbox', 'combobox', 'heading']
+const FIELD_ROLES = ['textbox', 'combobox', 'searchbox', 'spinbutton', 'slider']
+
+/**
+ * The same element by another way: a "Logout" asked as a link that the page has as a button, or a field
+ * whose name comes from a placeholder that getByLabel does not read. Agents guess these and wait twice.
+ */
+async function otherWaysToFind(locator: Locator, asked: { role: string; literal?: string } | undefined): Promise<string> {
+  const frame = lookupFrame(locator)
+  const count = (candidate: Locator) => candidate.count().catch(() => 0) as Promise<number>
+  if (asked?.literal) {
+    const name = asked.literal
+    const roles = OTHER_ROLES.filter((role) => role !== asked.role)
+    const counts = await Promise.all(roles.map((role) => count(frame.getByRole(role as Parameters<Page['getByRole']>[0], { name, exact: true }))))
+    const found = roles.filter((_, index) => counts[index]! > 0)
+    if (found.length) {
+      return `The page has ${found.map((role) => `${role} "${name}"`).join(' and ')}: use getByRole('${found[0]}', { name: ${JSON.stringify(name)} }). `
+    }
+    // A clickable element without a role Playwright knows (an <a> without href, a div with a handler).
+    const byText = await count(frame.getByText(name, { exact: true }))
+    if (byText) {
+      return `getByText(${JSON.stringify(name)}, { exact: true }) finds ${byText === 1 ? 'one element' : `${byText} elements`}: it has no role getByRole knows, so use that or a ref from a snapshot. `
+    }
+    return ''
+  }
+  const label = /^getByLabel\('((?:[^'\\]|\\.)*)'(?:, \{ exact: (?:true|false) \})?\)(?:\.first\(\))?$/.exec(String(locator))?.[1]?.replace(/\\(.)/g, '$1')
+  if (label) {
+    const counts = await Promise.all(FIELD_ROLES.map((role) => count(frame.getByRole(role as Parameters<Page['getByRole']>[0], { name: label }))))
+    const role = FIELD_ROLES.find((_, index) => counts[index]! > 0)
+    if (role) {
+      return `getByRole('${role}', { name: ${JSON.stringify(label)} }) finds it: its name does not come from a <label>. `
+    }
+    if (await count(frame.getByPlaceholder(label))) {
+      return `getByPlaceholder(${JSON.stringify(label)}) finds it. `
+    }
+  }
+  return ''
+}
+
+/** Reads of an element's content: what they wait for may be a result the page draws later. */
+const READ_METHODS = new Set(['textContent', 'innerText', 'innerHTML', 'getAttribute', 'inputValue'])
+
+/** Requests of each page that are still loading, with when they started. */
+const pendingRequests = new WeakMap<Page, Map<unknown, number>>()
+/** A request open longer than this is a long poll or a stream, not a reply on its way. */
+const PENDING_REQUEST_MAX_MS = 20_000
+
+export function trackRequests(page: Page): Map<unknown, number> {
+  let pending = pendingRequests.get(page)
+  if (!pending) {
+    const map = new Map<unknown, number>()
+    pending = map
+    pendingRequests.set(page, map)
+    const done = (request: unknown) => map.delete(request)
+    page.on('request', (request) => {
+      if (['fetch', 'xhr', 'document', 'script'].includes(request.resourceType())) map.set(request, Date.now())
+    })
+    page.on('requestfinished', done)
+    page.on('requestfailed', done)
+  }
+  return pending
+}
+
+/** Whether a reply the page asked for is still on its way: the content it brings may be what the call waits for. */
+function waitingForReply(page: Page | undefined): boolean {
+  if (!page) return false
+  const now = Date.now()
+  for (const started of trackRequests(page).values()) {
+    if (now - started < PENDING_REQUEST_MAX_MS) return true
+  }
+  return false
+}
+
 function stopEarly(
   locator: Locator,
   call: Promise<unknown>,
   asked: { role: string; name: string; literal?: string } | undefined,
   method: string,
   abort: () => void,
+  forced = false,
 ): Promise<unknown> {
+  let page: Page | undefined
+  try {
+    page = locator.page()
+    trackRequests(page)
+  } catch {}
   let settled = false
   call.then(
     () => (settled = true),
@@ -214,6 +364,7 @@ function stopEarly(
   // "stopped" message before this explanation is ready.
   const stop = async (reason: string, seenNames: string[]) => {
     const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
+    const elsewhere = await scriptActions.exit(() => otherWaysToFind(locator, asked)).catch(() => '')
     // A field that getByRole cannot see (an editable div) is often found by its label.
     const byLabel = asked
       ? await scriptActions
@@ -231,22 +382,56 @@ function stopEarly(
     const seconds = Math.round((Date.now() - started) / 1000)
     if (!asked) {
       return new Error(
-        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
+        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} ${elsewhere}${READ_METHODS.has(method) ? 'For content the page draws later (a result after a timer), wait for it first with locator.waitFor({ timeout }): that wait is not cut short. ' : ''}Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
       )
     }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${listNames(asked.role, names, asked.name)} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${elsewhere}${listNames(asked.role, names, asked.name)} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
     )
   }
   const watch = (async () => {
     await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_FIRST_LOOK_MS))
     let previous: { signature: string; near?: string; since: number } | undefined
+    let lockedSince: number | undefined
+    let coveredBy: string | undefined
+    let coveredSince = 0
     while (!settled) {
       const seen = await look(locator, asked?.role, Boolean(asked?.literal)).catch(() => undefined)
       if (settled) {
         break
       }
-      if (!seen || seen.count > 0) {
+      if (seen && seen.count > 0 && EDIT_METHODS.has(method)) {
+        // The field is there but does not take typing: fill() would retry until its timeout.
+        const locked = await scriptActions
+          .exit(() => locator.first().evaluate((el: any) => (el.readOnly ? 'read-only' : el.disabled || el.getAttribute('aria-disabled') === 'true' ? 'disabled' : '')))
+          .catch(() => '')
+        if (settled) break
+        if (!locked) {
+          lockedSince = undefined
+        } else if (Date.now() - (lockedSince ??= Date.now()) >= MISSING_CONTROL_QUIET_MS) {
+          call.catch(() => {})
+          abort()
+          throw new Error(
+            `locator.${method}: ${String(locator)} is ${locked} and stayed so for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s. ${locked === 'read-only' ? 'Some pages unlock a field when it gets focus: click it first, then fill. ' : 'Something on the page enables it, often a choice made earlier in the form. '}Check its state with locator.isEditable().`,
+          )
+        }
+        previous = undefined
+      } else if (seen && seen.count > 0 && POINTER_METHODS.has(method) && !forced) {
+        // Another element lies over the target, often a dialog left open: click() would retry until its timeout.
+        const cover = await scriptActions.exit(() => locator.first().evaluate(coveringElement)).catch(() => '')
+        if (settled) break
+        if (!cover || cover !== coveredBy) {
+          coveredBy = cover || undefined
+          coveredSince = Date.now()
+        } else if (Date.now() - coveredSince >= MISSING_CONTROL_QUIET_MS) {
+          call.catch(() => {})
+          abort()
+          throw new Error(
+            `locator.${method}: ${String(locator)} is covered by ${cover} and stayed so for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s. Close or finish what covers it first (its close button, or keyboard.press('Escape')), or scroll the target clear of it.`,
+          )
+        }
+        previous = undefined
+      } else if (!seen || seen.count > 0) {
         previous = undefined
       } else {
         const near = asked?.literal ? nearName(asked.literal, seen.names) : undefined
@@ -256,7 +441,8 @@ function stopEarly(
           if (!error) break
           throw error
         }
-        const since = previous && previous.signature === seen.signature ? previous.since : Date.now()
+        // A reply the page asked for and still waits for can bring the element.
+        const since = previous && previous.signature === seen.signature && !waitingForReply(page) ? previous.since : Date.now()
         if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.roleCount > 0)) {
           const error = await stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
           if (!error) break
@@ -298,13 +484,37 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         return original.apply(this, args)
       }
       const run = () => {
+        if (method === 'fill' && typeof args[0] === 'string' && args[0]) {
+          return runStopped().then(async (result) => {
+            const value = await scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
+            if (value === '') await notifyAction(this.page(), 'fillHadNoEffect', [String(this)])
+            return result
+          })
+        }
+        return runStopped()
+      }
+      const runStopped = () => {
         const own = new AbortController()
         const outer = scriptSignal.getStore()
         const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
         const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
-        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')))
+        const forced = args.some((arg) => arg && typeof arg === 'object' && arg.force === true)
+        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced)
       }
-      return ACTION_METHODS.has(method) ? notifyAction(this.page(), method).then(run) : run()
+      return ACTION_METHODS.has(method) ? notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(run(), after)) : run()
+    }
+  }
+  // A drag that failed half way (its target covered, or a timeout) leaves the mouse button down and Chrome in a
+  // drag: the tab then takes no keys and Playwright skips the press of every later click. Let go of it.
+  const dragTo = proto.dragTo
+  if (typeof dragTo === 'function') {
+    proto.dragTo = async function (this: Locator, ...args: any[]) {
+      try {
+        return await dragTo.apply(this, args)
+      } catch (error) {
+        await releaseMouse(this.page())
+        throw error
+      }
     }
   }
   for (const method of NOTICED_LOCATOR_METHODS) {
@@ -313,7 +523,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       continue
     }
     proto[method] = function (this: Locator, ...args: any[]) {
-      return notifyAction(this.page(), method).then(() => original.apply(this, args))
+      return notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(original.apply(this, args), after))
     }
   }
 }

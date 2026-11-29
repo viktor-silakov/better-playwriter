@@ -5,7 +5,9 @@ import {
   buildSnapshotLines,
   filterFullSnapshotTree,
   filterInteractiveSnapshotTree,
+  collapseLongOptionLists,
   finalizeSnapshotOutput,
+  mergeAdjacentText,
   type SnapshotNode,
 } from './aria-snapshot.js'
 
@@ -711,5 +713,44 @@ describe('aria-snapshot tree filters', () => {
         - [selected] role=tab[name="Profile"i]
         - listitem "Collapsed""
     `)
+  })
+})
+
+describe('snapshot text and option lists', () => {
+  const text = (name: string): SnapshotNode => ({ role: 'text', name, children: [] })
+
+  it('joins a price, a unit and a count with their words, and keeps sentences apart', () => {
+    const merged = mergeAdjacentText([
+      { role: 'generic', name: '', children: [text('A long description of the product that is a whole sentence.'), text('$'), text('29.99')] },
+      text('(51)'),
+      text('Records Found'),
+      { role: 'button', name: 'Next', children: [] },
+      text('12.5'),
+      text('%'),
+      text('First sentence here.'),
+      text('Second sentence here.'),
+    ])
+    expect(merged[0]!.children.map((node) => node.name)).toEqual(['A long description of the product that is a whole sentence.', '$29.99'])
+    expect(merged.slice(1).map((node) => node.name)).toEqual(['(51) Records Found', 'Next', '12.5%', 'First sentence here.', 'Second sentence here.'])
+  })
+
+  it('shows the first options of a long select, the selected one and a count', () => {
+    const options: SnapshotNode[] = Array.from({ length: 30 }, (_, index) => ({
+      role: 'option',
+      name: `Country ${index}`,
+      state: index === 20 ? '[selected]' : undefined,
+      children: [],
+    }))
+    const [select] = collapseLongOptionLists([{ role: 'combobox', name: 'Country', children: options }])
+    expect(select!.children.map((node) => node.name)).toEqual([
+      'Country 0',
+      'Country 1',
+      'Country 2',
+      'Country 3',
+      'Country 20',
+      '25 more options; selectOption({ label }) picks one, or snapshot({ page, search: /words/ }) lists the ones you need',
+    ])
+    const short: SnapshotNode[] = options.slice(0, 5)
+    expect(collapseLongOptionLists([{ role: 'combobox', name: 'Size', children: short }])[0]!.children).toHaveLength(5)
   })
 })

@@ -553,7 +553,7 @@ describe('agent snapshot views', () => {
     await executor.execute('await state.formFx.close()')
   }, 60000)
 
-  it('says what an action changed, and nothing when it changed nothing', async () => {
+  it('says what an action changed, and that a click changed nothing', async () => {
     const setup = await executor.execute(`
       state.fx = await context.newPage()
       await state.fx.setContent('<button id="save">Save</button><button id="go">Go</button><button id="noop">Noop</button><div role="status" id="st"></div><div id="dlg" role="dialog" aria-label="Confirm" hidden>Sure?</div>')
@@ -569,7 +569,8 @@ describe('agent snapshot views', () => {
     const moved = await executor.execute(`await state.fx.getByRole('button', { name: 'Go' }).click()`, { timeout: 30000 })
     expect(moved.text).toMatch(/\[After your actions: URL \S* → \S*#next\]/)
     const quiet = await executor.execute(`await state.fx.locator('#noop').click(); return 'done'`, { timeout: 30000 })
-    expect(quiet.text).not.toContain('After your actions')
+    // A submit that did nothing at all is worth a line: agents read on as if it had worked.
+    expect(quiet.text).toContain('[After your actions: nothing on the page changed]')
     const viaRef = await executor.execute(`
       await state.fx.evaluate(() => { document.querySelector('#dlg').hidden = true; document.querySelector('#st').textContent = '' ; document.querySelector('#noop').addEventListener('click', () => { document.querySelector('#st').textContent = 'Noted' }) })
       const text = await snapshot({ page: state.fx, showDiffSinceLastCall: false })
@@ -794,6 +795,119 @@ describe('agent snapshot views', () => {
     expect(covered.text).toContain('covered by the dialog "Discard draft?"')
     expect(covered.text).not.toContain('\u001b[')
     await executor.execute('await state.formPage.close()')
+  }, 60000)
+
+it('stops early on a read-only field and on a target a modal covers, and names the other role or field', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<a href="#home">Home</a><input aria-label="Email" readonly><div id="logout" onclick="1"><button>Logout</button></div><label>First Name <span></span></label><input placeholder="First Name"><button id="under">Behind</button><div role="dialog" aria-label="Thanks" style="position:fixed;inset:0;background:#fff8">Thanks for submitting</div>')
+      const run = async (action) => { const started = Date.now(); const message = await action().catch((error) => error.message); return { message, ms: Date.now() - started } }
+      const readonly = await run(() => p.getByLabel('Email').fill('a@example.com', { timeout: 20000 }))
+      const covered = await run(() => p.locator('#under').click({ timeout: 20000 }))
+      const role = await run(() => p.getByRole('link', { name: 'Logout' }).click({ timeout: 20000 }))
+      const label = await run(() => p.getByLabel('First Name', { exact: true }).fill('Alex', { timeout: 20000 }))
+      await p.close()
+      return JSON.stringify({ readonly, covered, role, label })
+    `, { timeout: 90000 })
+    const { readonly, covered, role, label } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(readonly.message).toContain('is read-only and stayed so')
+    expect(readonly.ms).toBeLessThan(9000)
+    expect(covered.message).toContain('is covered by dialog "Thanks')
+    expect(covered.ms).toBeLessThan(9000)
+    expect(role.message).toContain('The page has button "Logout"')
+    expect(label.message).toContain("getByRole('textbox', { name: \"First Name\" }) finds it")
+  }, 120000)
+
+  it('keeps waiting while a reply the page asked for is on its way', async () => {
+    const server = await createSimpleServer({
+      routes: {
+        '/ajax': '<button onclick="fetch(\'/slow\').then(() => { const p = document.createElement(\'p\'); p.className = \'done\'; p.textContent = \'Loaded\'; document.body.append(p) })">Load</button>',
+      },
+    })
+    try {
+      const result = await executor.execute(`
+        const p = await context.newPage()
+        await p.route('**/slow', async (route) => { await new Promise((resolve) => setTimeout(resolve, 7000)); await route.fulfill({ body: 'ok' }) })
+        await p.goto(${JSON.stringify(server.baseUrl)} + '/ajax')
+        await p.getByRole('button', { name: 'Load' }).click()
+        const text = await p.locator('.done').textContent({ timeout: 15000 })
+        await p.close()
+        return text
+      `, { timeout: 40000 })
+      expect(result.text).toContain('Loaded')
+    } finally {
+      await server.close()
+    }
+  }, 60000)
+
+  it('says what text an interactive snapshot leaves out and finds a split price', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<main>' + [1, 2, 3, 4].map((i) => '<article><h3>Item ' + i + '</h3><p>A long description of item number ' + i + ' that is not a control.</p><div class="price">$<!-- -->' + i + '9.99</div><button>Add to cart</button></article>').join('') + '<div draggable="true">Card A</div><div draggable="true">Card B</div></main>')
+      const view = await snapshot({ page: p })
+      const found = await snapshot({ page: p, search: /\\$\\d/ })
+      await p.close()
+      return JSON.stringify({ view, found })
+    `, { timeout: 30000 })
+    const { view, found } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(view).toMatch(/\[\d+ lines of page text are not shown/)
+    expect(view).toContain('button "Add to cart"')
+    expect(view).toContain('(in article "Item 1")')
+    expect(view).toContain('2 draggable elements without a role are not in this snapshot ("Card A", "Card B")')
+    expect(found).toContain('"$19.99"')
+    expect(found).toContain('"$49.99"')
+  }, 60000)
+
+  it('names a srcdoc iframe by its title and stays quiet when a script visits several sites', async () => {
+    const server = await createSimpleServer({ routes: { '/one': '<h1>One</h1>', '/two': '<h1>Two</h1>' } })
+    try {
+      const result = await executor.execute(`
+        const p = await context.newPage()
+        await p.setContent('<button>Host</button><iframe title="Form in a frame" width="600" height="300" srcdoc="<button>Inner</button>"></iframe>')
+        await p.waitForTimeout(300)
+        const view = await snapshot({ page: p })
+        await p.goto(${JSON.stringify(server.baseUrl)} + '/one')
+        await p.goto(${JSON.stringify(server.baseUrl.replace('127.0.0.1', 'localhost'))} + '/two')
+        await p.close()
+        return view
+      `, { timeout: 30000 })
+      expect(result.text).toContain('[iframe "Form in a frame" not included: about:srcdoc.')
+      expect(result.text).not.toContain('ended on')
+    } finally {
+      await server.close()
+    }
+  }, 60000)
+
+  it('says a dialog nobody handled was dismissed, names a nameless field by the text before it, and shows a label with its value', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<button onclick="document.querySelector(\\'#out\\').textContent = String(confirm(\\'Delete it?\\'))">Ask</button><p id="out"></p><div><span>Employee Id</span><input></div><div><span>Total Paid</span><span>€51.26</span></div>')
+      await p.getByRole('button', { name: 'Ask' }).click()
+      const answer = await p.locator('#out').textContent()
+      const view = await snapshot({ page: p })
+      const found = await snapshot({ page: p, search: /Total Paid/ })
+      await p.close()
+      return JSON.stringify({ answer, view, found })
+    `, { timeout: 30000 })
+    expect(result.text).toContain('A confirm dialog "Delete it?" opened and was dismissed, as no dialog handler was set.')
+    const { answer, view, found } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(answer).toBe('false')
+    expect(view).toMatch(/textbox @e\d+ \(no name, after "Employee Id"\)/)
+    expect(found).toContain('"€51.26"')
+  }, 60000)
+
+  it('lets go of the mouse after a drag that failed half way, so later clicks reach the page', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<div id="a" draggable="true" style="width:100px;height:50px;background:#ccc">A</div><div id="b" style="width:100px;height:50px;margin-top:20px;background:#eee">B</div><div id="cover" style="position:fixed;left:0;top:70px;width:200px;height:60px"></div><button id="go" style="margin-top:80px" onclick="this.textContent = \\'clicked\\'">Go</button>')
+      const failed = await p.locator('#a').dragTo(p.locator('#b'), { timeout: 2000 }).then(() => 'moved', (error) => 'failed')
+      await p.evaluate(() => document.querySelector('#cover').remove())
+      await p.locator('#go').click()
+      const text = await p.locator('#go').textContent()
+      await p.close()
+      return JSON.stringify({ failed, text })
+    `, { timeout: 30000 })
+    expect(JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))).toEqual({ failed: 'failed', text: 'clicked' })
   }, 60000)
 
   it('names visible iframes that a page snapshot does not include', async () => {

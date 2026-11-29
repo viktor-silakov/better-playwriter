@@ -45,7 +45,7 @@ import {
 } from './aria-snapshot.js'
 export type { SnapshotFormat }
 import { getCleanHTML, type GetCleanHTMLOptions } from './clean-html.js'
-import { ACTION_METHODS, installMissingControlStop, installPageActionNotice, notifyAction, scriptActions, scriptSignal } from './missing-control.js'
+import { ACTION_METHODS, installMissingControlStop, installPageActionNotice, notifyAction, releaseMouse, scriptActions, scriptSignal, trackRequests } from './missing-control.js'
 import { getPageMarkdown, type GetPageMarkdownOptions } from './page-markdown.js'
 import { createRecordingApi, type CaptureTargetOptions } from './screen-recording.js'
 import type { createStreamApi, StartStreamOptions } from './screen-stream.js'
@@ -558,6 +558,57 @@ export function formatValue(value: unknown): string {
  * instead of the generic execute timeout. Slow waits pass an explicit timeout.
  */
 export const DEFAULT_ACTION_TIMEOUT_MS = 5000
+const CLICK_METHODS = new Set(['click', 'dblclick', 'tap'])
+
+/** Actions that send the page trusted pointer or key events. */
+// Not fill(): on a range, date or color field Playwright sets the value from a script, with no trusted event.
+const INPUT_CHECK_METHODS = new Set(['click', 'dblclick', 'tap', 'press', 'pressSequentially', 'type', 'check', 'uncheck', 'setChecked'])
+
+/** Counts the page's trusted pointer and key events from the first call on; returns the count so far. */
+function countTrustedInput(): number {
+  const w = globalThis as any
+  if (!w.__betterPlaywriterInput) {
+    const state = { count: 0 }
+    w.__betterPlaywriterInput = state
+    for (const type of ['pointerdown', 'mousedown', 'keydown', 'beforeinput', 'input']) {
+      w.addEventListener(type, (event: any) => { if (event.isTrusted) state.count++ }, true)
+    }
+  }
+  return w.__betterPlaywriterInput.count
+}
+/** Whether a mouse move reaches the page: the tool's own probe, not an action of the agent. */
+async function inputComesThrough(page: Page): Promise<boolean> {
+  const seen = () => evaluateIsolated({ target: page, fn: () => (globalThis as any).__betterPlaywriterMoves ?? 0 }) as Promise<number>
+  await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const w = globalThis as any
+      if (w.__betterPlaywriterMoves === undefined) {
+        w.__betterPlaywriterMoves = 0
+        w.addEventListener('pointermove', (event: any) => { if (event.isTrusted) w.__betterPlaywriterMoves++ }, true)
+      }
+    },
+  }).catch(() => {})
+  const before = await seen().catch(() => -1)
+  await scriptActions.exit(async () => {
+    await page.mouse.move(2, 2)
+    await page.mouse.move(4, 4)
+  }).catch(() => {})
+  await sleep(100)
+  const after = await seen().catch(() => -1)
+  return before >= 0 && after > before
+}
+
+function readTrustedInput(): number {
+  return (globalThis as any).__betterPlaywriterInput?.count ?? -1
+}
+
+/** An empty snapshot this soon after a navigation waits for the page's first control. */
+const EMPTY_SNAPSHOT_RETRY_WINDOW_MS = 20_000
+const EMPTY_SNAPSHOT_WAIT_MS = 8_000
+
+/** An interactive snapshot that leaves out this many lines of text says so. */
+const HIDDEN_TEXT_NOTE_MIN = 3
 
 /** Longest wait of an action that has no timeout of its own, whatever the execute timeout. */
 export const ACTION_TIMEOUT_CAP_MS = 15000
@@ -686,11 +737,46 @@ export function isSameContentSize(
  * A page snapshot stops at the border of an iframe, and embedded apps keep all their content in one
  * (a calendar inside a chat app). Name the visible ones so the agent knows where to look next.
  */
+/** Hosts of ad networks: their frames fill pages that carry ads and are never what a task is about. */
+const AD_FRAME_HOST = /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.[a-z.]+|amazon-adsystem\.com|adnxs\.com|taboola\.com|outbrain\.com|criteo\.(?:com|net)|pubmatic\.com|rubiconproject\.com|openx\.net|smartadserver\.com|media\.net|yieldmo\.com|adsrvr\.org|moatads\.com|3lift\.com|sharethrough\.com)$/i
+
+/**
+ * Elements a page made draggable without a role have no line in a snapshot: drag-and-drop pages showed only
+ * their buttons, and agents read the DOM to find the items.
+ */
+export async function describeDraggables(page: Page): Promise<string> {
+  const found = (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const doc = (globalThis as any).document
+      const items = [...doc.querySelectorAll('[draggable="true"]')].filter((el: any) => {
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0 && !el.getAttribute('role') && !['A', 'IMG', 'BUTTON'].includes(el.tagName)
+      })
+      return { count: items.length, texts: items.slice(0, 5).map((el: any) => String(el.innerText || el.id || '').trim().replace(/\s+/g, ' ').slice(0, 30)) }
+    },
+  })) as { count: number; texts: string[] }
+  if (!found.count) return ''
+  const texts = found.texts.filter(Boolean)
+  return `[${found.count} draggable element${found.count > 1 ? 's' : ''} without a role ${found.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${found.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target).]`
+}
+
 export async function describeChildFrames(page: Page): Promise<string> {
   const main = page.mainFrame()
+  const frames = page.frames()
   const notes = await Promise.all(
-    page.frames().map(async (frame, index) => {
-      if (frame === main || frame.parentFrame() !== main || frame.isDetached() || !/^https?:/.test(frame.url())) {
+    frames.map(async (frame, index) => {
+      const parent = frame.parentFrame()
+      // A frame inside a frame of the page too: a form often sits two frames deep.
+      const depth = parent === main ? 1 : parent?.parentFrame() === main ? 2 : 0
+      if (frame === main || !depth || frame.isDetached() || !/^(?:https?:|about:srcdoc)/.test(frame.url())) {
+        return ''
+      }
+      let host = ''
+      try {
+        host = new URL(frame.url()).host
+      } catch {}
+      if (AD_FRAME_HOST.test(host)) {
         return ''
       }
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -707,10 +793,15 @@ export async function describeChildFrames(page: Page): Promise<string> {
         return ''
       }
       const url = frame.url().split(/[?#]/)[0]!.slice(0, 120)
-      return `[iframe not included: ${url}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
+      const label = await frame
+        .frameElement()
+        .then((element) => element.evaluate((el: any) => el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('aria-label') || el.id || ''))
+        .catch(() => '')
+      const where = depth === 2 ? ` inside page.frames()[${frames.indexOf(parent!)}]` : ''
+      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
     }),
   )
-  return notes.filter(Boolean).slice(0, 5).join('\n')
+  return notes.filter(Boolean).slice(0, 6).join('\n')
 }
 
 /**
@@ -897,7 +988,7 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
     .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
 }
 
-type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string }
+type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: number; signature?: string }
 
 /** What an action can change that the agent would check next: the address, dialogs, status lines, focus. */
 async function capturePageActionState(page: Page): Promise<PageActionState> {
@@ -932,7 +1023,17 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       const focus = editable
         ? `${active.getAttribute('role') || (active.tagName === 'SELECT' ? 'combobox' : 'textbox')} "${clean(active.getAttribute('aria-label') || active.getAttribute('placeholder') || active.getAttribute('name'), 40)}"`
         : ''
-      return { url: String(doc.location.href), dialogs, statuses, focus }
+      // Field errors a form shows without a live region: a save that did nothing said why only there.
+      const errors = [...doc.querySelectorAll('[class*="error" i], [class*="invalid-feedback" i], [id*="error" i]')]
+        .filter((element: any) => shown(element) && element.children.length <= 2 && !element.closest('[role=status],[role=alert],[aria-live]'))
+        .map((element: any) => clean(element.innerText, 100))
+        .filter((text: string) => text.length > 1)
+        .slice(0, 6)
+      const invalid = doc.querySelectorAll('[aria-invalid="true"], :user-invalid').length
+      // Anything the page adds, removes, rewrites, ticks or fills changes this.
+      const fields = [...doc.querySelectorAll('input, textarea, select')] as any[]
+      const signature = `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}`
+      return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature }
     },
   })) as PageActionState
 }
@@ -974,6 +1075,12 @@ export function describeStateChange(before: PageActionState, after: PageActionSt
   }
   for (const dialog of before.dialogs.filter((name) => !after.dialogs.includes(name))) {
     parts.push(`${named(dialog)} closed`)
+  }
+  for (const error of (after.errors ?? []).filter((text) => !(before.errors ?? []).includes(text)).slice(0, 2)) {
+    parts.push(`error ${JSON.stringify(error)}`)
+  }
+  if ((after.invalid ?? 0) > (before.invalid ?? 0)) {
+    parts.push(`${after.invalid} field${after.invalid === 1 ? '' : 's'} marked invalid`)
   }
   if (after.focus && after.focus !== before.focus) {
     parts.push(`focus in ${after.focus}`)
@@ -1068,6 +1175,9 @@ export function limitSnapshotOutput({
   // used to take the whole budget, so the content was the part that got cut.
   const main: number[] = []
   let mainIndent: number | undefined
+  // The page footer (links, legal text) comes last when there is no main landmark to put first.
+  const footer = new Set<number>()
+  let footerIndent: number | undefined
 
   for (const [index, line] of lines.entries()) {
     const body = line.trimStart()
@@ -1096,6 +1206,15 @@ export function limitSnapshotOutput({
     if (mainIndent !== undefined) {
       main.push(index)
     }
+    if (footerIndent !== undefined && indent <= footerIndent) {
+      footerIndent = undefined
+    }
+    if (/^- contentinfo\b/i.test(body)) {
+      footerIndent ??= indent
+    }
+    if (footerIndent !== undefined) {
+      footer.add(index)
+    }
   }
 
   const included = new Set<number>()
@@ -1122,8 +1241,9 @@ export function limitSnapshotOutput({
     remaining += forOthers
   }
   for (const index of lines.keys()) {
-    include(index)
+    if (!footer.has(index)) include(index)
   }
+  footer.forEach(include)
 
   // The largest cut subtrees, by name: "the message list is missing" tells the agent what to scope to.
   const cutSizes = new Map<number, number>()
@@ -1396,6 +1516,11 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   for (const idx of shown) {
     if (isTree) {
       includedLines.add(idx)
+      // A label in its own text line ("Total Paid", "Confirmation #") has its value in the next one: show it.
+      const next = lines[idx + 1]
+      if (/^\s*- text: /.test(lines[idx]!) && next !== undefined && /^\s*- text: /.test(next) && next.search(/\S/) === lines[idx]!.search(/\S/)) {
+        includedLines.add(idx + 1)
+      }
       let indent = lines[idx]!.search(/\S/)
       for (let i = idx - 1; i >= 0 && indent > 0; i--) {
         const lineIndent = lines[i]!.search(/\S/)
@@ -1481,12 +1606,38 @@ export class PlaywrightExecutor {
   private lastActionAt: WeakMap<Page, number> = new WeakMap()
   /** The state of each page before this execute's first action on it, to say what the actions changed. */
   private actionStates: Map<Page, PageActionState | undefined> | null = null
+  /** Trusted input events each page had seen when this execute first clicked or typed in it. */
+  private inputChecks: Map<Page, { base: number; at: number; done?: boolean } | undefined> | null = null
+  /** Pages this execute clicked in: a click that changed nothing is worth a line. */
+  private clickedPages: Set<Page> | null = null
 
   private fixedWaitHintShown = false
 
-  private onAgentAction = async (page: Page, method: string, args?: unknown[]): Promise<void | (() => Promise<void>)> => {
+  private onAgentAction = async (page: Page, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> => {
+    if (method === 'fillHadNoEffect') {
+      // fill() set the value and the page took it back: a masked or covered field, or one that only takes keys.
+      this.enqueueWarning(`fill() on ${String(args?.[0]).slice(0, 120)} returned, but the field is still empty: the page cleared it or takes typing only. Click it, type with pressSequentially(), then check inputValue().`)
+      return
+    }
+    let markInputDone: (() => Promise<void>) | undefined
+    if (INPUT_CHECK_METHODS.has(method) && this.inputChecks && (!frame || frame === page.mainFrame())) {
+      if (!this.inputChecks.has(page)) {
+        this.inputChecks.set(page, undefined)
+        const base = (await evaluateIsolated({ target: page, fn: countTrustedInput }).catch(() => -1)) as number
+        if (base >= 0) this.inputChecks.set(page, { base, at: Date.now() })
+      }
+      // Only a call that returned without error sent its input.
+      const check = this.inputChecks.get(page)
+      if (check) markInputDone = async () => { check.done = true }
+    }
     if (method === 'waitForTimeout') {
       return this.watchFixedWait(page, Number(args?.[0]))
+    }
+    if (method === 'goto' && this.navigationStartHosts) {
+      // Each goto starts anew: a script that visits several sites should hear only where one of them ended.
+      try {
+        this.navigationStartHosts.set(page, new URL(String(args?.[0]), page.url()).host)
+      } catch {}
     }
     this.touchedAt.set(page, Date.now())
     if (!ACTION_METHODS.has(method)) {
@@ -1496,6 +1647,11 @@ export class PlaywrightExecutor {
     if (this.actionStates && !this.actionStates.has(page)) {
       this.actionStates.set(page, undefined)
       this.actionStates.set(page, await capturePageActionState(page).catch(() => undefined))
+    }
+    // Only a click that went through: a click that failed did nothing on purpose.
+    return async () => {
+      if (CLICK_METHODS.has(method)) this.clickedPages?.add(page)
+      await markInputDone?.()
     }
   }
 
@@ -1547,6 +1703,27 @@ export class PlaywrightExecutor {
       return ''
     }
     const lines: string[] = []
+    for (const [page, check] of this.inputChecks ?? []) {
+      // A new document has a new counter; a page that loaded one took the input that loaded it.
+      if (!check?.done || page.isClosed() || (this.lastDocumentAt.get(page) ?? 0) > check.at) continue
+      const since = Date.now() - (this.lastActionAt.get(page) ?? 0)
+      if (since < ACTION_EFFECT_WAIT_MS) await sleep(ACTION_EFFECT_WAIT_MS - since)
+      const count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
+      if (count === check.base) {
+        // Clicks and keys returned without error and the page saw none of them: a mouse button an earlier
+        // failed drag or press left down keeps Chrome in a drag. Letting go of it brings the input back.
+        // A mouse button an earlier failed drag left down blocks keys and clicks; letting go of it fixes that.
+        // Chrome also stops passing input to some pages' renderer for good (seen after a navigation inside the
+        // page); a new tab or another site's page gets it again, a reload of the same site does not.
+        await releaseMouse(page)
+        const back = await inputComesThrough(page)
+        lines.push(
+          back
+            ? '[WARNING: the page received none of the clicks or keys of this call, so they did nothing. A mouse button left down by an earlier failed drag blocked them; it is released now and the page takes input again: repeat the step.]'
+            : `[WARNING: the page received none of the clicks or keys of this call, so they did nothing. This tab has stopped taking input; a reload does not fix it. Go on in a new tab: state.page = await context.newPage(); await state.page.goto(${JSON.stringify(page.url())}), then repeat the step there.]`,
+        )
+      }
+    }
     for (const [page, before] of states) {
       if (!before || page.isClosed()) {
         continue
@@ -1561,6 +1738,10 @@ export class PlaywrightExecutor {
         continue
       }
       const parts = describeStateChange(before, after)
+      // A submit or a button that did nothing at all: agents read on as if it had worked.
+      if (!parts.length && this.clickedPages?.has(page) && before.signature && before.signature === after.signature) {
+        parts.push('nothing on the page changed')
+      }
       if (parts.length > 0) {
         lines.push(`[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`)
       }
@@ -1571,6 +1752,15 @@ export class PlaywrightExecutor {
   private shownPageErrors = new Set<string>()
   private shownSearchNotes = new WeakMap<Page, { generation: number; notes: Set<string> }>()
   private pageErrorOwnerShown = false
+  private loadingErrorsShown = false
+  private lostResultsShown = false
+
+  /** Once a session: agents batched steps, returned the results at the end, and lost them all to a late error. */
+  private lostResultsNote(logged: number): string {
+    if (logged > 0 || this.lostResultsShown) return ''
+    this.lostResultsShown = true
+    return '\n[Nothing this script computed before the error is kept. In a script of several steps, log each result as you get it with console.log(): logged lines print even when a later step throws.]'
+  }
   private nextOutputEventId = 0
   private lastDeliveredOutputEventId = 0
 
@@ -1854,7 +2044,9 @@ export class PlaywrightExecutor {
     if (hiddenPageErrors > 0) {
       lines.push(`[${hiddenPageErrors} more page errors: getLatestLogs({ page, search: /pageerror/ })]`)
     }
-    if (loadingErrors > 0) {
+    // Once a session: agents read it on every call of a site that always throws while it loads, as noise.
+    if (loadingErrors > 0 && !this.loadingErrorsShown) {
+      this.loadingErrorsShown = true
       lines.push(`[The page's scripts threw ${loadingErrors} error${loadingErrors > 1 ? 's' : ''} while it loaded, not your code: getLatestLogs({ page, search: /pageerror/ }) shows them.]`)
     }
     // Agents read a page error as a failure of their own code: say once whose it is.
@@ -1928,6 +2120,16 @@ export class PlaywrightExecutor {
     })
     page.on('load', () => {
       this.lastLoadAt.set(page, Date.now())
+    })
+    // From the start: a reply the page asked for before a wait began is what the wait is for.
+    trackRequests(page)
+    // Playwright dismisses a dialog nobody listens for, without a word: a prompt answered "Cancel" then
+    // looked like a page bug. Dismiss it the same way and say so; an agent's own handler takes it instead.
+    page.on('dialog', async (dialog) => {
+      if (((page as unknown as { listenerCount?: (event: string) => number }).listenerCount?.('dialog') ?? 2) > 1) return
+      const text = dialog.message().replace(/\s+/g, ' ').slice(0, 80)
+      this.enqueueWarning(`A ${dialog.type()} dialog "${text}" opened and was dismissed, as no dialog handler was set. To answer it, call page.once('dialog', (d) => d.accept()) (or d.accept('text') for a prompt) before the action that opens it.`)
+      await dialog.dismiss().catch(() => {})
     })
     page.on('request', (request) => {
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
@@ -3022,6 +3224,7 @@ export class PlaywrightExecutor {
                     : [
                         describeChildFrames(resolvedPage).catch(() => ''),
                         describeHiddenRegions(resolvedPage).catch(() => ''),
+                        describeDraggables(resolvedPage).catch(() => ''),
                         describeScrollingLists(resolvedPage).catch(() => ''),
                       ],
                 )
@@ -3041,7 +3244,9 @@ export class PlaywrightExecutor {
                 .join('\n')
             : ''
         const withPageUrl = (body: string, { condense = false }: { condense?: boolean } = {}) => {
-          const url = resolvedPage.url()
+          // A frame's snapshot says which frame it read: agents could not tell with the page's address.
+          const frameUrl = frame && typeof (frame as Frame).url === 'function' ? (frame as Frame).url() : undefined
+          const url = frameUrl ? `${frameUrl} (frame of ${resolvedPage.url()})` : resolvedPage.url()
           const boundedUrl = maxChars !== undefined ? shortenUrlForOutput(url) : url
           // The iframe notes are part of the answer, so they come out of the same budget.
           const budget =
@@ -3064,6 +3269,8 @@ export class PlaywrightExecutor {
             interactiveOnly,
             mode,
             maxDepth,
+            // A search must still find every option by its name.
+            collapseOptions: !search && mode !== 'full',
             reference: mode && mode !== 'full'
               ? (reference) => {
                   checkDocument()
@@ -3091,7 +3298,20 @@ export class PlaywrightExecutor {
             await sleep(200)
           }
         }
-        const { snapshot: rawSnapshot, refs, getSelectorForRef } = captured
+        // An app that draws itself after DOMContentLoaded gave an empty first snapshot and cost the agent a
+        // second call: wait for its first control, once, while the page is fresh.
+        if (mode === 'interactive' && options.waitForLoad !== false && !captured.snapshot.trim() && !locator && !frame && navigatedAt !== undefined && Date.now() - navigatedAt < EMPTY_SNAPSHOT_RETRY_WINDOW_MS) {
+          const appeared = await resolvedPage
+            .locator('button, a[href], input, select, textarea, [role="button"], [role="link"], [role="textbox"], [tabindex="0"]')
+            .first()
+            .waitFor({ state: 'visible', timeout: EMPTY_SNAPSHOT_WAIT_MS })
+            .then(() => true, () => false)
+          if (appeared) {
+            await this.settlePage(resolvedPage, SNAPSHOT_SETTLE_TIMEOUT_MS)
+            captured = await capture().catch(() => captured)
+          }
+        }
+        const { snapshot: rawSnapshot, refs, getSelectorForRef, hiddenText = 0 } = captured
         const snapshotStr = rawSnapshot.toWellFormed?.() ?? rawSnapshot
 
         const refToLocator = new Map<string, string>()
@@ -3162,8 +3382,14 @@ export class PlaywrightExecutor {
           if (mode === 'interactive' && !snapshotStr.trim()) {
             return withPageUrl("No interactive elements found. Use mode: 'compact' to read visible text.")
           }
+          // Agents read prices, counts and messages from page text that this view leaves out, and wrote
+          // their own innerText reads for it: say where that text is.
+          const textNote =
+            mode === 'interactive' && hiddenText >= HIDDEN_TEXT_NOTE_MIN
+              ? `\n[${hiddenText} lines of page text are not shown (descriptions, prices, messages): snapshot({ page, mode: 'compact' }) shows them with the controls; snapshot({ page, search: /words/ }) finds one.]`
+              : ''
           const body = mode
-            ? snapshotStr
+            ? `${snapshotStr}${textNote}`
             : `${snapshotStr}\n\nuse refToLocator({ ref: 'e3', page: state.page }) to get locators for ref strings.`
           return withPageUrl(body, { condense: true })
         }
@@ -4118,6 +4344,8 @@ export class PlaywrightExecutor {
       this.navigatedPages = new Set()
       this.navigationStartHosts = new Map()
       this.actionStates = new Map()
+      this.inputChecks = new Map()
+      this.clickedPages = new Set()
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
         let onCallerAbort: (() => void) | undefined
@@ -4290,6 +4518,24 @@ export class PlaywrightExecutor {
         if (/Target page, context or browser has been closed/i.test(message) && this.browser?.isConnected()) {
           return '\n\n[HINT: This page reference is closed, but the browser is connected. Select an open page from context.pages() or create one with context.newPage(), then replace the closed reference in state. Do not reset the whole session.]'
         }
+        if (/^page\.(?:waitForURL|waitForNavigation): Timeout/m.test(message)) {
+          // The address the page did reach answers the agent's next question.
+          const urls = [...new Set([...(this.actionStates?.keys() ?? []), ...(this.navigatedPages ?? [])].filter((page) => !page.isClosed()).map((page) => page.url()))].slice(0, 3)
+          if (urls.length) {
+            return `\n\n[HINT: The page is at ${urls.map((url) => shortenUrlForOutput(url)).join(', ')} now. If that is where the action led, match it, or wait for an element of the new page instead of its address.]`
+          }
+        }
+        if (/strict mode violation: .* resolved to \d+ elements/i.test(message)) {
+          // A hidden copy (a native select behind a custom one, a closed menu) often makes the second match.
+          return '\n\n[HINT: Several elements match. When only one of them is visible, add .filter({ visible: true }); otherwise narrow it to its container (a row, a dialog, a form) or take the ref from a snapshot. Add exact: true when one name only contains the other.]'
+        }
+        if (/net::ERR_BLOCKED_BY_CLIENT/i.test(message)) {
+          // Chrome's "Always use secure connections" warning page, or an extension that blocks the address.
+          return `\n\n[HINT: The browser itself blocked this address, so retrying will not help${/https?:\/\/|at http:/.test(message) && /\bat http:\/\//.test(message) ? ': for a plain http:// address it is usually Chrome\'s "Always use secure connections" warning page. Try the https:// address, or ask the user to open the site once and accept the warning' : ': an extension or a policy of this browser blocks it. Tell the user'}. This tab now shows Chrome's error page and may refuse the next goto: open a new tab with context.newPage() for the next address.]`
+        }
+        if (/interrupted by another navigation to "chrome-error:/i.test(message)) {
+          return '\n\n[HINT: This tab is on Chrome\'s error page from an earlier failed navigation. Open a new tab with context.newPage() and go there instead.]'
+        }
         if (/net::ERR_/i.test(message)) {
           return '\n\n[HINT: Navigation failed. Check page.url() and the network error before retrying. Do not reset the session or replay a script that may have submitted a form or changed data.]'
         }
@@ -4325,7 +4571,7 @@ export class PlaywrightExecutor {
       return {
         text: boundExecuteOutput({
           before: outputText + logsText,
-          after: `\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}`,
+          after: `\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.lostResultsNote(consoleLogs.length)}`,
         }),
         images: [],
         screenshots: [],
@@ -4335,6 +4581,8 @@ export class PlaywrightExecutor {
       this.navigatedPages = null
       this.navigationStartHosts = null
       this.actionStates = null
+      this.inputChecks = null
+      this.clickedPages = null
     }
   }
 
@@ -4377,7 +4625,8 @@ export class PlaywrightExecutor {
         final = new URL(page.url()).host
       } catch {}
       if (final && start && final !== start && !page.isClosed()) {
-        this.enqueueWarning(`Navigation to ${start} ended on ${final}.`)
+        // chromewebdata is the host of Chrome's own error page, not a site.
+        this.enqueueWarning(final === 'chromewebdata' ? `Navigation to ${start} ended on Chrome's error page.` : `Navigation to ${start} ended on ${final}.`)
       }
     }
   }

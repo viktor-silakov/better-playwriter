@@ -110,10 +110,10 @@ describe('compact accessibility snapshots', () => {
       const alphaRow = first.snapshot.split('\n').find((line) => line.includes('Alpha item'))!
       const alpha = alphaRow.match(/@(e\d+)/)?.[1]
       expect(alpha).toBeDefined()
-      expect(first.snapshot).toMatch(/button "Open" @e\d+ \(in "Beta item"\)/)
+      expect(first.snapshot).toMatch(/button "Open" @e\d+ \(in section "Beta item"\)/)
       await page.evaluate(() => document.querySelector('main').appendChild(document.querySelector('#a')))
       const afterReorder = await getAriaSnapshot({ page, mode: 'interactive', reference })
-      expect(afterReorder.snapshot).toContain(`@${alpha} (in "Alpha item")`)
+      expect(afterReorder.snapshot).toContain(`@${alpha} (in section "Alpha item")`)
       const handle = await resolveSnapshotReference({ page, reference: byId.get(alpha!)! })
       await handle.click()
       await handle.dispose()
