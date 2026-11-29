@@ -906,7 +906,8 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
     fn: () => {
       const doc = (globalThis as any).document
       const shown = (element: any) => (element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0)
-      const clean = (text: string | null | undefined, max: number) => (text ?? '').trim().replace(/\s+/g, ' ').slice(0, max)
+      // Zero-width characters some apps put around chips and live regions count as nothing.
+      const clean = (text: string | null | undefined, max: number) => (text ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().replace(/\s+/g, ' ').slice(0, max)
       const nameOf = (element: any) => {
         const labelledBy = element.getAttribute('aria-labelledby')?.split(/\s+/)[0]
         return clean(

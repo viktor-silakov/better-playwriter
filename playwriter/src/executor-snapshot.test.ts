@@ -278,7 +278,7 @@ describe('agent snapshot views', () => {
   it('shows what a field holds, except a password', async () => {
     const result = await executor.execute(`
       const fieldPage = await context.newPage()
-      await fieldPage.setContent('<main><input aria-label="Title" value="Weekly notes"><input type="password" aria-label="Secret" value="hunter2"><div contenteditable aria-label="To"><span contenteditable="false">Ann Lee</span>; Bo Kim</div><select aria-label="Size"><option>Small</option><option selected>Large</option></select><input aria-label="Empty"></main>')
+      await fieldPage.setContent('<main><input aria-label="Title" value="Weekly notes"><input type="password" aria-label="Secret" value="hunter2"><div contenteditable aria-label="To">\u200B<span contenteditable="false">Ann Lee</span>; Bo Kim\u200B</div><select aria-label="Size"><option>Small</option><option selected>Large</option></select><input aria-label="Empty"></main>')
       const text = await snapshot({ page: fieldPage, showDiffSinceLastCall: false })
       await fieldPage.close()
       return text

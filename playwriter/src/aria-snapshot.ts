@@ -411,7 +411,7 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
   if (pressed === 'true') parts.push('[pressed]')
   if (pressed === 'mixed') parts.push('[pressed=mixed]')
   if (props.get('selected') === 'true') parts.push('[selected]')
-  const value = getAxValueString(node.value).replace(/\s+/g, ' ').trim()
+  const value = getAxValueString(node.value).replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim()
   if (value && VALUE_ROLES.has(getAxRole(node)) && value !== getAxValueString(node.name).trim()) {
     parts.push(`[value=${JSON.stringify(value.length > 60 ? `${value.slice(0, 60)}…` : value)}]`)
   }
