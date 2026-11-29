@@ -19,7 +19,7 @@ const form = state.page.getByRole('form', { name: 'Lookup' })
 return await snapshot({ locator: form, mode: 'compact', maxDepth: 4, maxChars: 1800 })
 ```
 
-A snapshot taken within 5 seconds of a navigation first waits up to 4 seconds for the page to load its content. Pass `waitForLoad: false` to skip that.
+A snapshot taken within 5 seconds of a navigation first waits until the page's content holds still, up to 8 seconds, so no fixed wait is needed after `goto`. Pass `waitForLoad: false` to skip that.
 
 Subsequent snapshots of the same scope can return a diff when it is shorter. Use `showDiffSinceLastCall: false` for a fresh view. Search uses a fresh view by default. A navigated document needs a fresh snapshot.
 
@@ -40,7 +40,7 @@ Use the ref with the page that returned it. A surviving DOM node keeps its ref w
 
 Plain text of one region: `await locator.innerText()`.
 
-**Open each row of a list and read the pane it fills.** `await openEachRow({ list, key, count: 10 })` opens rows in screen order from the top, scrolls the list as it goes, waits until the pane has changed and held still, and returns `[{ id, row, text }]`: `row` is the start of the row's text, `text` is the document or article in the pane when it has one, else the whole pane. `key` is the row attribute the `[scrolls: …]` note names. The pane is the region whose text changes after the first click; pass `pane` when the page has several. Give the execute `--timeout 60000`: each row takes one to two seconds.
+**Open each row of a list and read the pane it fills.** `await openEachRow({ list, key, count: 10 })` opens rows in screen order from the top, scrolls the list as it goes, waits until the pane has changed and held still, and returns `[{ id, row, text }]`: `row` is the start of the row's text, `fresh` says the pane changed and held still after the click, so a short `text` is the whole body, and `text` is the document or article in the pane when it has one, else the whole pane. `key` is the row attribute the `[scrolls: …]` note names. The pane is the region whose text changes after the first click; pass `pane` when the page has several. Give the execute `--timeout 60000`: each row takes one to two seconds.
 
 **Collect a list that loads more as it scrolls** (history, feed, long table). It keeps only the rows near the viewport in the page, and a snapshot, also one with `search`, ends with a `[scrolls: …]` note for it. Keep what you saw in `state`, keyed by a stable attribute of the row, and scroll until nothing new comes:
 

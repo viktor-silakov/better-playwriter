@@ -322,6 +322,7 @@ describe('agent snapshot views', () => {
     expect(result.isError).toBe(false)
     const read = JSON.parse(result.text.replace('[return value] ', ''))
     expect(read.map((row: { id: string }) => row.id)).toEqual(['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9'])
+    expect(read.every((row: { fresh: boolean }) => row.fresh)).toBe(true)
     expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Same', 'Same', 'Body 5', 'Body 6', 'Body 7', 'Body 8', 'Body 9'])
   }, 90000)
 

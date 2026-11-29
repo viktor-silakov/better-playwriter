@@ -641,7 +641,7 @@ const DEFAULT_SNAPSHOT_MAX_CHARS = 4000
 const MIN_SNAPSHOT_MAX_CHARS = 100
 const SNAPSHOT_NAVIGATION_RETRY_MS = 5000
 const SNAPSHOT_SETTLE_WINDOW_MS = 5000
-const SNAPSHOT_SETTLE_TIMEOUT_MS = 4000
+const SNAPSHOT_SETTLE_TIMEOUT_MS = 8000
 const SNAPSHOT_SETTLE_QUIET_MS = 500
 // A page that is still fetching may be a shell waiting for its data, so its content has to hold still longer.
 const SNAPSHOT_SETTLE_STABLE_MS = 750
@@ -3285,7 +3285,7 @@ export class PlaywrightExecutor {
           )
         }
         // Changed and then unchanged for a second. Two rows can show the same text: after 4 s a selected row counts.
-        const settle = async (read: () => Promise<string>, before: string, row: Locator) => {
+        const settle = async (read: () => Promise<string>, before: string, row: Locator): Promise<boolean> => {
           let text = before
           for (let i = 0, same = 0; i < 60 && same < 4; i++) {
             await sleep(250)
@@ -3294,6 +3294,7 @@ export class PlaywrightExecutor {
             same = now.trim() && changed && now === text ? same + 1 : 0
             text = now
           }
+          return text !== before
         }
         let pane = options.pane
         const readBody = async () => {
@@ -3301,7 +3302,7 @@ export class PlaywrightExecutor {
           return ((await body.count()) ? await body.innerText() : await pane!.innerText()).trim()
         }
         await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
-        const results: Array<{ id: string; row: string; text: string }> = []
+        const results: Array<{ id: string; row: string; text: string; fresh: boolean }> = []
         const opened = new Set<string>()
         let step = 300
         for (let round = 0; round < 60 && results.length < count; round++) {
@@ -3327,14 +3328,15 @@ export class PlaywrightExecutor {
             opened.add(id)
             // The row's own text, to match the pane to it: the list may redraw the row after the click.
             const rowText = (await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 80)
+            let fresh = false
             if (options.pane) {
               const before = await pane!.innerText()
               await row.click()
-              await settle(() => pane!.innerText(), before, row)
+              fresh = await settle(() => pane!.innerText(), before, row)
             } else {
               const before = await landmarkTexts()
               await row.click()
-              await settle(async () => JSON.stringify(await landmarkTexts()), JSON.stringify(before), row)
+              fresh = await settle(async () => JSON.stringify(await landmarkTexts()), JSON.stringify(before), row)
               const after = await landmarkTexts()
               const ranks = await landmarkRanks()
               // A region that changed, of the best kind, then the outermost one: it holds the most text. With no
@@ -3354,7 +3356,7 @@ export class PlaywrightExecutor {
               // Found again for each row: a pane can replace its body element on each click.
               pane = landmarks.nth(best)
             }
-            results.push({ id, row: rowText, text: await readBody() })
+            results.push({ id, row: rowText, text: await readBody(), fresh })
           }
           if (results.length >= count || redrawn) {
             continue
