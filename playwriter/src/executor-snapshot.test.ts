@@ -347,13 +347,13 @@ describe('agent snapshot views', () => {
   it('openEachRow waits for a late body, skips dividers and marks reads to check', async () => {
     const result = await executor.execute(`
       const slowPage = await context.newPage()
-      const rows = Array.from({ length: 8 }, (_, i) => (i === 2 ? '<div role="separator" style="height:20px">Yesterday</div>' : '') + '<div role="option" data-key="r' + i + '" style="height:30px">Row ' + i + '</div>').join('')
+      const rows = Array.from({ length: 8 }, (_, i) => (i === 2 ? '<div role="separator" style="height:20px">Yesterday</div>' : '') + '<div role="option" data-key="r' + i + '" style="height:30px">Row ' + i + (i === 5 ? ' Message body 1' : '') + '</div>').join('')
       await slowPage.setContent('<div role="listbox" aria-label="Inbox" style="height:120px;overflow-y:auto">' + rows + '</div><main aria-label="Reading"><h2></h2><article>Old</article></main>')
       await slowPage.evaluate(() => document.querySelectorAll('[role=option]').forEach((row, i) => row.addEventListener('click', () => {
         document.querySelector('article')?.remove()
         setTimeout(() => { document.querySelector('h2').textContent = 'Subject ' + i }, 100)
         // The body comes well after the header has held still for a second.
-        setTimeout(() => { const article = document.createElement('article'); article.textContent = i === 4 ? 'Body 3' : 'Body ' + i; document.querySelector('main').append(article) }, 2000)
+        setTimeout(() => { const article = document.createElement('article'); article.textContent = 'Message body ' + (i === 4 ? 3 : i === 5 ? 1 : i); document.querySelector('main').append(article) }, 2000)
       })))
       const read = await openEachRow({ page: slowPage, count: 6 })
       await slowPage.setContent('<div role="listbox" aria-label="Plain" style="height:90px;overflow-y:auto">' + Array.from({ length: 6 }, (_, i) => '<div role="option" data-key="p' + i + '" style="height:30px">Plain ' + i + '</div>').join('') + '</div><main aria-label="Text"></main>')
@@ -367,8 +367,8 @@ describe('agent snapshot views', () => {
     expect(result.isError).toBe(false)
     const { read, plain } = JSON.parse(result.text.replace('[return value] ', ''))
     expect(read.map((row: { id: string }) => row.id)).toEqual(['r0', 'r1', 'r2', 'r3', 'r4', 'r5'])
-    expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Body 3', 'Body 3', 'Body 5'])
-    expect(read.map((row: { check?: string }) => row.check ?? '')).toEqual(['', '', '', '', 'same text as row 3', ''])
+    expect(read.map((row: { text: string }) => row.text)).toEqual(['Message body 0', 'Message body 1', 'Message body 2', 'Message body 3', 'Message body 3', 'Message body 1'])
+    expect(read.map((row: { check?: string }) => row.check ?? '')).toEqual(['', '', '', '', 'same text as results[3]', ''])
     expect(plain.map((row: { text: string; check?: string }) => [row.text, row.check])).toEqual([
       ['Plain body 0', 'no separate body: the text is the whole pane'],
       ['Plain body 1', 'no separate body: the text is the whole pane'],

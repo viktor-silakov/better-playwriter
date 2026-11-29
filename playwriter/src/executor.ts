@@ -3407,7 +3407,8 @@ export class PlaywrightExecutor {
             }
             opened.add(id)
             // The row's own text, to match the pane to it: the list may redraw the row after the click.
-            const rowText = (await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 80)
+            const rowFull = (await row.innerText()).replace(/\s+/g, ' ').trim()
+            const rowText = rowFull.slice(0, 80)
             let fresh = false
             if (options.pane) {
               const before = await pane!.innerText()
@@ -3439,12 +3440,15 @@ export class PlaywrightExecutor {
             const read = await readBody()
             // A read that may be wrong says why, so the caller checks those rows and trusts the rest.
             const same = results.findIndex((earlier) => earlier.text === read.text)
+            // A repeat whose start the row itself shows, as a preview, is this row's own text.
+            const bodyStart = read.text.replace(/\s+/g, ' ').slice(0, 40)
+            const shownInRow = bodyStart.length >= 8 && rowFull.includes(bodyStart)
             const check = !fresh
               ? 'the pane did not change after the click'
               : read.from === 'pane'
                 ? 'no separate body: the text is the whole pane'
-                : same >= 0
-                  ? `same text as row ${same}`
+                : same >= 0 && !shownInRow
+                  ? `same text as results[${same}]`
                   : undefined
             results.push({ id, row: rowText, ...read, fresh, ...(check && { check }) })
           }
