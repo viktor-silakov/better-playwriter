@@ -21,6 +21,65 @@ export type RecentRequestsOptions = {
 
 const buffers = new WeakMap<Page, { entries: RecentRequest[]; cursor: number }>()
 
+/** Parts of analytics, ads and telemetry URLs: a page sends these on its own for as long as it is open. */
+export const TRACKER_URL_PARTS = [
+  'doubleclick',
+  'googlesyndication',
+  'googleadservices',
+  'google-analytics',
+  'googletagmanager',
+  'facebook.net',
+  'fbcdn.net',
+  'twitter.com',
+  'linkedin.com',
+  'hotjar',
+  'mixpanel',
+  'segment.io',
+  'segment.com',
+  'newrelic',
+  'datadoghq',
+  'sentry.io',
+  'fullstory',
+  'amplitude',
+  'intercom',
+  'crisp.chat',
+  'zdassets.com',
+  'zendesk',
+  'tawk.to',
+  'hubspot',
+  'marketo',
+  'pardot',
+  'optimizely',
+  'crazyegg',
+  'mouseflow',
+  'clarity.ms',
+  'bing.com/bat',
+  'ads.',
+  'analytics.',
+  'tracking.',
+  'pixel.',
+]
+
+/** A tracker of another site: the page itself is not on that tracker's domain. */
+export function isForeignTracker(pageUrl: string, url: string): boolean {
+  let host: string
+  let site: string
+  try {
+    const parsed = new URL(url)
+    host = parsed.hostname.toLowerCase()
+    site = new URL(pageUrl).hostname.toLowerCase().split('.').slice(-2).join('.')
+    // A part with a path ("bing.com/bat") is matched against host and path; "ads." only as a whole label,
+    // so "uploads." is not taken for one.
+    const where = host + parsed.pathname.toLowerCase()
+    const matches = TRACKER_URL_PARTS.some((part) =>
+      part.endsWith('.') ? host === part.slice(0, -1) || host.startsWith(part) || host.includes(`.${part}`) : where.includes(part),
+    )
+    return matches && !host.endsWith(site)
+  } catch {
+    return false
+  }
+}
+
 /** Not part of loading a page: they stay open or carry no content. */
 const BACKGROUND_RESOURCE_TYPES = new Set(['websocket', 'eventsource', 'ping', 'media'])
 /** A request still open after this long is a long poll or a stream. */
@@ -76,7 +135,7 @@ export function observeRequests(page: Page): void {
   const state = { open: new Map<Request, number>(), lastAt: Date.now() }
   activity.set(page, state)
   page.on('request', (request: Request) => {
-    if (!BACKGROUND_RESOURCE_TYPES.has(request.resourceType())) {
+    if (!BACKGROUND_RESOURCE_TYPES.has(request.resourceType()) && !isForeignTracker(page.url(), request.url())) {
       state.open.set(request, Date.now())
       state.lastAt = Date.now()
     }

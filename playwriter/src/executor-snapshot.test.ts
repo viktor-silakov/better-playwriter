@@ -387,6 +387,57 @@ describe('agent snapshot views', () => {
     expect(result.text).not.toMatch(/link "Sent" \[current\]/)
   }, 60000)
 
+  it('counts page errors thrown while the page loads and shows those after it in full', async () => {
+    const server = await createSimpleServer({ routes: { '/noisy': '<h1>Noisy</h1><script>setTimeout(() => { throw new Error("startup-noise") }, 0)</script>' } })
+    try {
+      const loaded = await executor.execute(`
+        state.noisy = await context.newPage()
+        await state.noisy.goto('${server.baseUrl}/noisy')
+        await state.noisy.waitForTimeout(300)
+        return 'ok'
+      `, { timeout: 30000 })
+      expect(loaded.text).toContain("[The page's scripts threw 1 error while it loaded, not your code")
+      expect(loaded.text).not.toContain('startup-noise')
+      const later = await executor.execute(`
+        await state.noisy.waitForTimeout(2200)
+        await state.noisy.evaluate(() => setTimeout(() => { throw new Error('after-load-error') }, 0))
+        await state.noisy.waitForTimeout(300)
+        await state.noisy.close()
+        return 'ok'
+      `, { timeout: 30000 })
+      expect(later.text).toContain('[ERROR IN PAGE SCRIPT] after-load-error')
+    } finally {
+      await server.close()
+    }
+  }, 60000)
+
+  it('says what an action changed, and nothing when it changed nothing', async () => {
+    const setup = await executor.execute(`
+      state.fx = await context.newPage()
+      await state.fx.setContent('<button id="save">Save</button><button id="go">Go</button><button id="noop">Noop</button><div role="status" id="st"></div><div id="dlg" role="dialog" aria-label="Confirm" hidden>Sure?</div>')
+      await state.fx.evaluate(() => {
+        document.querySelector('#save').addEventListener('click', () => setTimeout(() => { document.querySelector('#st').textContent = 'Saved'; document.querySelector('#dlg').hidden = false }, 100))
+        document.querySelector('#go').addEventListener('click', () => { location.hash = 'next' })
+      })
+      return 'ready'
+    `, { timeout: 30000 })
+    expect(setup.isError).toBe(false)
+    const saved = await executor.execute(`await state.fx.locator('#save').click()`, { timeout: 30000 })
+    expect(saved.text).toContain('[After your actions: status "Saved" · dialog "Confirm" opened]')
+    const moved = await executor.execute(`await state.fx.getByRole('button', { name: 'Go' }).click()`, { timeout: 30000 })
+    expect(moved.text).toMatch(/\[After your actions: URL \S* → \S*#next\]/)
+    const quiet = await executor.execute(`await state.fx.locator('#noop').click(); return 'done'`, { timeout: 30000 })
+    expect(quiet.text).not.toContain('After your actions')
+    const viaRef = await executor.execute(`
+      await state.fx.evaluate(() => { document.querySelector('#dlg').hidden = true; document.querySelector('#st').textContent = '' ; document.querySelector('#noop').addEventListener('click', () => { document.querySelector('#st').textContent = 'Noted' }) })
+      const text = await snapshot({ page: state.fx, showDiffSinceLastCall: false })
+      const ref = text.match(/button "Noop" @(e\\d+)/)[1]
+      await (await elementForRef({ page: state.fx, ref })).click()
+    `, { timeout: 30000 })
+    expect(viaRef.text).toContain('[After your actions: status "Noted"]')
+    await executor.execute('await state.fx.close()')
+  }, 60000)
+
   it('says when a navigation ends on another host', async () => {
     const server = await createSimpleServer({
       routes: {
@@ -450,14 +501,16 @@ describe('agent snapshot views', () => {
         "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. To open each row and read the pane it fills: await openEachRow({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 10 }), with --timeout 60000. To collect rows: await collectRows({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 100 }).]",
       ]
     `)
-    expect(scoped).toEqual(whole)
-    // A search shows the note of a list once per document.
+    expect(scoped).toEqual([
+      '[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. Its scrollRegion, openEachRow and collectRows calls are in this page\'s first [scrolls] note.]',
+    ])
+    // The whole note comes once per document; later snapshots, searches too, get its first sentence.
     const searches = await executor.execute(`
       const first = await snapshot({ page: state.listPage, search: /Row 1/ })
       const second = await snapshot({ page: state.listPage, search: /Row 2/ })
-      return JSON.stringify({ first: first.includes('[scrolls'), second: second.includes('[scrolls') })
+      return JSON.stringify({ short: [first, second].every((text) => text.includes("this page's first [scrolls] note")), full: first.includes('openEachRow(') })
     `, { timeout: 30000 })
-    expect(JSON.parse(searches.text.replace('[return value] ', ''))).toEqual({ first: true, second: false })
+    expect(JSON.parse(searches.text.replace('[return value] ', ''))).toEqual({ short: true, full: false })
     // The scroller is the wrapper above the listbox, and a plain labelled div counts as a list too.
     const scrolled = await executor.execute(`
       const down = await scrollRegion({ locator: state.listPage.getByRole('listbox'), by: 300 })

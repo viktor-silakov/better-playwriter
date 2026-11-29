@@ -4,11 +4,44 @@
  * the same role has a name a letter or two away, stop the wait early and list the names the page has.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import type { Locator } from '@xmorse/playwright-core'
+import type { Locator, Page } from '@xmorse/playwright-core'
 
 /** The abort signal of the script that runs now: a stopped call is aborted with it combined. */
 export const scriptSignal = new AsyncLocalStorage<AbortSignal>()
 type RunWithSignal = <R>(signal: AbortSignal, callback: () => R) => R
+
+/** The running agent script's hook, called before each of its actions and evaluations on a page. */
+export const scriptActions = new AsyncLocalStorage<(page: Page, method: string) => Promise<void>>()
+/** Calls that change the page, as opposed to reads and waits. */
+export const ACTION_METHODS = new Set(['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'type', 'check', 'uncheck', 'setChecked', 'selectOption', 'tap', 'setInputFiles', 'clear', 'dispatchEvent'])
+const NOTICED_LOCATOR_METHODS = ['evaluate', 'evaluateAll', 'evaluateHandle', 'dispatchEvent', 'tap', 'setInputFiles', 'clear']
+const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles']
+const PAGE_PATCHED = Symbol.for('better-playwriter.pageActionNotice')
+
+export async function notifyAction(page: Page | null | undefined, method: string): Promise<void> {
+  const hook = scriptActions.getStore()
+  if (hook && page) {
+    await hook(page, method).catch(() => {})
+  }
+}
+
+/** Tell the running script's hook about page.click(), page.evaluate() and the like. */
+export function installPageActionNotice(page: Page): void {
+  const proto = Object.getPrototypeOf(page)
+  if (!proto || proto[PAGE_PATCHED]) {
+    return
+  }
+  proto[PAGE_PATCHED] = true
+  for (const method of PAGE_NOTICED_METHODS) {
+    const original = proto[method]
+    if (typeof original !== 'function') {
+      continue
+    }
+    proto[method] = function (this: Page, ...args: any[]) {
+      return notifyAction(this, method).then(() => original.apply(this, args))
+    }
+  }
+}
 
 const CONTROL_ROLES = new Set([
   'button',
@@ -215,11 +248,23 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       if (!asked && method === 'waitFor') {
         return original.apply(this, args)
       }
-      const own = new AbortController()
-      const outer = scriptSignal.getStore()
-      const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
-      const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
-      return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')))
+      const run = () => {
+        const own = new AbortController()
+        const outer = scriptSignal.getStore()
+        const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
+        const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
+        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')))
+      }
+      return ACTION_METHODS.has(method) ? notifyAction(this.page(), method).then(run) : run()
+    }
+  }
+  for (const method of NOTICED_LOCATOR_METHODS) {
+    const original = proto[method]
+    if (typeof original !== 'function') {
+      continue
+    }
+    proto[method] = function (this: Locator, ...args: any[]) {
+      return notifyAction(this.page(), method).then(() => original.apply(this, args))
     }
   }
 }

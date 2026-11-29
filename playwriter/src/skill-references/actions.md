@@ -61,11 +61,11 @@ Writing to any other path (e.g. `~/Downloads`, `~/Desktop`) throws `EPERM: opera
 ## common mistakes to avoid
 
 **1. Not verifying actions succeeded**
-Always check page state after important actions (form submissions, uploads, typing). Your mental model can diverge from actual browser state:
+Check the outcome of important actions (form submissions, uploads, typing), in the same execute as the action when you know what to expect:
 
 ```js
 await state.page.keyboard.type('my text')
-await snapshot({ page: state.page, search: /my text/ })
+return await snapshot({ page: state.page, search: /my text/ })
 // If verifying visual layout specifically, use screenshotWithAccessibilityLabels instead
 ```
 
@@ -120,14 +120,11 @@ await snapshot({ page: state.page, search: /expected text/i })
 ```
 
 **7. Assuming page content loaded**
-Even after `goto()`, dynamic content may not be ready:
+Even after `goto()`, dynamic content may not be ready. Wait for the element you need, or take a snapshot: one taken right after a navigation waits for the page to hold still. No fixed `waitForTimeout`:
 
 ```js
-await state.page.goto('https://example.com')
-// Content may still be loading via JavaScript!
-await state.page.waitForSelector('article', { timeout: 10000 })
-// Or use waitForPageLoad utility
-await waitForPageLoad({ page: state.page, timeout: 5000 })
+await state.page.goto('https://example.com', { waitUntil: 'domcontentloaded' })
+await state.page.getByRole('article').first().waitFor()  // the content you came for
 ```
 
 Actions and waits give up after half the execute timeout: 5 seconds by default, 15 at most. For slow content pass `timeout` to the action or the wait.
@@ -138,20 +135,19 @@ Use the rendered page for single-page apps:
 ```js
 state.page = await context.newPage()
 await state.page.goto('https://example.com/gallery/abc123/', { waitUntil: 'domcontentloaded' })
-await waitForPageLoad({ page: state.page, timeout: 8000 })
-await snapshot({ page: state.page, search: /cookie|consent|accept/i }).then(console.log)
+// The snapshot waits for the page to hold still after the navigation
+return await snapshot({ page: state.page, search: /cookie|consent|accept/i })
 ```
 
 **9. Login buttons that open popups**
 Popup windows (`window.open` with features, OAuth buttons) are auto-relocated to tabs in the main window by the Better Playwriter extension. The new tab appears in `context.pages()` and is fully controllable. You will receive a `[WARNING] New page opened from current page (index N, initial url: ...)` message pointing to the new tab — the `initial url` may be `about:blank` for blank-then-scripted popups, so check `context.pages()[N].url()` for the final URL:
 
 ```js
-await state.page.locator('button:has-text("Continue with identity provider")').click()
-await state.page.waitForTimeout(1000)
-
-// New tab is the last page in the context
-const pages = context.pages()
-const loginPage = pages[pages.length - 1]
+// Wait for the new tab while clicking, not for a fixed time
+const [loginPage] = await Promise.all([
+  context.waitForEvent('page'),
+  state.page.locator('button:has-text("Continue with identity provider")').click(),
+])
 
 // Complete login flow in loginPage, cookies are shared with original page
 await loginPage.getByText('me@example.com').click()

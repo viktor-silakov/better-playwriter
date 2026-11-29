@@ -1,44 +1,8 @@
 import type { Page } from '@xmorse/playwright-core'
 import { sleep } from './utils.js'
 import { evaluateIsolated } from './playwright-import.js'
+import { TRACKER_URL_PARTS as FILTERED_DOMAINS } from './network-requests.js'
 
-const FILTERED_DOMAINS = [
-  'doubleclick',
-  'googlesyndication',
-  'googleadservices',
-  'google-analytics',
-  'googletagmanager',
-  'facebook.net',
-  'fbcdn.net',
-  'twitter.com',
-  'linkedin.com',
-  'hotjar',
-  'mixpanel',
-  'segment.io',
-  'segment.com',
-  'newrelic',
-  'datadoghq',
-  'sentry.io',
-  'fullstory',
-  'amplitude',
-  'intercom',
-  'crisp.chat',
-  'zdassets.com',
-  'zendesk',
-  'tawk.to',
-  'hubspot',
-  'marketo',
-  'pardot',
-  'optimizely',
-  'crazyegg',
-  'mouseflow',
-  'clarity.ms',
-  'bing.com/bat',
-  'ads.',
-  'analytics.',
-  'tracking.',
-  'pixel.',
-]
 
 const FILTERED_EXTENSIONS = ['.gif', '.ico', '.cur', '.woff', '.woff2', '.ttf', '.otf', '.eot']
 

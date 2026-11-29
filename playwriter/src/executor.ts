@@ -45,7 +45,7 @@ import {
 } from './aria-snapshot.js'
 export type { SnapshotFormat }
 import { getCleanHTML, type GetCleanHTMLOptions } from './clean-html.js'
-import { installMissingControlStop, scriptSignal } from './missing-control.js'
+import { ACTION_METHODS, installMissingControlStop, installPageActionNotice, notifyAction, scriptActions, scriptSignal } from './missing-control.js'
 import { getPageMarkdown, type GetPageMarkdownOptions } from './page-markdown.js'
 import { createRecordingApi, type CaptureTargetOptions } from './screen-recording.js'
 import type { createStreamApi, StartStreamOptions } from './screen-stream.js'
@@ -342,6 +342,8 @@ interface OutputEvent {
   message: string
   /** Arrived while no call was running, so it belongs to a call that already returned. */
   late?: boolean
+  /** A page error thrown while its page was still loading: the page's own start-up, not the agent's doing. */
+  loading?: boolean
 }
 
 interface OutputScope {
@@ -641,6 +643,9 @@ const DEFAULT_SNAPSHOT_MAX_CHARS = 4000
 const MIN_SNAPSHOT_MAX_CHARS = 100
 const SNAPSHOT_NAVIGATION_RETRY_MS = 5000
 const SNAPSHOT_SETTLE_WINDOW_MS = 5000
+const PAGE_LOADING_CAP_MS = 15_000
+const ACTION_EFFECT_WAIT_MS = 400
+const PAGE_LOADED_GRACE_MS = 2000
 const SNAPSHOT_SETTLE_TIMEOUT_MS = 4000
 const SNAPSHOT_SETTLE_QUIET_MS = 500
 // A page that is still fetching may be a shell waiting for its data, so its content has to hold still longer.
@@ -869,6 +874,73 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
     .sort((a, b) => b.height - a.height)
     .slice(0, 3)
     .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
+}
+
+type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string }
+
+/** What an action can change that the agent would check next: the address, dialogs, status lines, focus. */
+async function capturePageActionState(page: Page): Promise<PageActionState> {
+  return (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const doc = (globalThis as any).document
+      const shown = (element: any) => (element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0)
+      const clean = (text: string | null | undefined, max: number) => (text ?? '').trim().replace(/\s+/g, ' ').slice(0, max)
+      const nameOf = (element: any) => {
+        const labelledBy = element.getAttribute('aria-labelledby')?.split(/\s+/)[0]
+        return clean(
+          element.getAttribute('aria-label') ||
+            (labelledBy && doc.getElementById(labelledBy)?.innerText) ||
+            element.querySelector('h1,h2,h3,[role=heading]')?.innerText,
+          60,
+        )
+      }
+      const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open]')].filter(shown).map(nameOf).slice(0, 5)
+      const statuses = [...doc.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')]
+        .filter(shown)
+        .map((element: any) => clean(element.innerText, 100))
+        .filter(Boolean)
+        .slice(0, 8)
+      const active = doc.activeElement
+      const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName))
+      const focus = editable
+        ? `${active.getAttribute('role') || (active.tagName === 'SELECT' ? 'combobox' : 'textbox')} "${clean(active.getAttribute('aria-label') || active.getAttribute('placeholder') || active.getAttribute('name'), 40)}"`
+        : ''
+      return { url: String(doc.location.href), dialogs, statuses, focus }
+    },
+  })) as PageActionState
+}
+
+function shortUrl(url: string, base: string): string {
+  try {
+    const parsed = new URL(url)
+    const sameSite = new URL(base).host === parsed.host
+    const text = sameSite ? parsed.pathname + parsed.search + parsed.hash : parsed.host + parsed.pathname
+    return text.length > 80 ? `${text.slice(0, 79)}…` : text
+  } catch {
+    return url.slice(0, 80)
+  }
+}
+
+export function describeStateChange(before: PageActionState, after: PageActionState): string[] {
+  const parts: string[] = []
+  if (after.url !== before.url) {
+    parts.push(`URL ${shortUrl(before.url, after.url)} → ${shortUrl(after.url, before.url)}`)
+  }
+  for (const status of after.statuses.filter((text) => !before.statuses.includes(text)).slice(0, 2)) {
+    parts.push(`status ${JSON.stringify(status)}`)
+  }
+  const named = (name: string) => (name ? `dialog ${JSON.stringify(name)}` : 'a dialog')
+  for (const dialog of after.dialogs.filter((name) => !before.dialogs.includes(name))) {
+    parts.push(`${named(dialog)} opened`)
+  }
+  for (const dialog of before.dialogs.filter((name) => !after.dialogs.includes(name))) {
+    parts.push(`${named(dialog)} closed`)
+  }
+  if (after.focus && after.focus !== before.focus) {
+    parts.push(`focus in ${after.focus}`)
+  }
+  return parts
 }
 
 /** The tallest named list that scrolls inside the page, as a locator, with the attribute its rows carry. */
@@ -1304,6 +1376,52 @@ export class PlaywrightExecutor {
   private pageDocumentGenerations: WeakMap<Page, number> = new WeakMap()
   /** When the main frame of a page last navigated, so a snapshot taken right after can wait for the content. */
   private lastNavigationAt: WeakMap<Page, number> = new WeakMap()
+  private lastLoadAt: WeakMap<Page, number> = new WeakMap()
+  /** When agent code last acted on or evaluated in a page, and last changed it. */
+  private touchedAt: WeakMap<Page, number> = new WeakMap()
+  private lastActionAt: WeakMap<Page, number> = new WeakMap()
+  /** The state of each page before this execute's first action on it, to say what the actions changed. */
+  private actionStates: Map<Page, PageActionState | undefined> | null = null
+
+  private onAgentAction = async (page: Page, method: string): Promise<void> => {
+    this.touchedAt.set(page, Date.now())
+    if (!ACTION_METHODS.has(method)) {
+      return
+    }
+    this.lastActionAt.set(page, Date.now())
+    if (this.actionStates && !this.actionStates.has(page)) {
+      this.actionStates.set(page, undefined)
+      this.actionStates.set(page, await capturePageActionState(page).catch(() => undefined))
+    }
+  }
+
+  /** One line per page that this execute acted on, with what changed: address, new status, dialogs, focus. */
+  private async describeActionEffects(): Promise<string> {
+    const states = this.actionStates
+    if (!states || states.size === 0) {
+      return ''
+    }
+    const lines: string[] = []
+    for (const [page, before] of states) {
+      if (!before || page.isClosed()) {
+        continue
+      }
+      // An action's effect, such as a status or a dialog, comes a moment after it returns.
+      const since = Date.now() - (this.lastActionAt.get(page) ?? 0)
+      if (since < ACTION_EFFECT_WAIT_MS) {
+        await sleep(ACTION_EFFECT_WAIT_MS - since)
+      }
+      const after = await capturePageActionState(page).catch(() => undefined)
+      if (!after) {
+        continue
+      }
+      const parts = describeStateChange(before, after)
+      if (parts.length > 0) {
+        lines.push(`[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`)
+      }
+    }
+    return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+  }
   private outputEvents: OutputEvent[] = []
   private shownPageErrors = new Set<string>()
   private shownSearchNotes = new WeakMap<Page, { generation: number; notes: Set<string> }>()
@@ -1561,9 +1679,15 @@ export class PlaywrightExecutor {
     const lines: string[] = []
     const pageErrors = new Set<string>()
     let hiddenPageErrors = 0
+    let loadingErrors = 0
     for (const event of relevantEvents) {
       if (event.type === 'warning') {
         lines.push(`[WARNING${event.late ? ' from an earlier call' : ''}] ${event.message}`)
+        continue
+      }
+      // A page throws while it starts up on its own: count those, the agent rarely came for them.
+      if (event.loading) {
+        loadingErrors += 1
         continue
       }
       // The same error of a page's own script comes back on every call: say it once in a session. Ids,
@@ -1584,6 +1708,9 @@ export class PlaywrightExecutor {
     }
     if (hiddenPageErrors > 0) {
       lines.push(`[${hiddenPageErrors} more page errors: getLatestLogs({ page, search: /pageerror/ })]`)
+    }
+    if (loadingErrors > 0) {
+      lines.push(`[The page's scripts threw ${loadingErrors} error${loadingErrors > 1 ? 's' : ''} while it loaded, not your code: getLatestLogs({ page, search: /pageerror/ }) shows them.]`)
     }
     // Agents read a page error as a failure of their own code: say once whose it is.
     if (pageErrors.size > 0 && !this.pageErrorOwnerShown) {
@@ -1653,6 +1780,9 @@ export class PlaywrightExecutor {
         this.invalidateSnapshotState(page)
         this.navigatedPages?.add(page)
       }
+    })
+    page.on('load', () => {
+      this.lastLoadAt.set(page, Date.now())
     })
     page.on('request', (request) => {
       const starts = this.navigationStartHosts
@@ -1828,7 +1958,7 @@ export class PlaywrightExecutor {
     return note
   }
 
-  /** A search shows the note of a scrolling list once per document: later searches are about something else. */
+  /** The whole note of a scrolling list is shown once per document: later snapshots get a short form. */
   private firstSearchNote(page: Page, note: string): boolean {
     const generation = this.pageDocumentGenerations.get(page) || 0
     let shown = this.shownSearchNotes.get(page)
@@ -2048,8 +2178,24 @@ export class PlaywrightExecutor {
   private addPageError(options: { page: Page; message: string }) {
     this.addBrowserLog({ page: options.page, logEntry: `[pageerror] ${options.message}` })
     if (this.stateKeysForPage(options.page).length > 0) {
-      this.enqueueOutputEvent({ type: 'page-error', message: options.message })
+      // Once agent code acted on the page, an error may be its doing: show it in full.
+      const touchedAt = this.touchedAt.get(options.page) ?? 0
+      const loading = this.isPageLoading(options.page) && touchedAt < (this.lastNavigationAt.get(options.page) ?? 0)
+      this.enqueueOutputEvent({ type: 'page-error', message: options.message, loading })
     }
+  }
+
+  /** From a navigation until 2 s after its load event: errors then come from the page starting up. */
+  private isPageLoading(page: Page): boolean {
+    const navigatedAt = this.lastNavigationAt.get(page)
+    if (navigatedAt === undefined) {
+      return false
+    }
+    const loadedAt = this.lastLoadAt.get(page)
+    if (loadedAt === undefined || loadedAt < navigatedAt) {
+      return Date.now() - navigatedAt < PAGE_LOADING_CAP_MS
+    }
+    return Date.now() - loadedAt < PAGE_LOADED_GRACE_MS
   }
 
   private addBrowserLog(options: { page: Page; logEntry: string }) {
@@ -2499,7 +2645,10 @@ export class PlaywrightExecutor {
       context.setDefaultNavigationTimeout(navigationTimeoutFor(timeout))
       // A new session has no page yet: patch the Locator class when its first page comes.
       const browserType = await getChromium({ patchright: this.patchright })
-      const installStop = (page: Page) => installMissingControlStop(page.locator('html'), (abortSignal, callback) => browserType.runWithAbortSignal(abortSignal, callback))
+      const installStop = (page: Page) => {
+        installMissingControlStop(page.locator('html'), (abortSignal, callback) => browserType.runWithAbortSignal(abortSignal, callback))
+        installPageActionNotice(page)
+      }
       const anyPage = context.pages()[0]
       if (anyPage) {
         installStop(anyPage)
@@ -2660,7 +2809,12 @@ export class PlaywrightExecutor {
                 .filter(Boolean)
                 .join('\n')
                 .split('\n')
-                .filter((note) => !search || !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note))
+                // The whole note once per list and document; later snapshots get its first sentence only.
+                .map((note) =>
+                  !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note)
+                    ? note
+                    : note.replace(/ More rows load[\s\S]*\]$/, " Its scrollRegion, openEachRow and collectRows calls are in this page's first [scrolls] note.]"),
+                )
                 .join('\n')
             : ''
         const withPageUrl = (body: string, { condense = false }: { condense?: boolean } = {}) => {
@@ -2889,8 +3043,16 @@ export class PlaywrightExecutor {
         const element = await resolveSnapshotReference({ page: targetPage, reference })
         // A styled checkbox or radio keeps the real input under its own drawn mark, so a click on the input
         // waits for something that never moves. The mark belongs to the same control: click it instead.
+        // An action through a ref is an action of agent code: say so, as the Locator calls do.
+        for (const method of ['fill', 'press', 'type', 'check', 'uncheck', 'setChecked', 'selectOption', 'dblclick', 'tap', 'setInputFiles', 'dispatchEvent'] as const) {
+          const original = (element as any)[method]?.bind(element)
+          if (original) {
+            ;(element as any)[method] = (...args: unknown[]) => notifyAction(targetPage, method).then(() => original(...args))
+          }
+        }
         const click = element.click.bind(element)
         element.click = async (clickOptions) => {
+          await notifyAction(targetPage, 'click')
           const ownCover = clickOptions?.force || clickOptions?.position ? null : await element.evaluateHandle((node) => {
             const input = node as unknown as { type?: string; getAttribute(name: string): string | null; getBoundingClientRect(): any; contains(other: unknown): boolean; parentElement: any; labels?: Iterable<unknown>; ownerDocument: any }
             const isToggle = input.type === 'checkbox' || input.type === 'radio' || /^(checkbox|radio|switch)$/.test(input.getAttribute('role') ?? '')
@@ -3683,6 +3845,7 @@ export class PlaywrightExecutor {
       scriptStartedAt = Date.now()
       this.navigatedPages = new Set()
       this.navigationStartHosts = new Map()
+      this.actionStates = new Map()
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
         let onCallerAbort: (() => void) | undefined
@@ -3695,7 +3858,9 @@ export class PlaywrightExecutor {
           const runScript = () =>
             runAsFaultOwner({ owner: this, run: () => script.runInContext(vmContext, { timeout, displayErrors: true }) })
           return await Promise.race([
-            chromium.runWithAbortSignal(abortController.signal, () => scriptSignal.run(abortController.signal, runScript)),
+            chromium.runWithAbortSignal(abortController.signal, () =>
+              scriptSignal.run(abortController.signal, () => scriptActions.run(this.onAgentAction, runScript)),
+            ),
             new Promise((_, reject) => {
               // The race does not stop the script. Abort it so its running and later Playwright calls fail.
               const stop = (error: Error) => {
@@ -3746,9 +3911,10 @@ export class PlaywrightExecutor {
 
       await this.reportBotChallenges({ pages: this.navigatedPages, deadline: challengeDeadline(), signal })
       this.reportHostChanges()
+      const actionEffects = await this.describeActionEffects().catch(() => '')
 
       const responseText = boundExecuteOutput({
-        before: this.flushOutputForScope(outputScope) + formatConsoleLogs({ logs: consoleLogs }),
+        before: this.flushOutputForScope(outputScope) + actionEffects + formatConsoleLogs({ logs: consoleLogs }),
         after: returnText,
       })
       const finalText = responseText.trim() || 'Code executed successfully (no output)'
@@ -3879,6 +4045,7 @@ export class PlaywrightExecutor {
     } finally {
       this.navigatedPages = null
       this.navigationStartHosts = null
+      this.actionStates = null
     }
   }
 
