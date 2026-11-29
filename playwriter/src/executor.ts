@@ -644,6 +644,7 @@ const MIN_SNAPSHOT_MAX_CHARS = 100
 const SNAPSHOT_NAVIGATION_RETRY_MS = 5000
 const SNAPSHOT_SETTLE_WINDOW_MS = 5000
 const PAGE_LOADING_CAP_MS = 15_000
+const MAX_SNAPSHOT_BASELINES = 20
 const ACTION_EFFECT_WAIT_MS = 400
 const PAGE_LOADED_GRACE_MS = 2000
 const SNAPSHOT_SETTLE_TIMEOUT_MS = 4000
@@ -1386,6 +1387,8 @@ export class PlaywrightExecutor {
   /** When the main frame of a page last navigated, so a snapshot taken right after can wait for the content. */
   private lastNavigationAt: WeakMap<Page, number> = new WeakMap()
   private lastLoadAt: WeakMap<Page, number> = new WeakMap()
+  /** Snapshot cache keys whose last view was cut to maxChars, per page. */
+  private cutSnapshotKeys: WeakMap<Page, Map<string, number>> = new WeakMap()
   /** When the main frame last requested a new document: an in-app address change requests none. */
   private lastDocumentAt: WeakMap<Page, number> = new WeakMap()
   /** When agent code last acted on or evaluated in a page, and last changed it. */
@@ -2910,8 +2913,28 @@ export class PlaywrightExecutor {
         const previousSnapshot = shouldCacheSnapshot ? pageSnapshots.get(snapshotKey) : undefined
         // The cache holds what the agent last saw. A search shows only the matching lines, so it must not
         // make the next snapshot answer "no changes" about content the agent never got.
+        // A view cut to a smaller maxChars left part of the page unseen: a call with a larger budget asks for
+        // that part, and "no changes" would hide it. The budget each cut view had is kept for this.
+        let cutKeys = this.cutSnapshotKeys.get(resolvedPage)
+        if (!cutKeys) {
+          cutKeys = new Map()
+          this.cutSnapshotKeys.set(resolvedPage, cutKeys)
+        }
+        const cutAt = cutKeys.get(snapshotKey)
+        const asksForMore = cutAt !== undefined && (maxChars === undefined || maxChars > cutAt)
         if (shouldCacheSnapshot && (!search || showDiffSinceLastCall)) {
+          pageSnapshots.delete(snapshotKey)
           pageSnapshots.set(snapshotKey, snapshotStr)
+          // A long-lived tab scoped to many locators would keep every baseline: keep the latest few.
+          for (const oldKey of [...pageSnapshots.keys()].slice(0, Math.max(0, pageSnapshots.size - MAX_SNAPSHOT_BASELINES))) {
+            pageSnapshots.delete(oldKey)
+            cutKeys.delete(oldKey)
+          }
+          if (!search && maxChars !== undefined && snapshotStr.length > maxChars) {
+            cutKeys.set(snapshotKey, maxChars)
+          } else {
+            cutKeys.delete(snapshotKey)
+          }
         }
 
         // Diff defaults off when search is provided, but agent can explicitly enable both
@@ -2921,6 +2944,9 @@ export class PlaywrightExecutor {
             newContent: snapshotStr,
             label: 'snapshot',
           })
+          if (diffResult.type === 'no-change' && asksForMore && !search) {
+            return withPageUrl(snapshotStr, { condense: true })
+          }
           if (diffResult.type === 'no-change') {
             return withPageUrl(
               'No changes since last snapshot. Use showDiffSinceLastCall: false to see full content.',

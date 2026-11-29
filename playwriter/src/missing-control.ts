@@ -135,29 +135,53 @@ export function nearName(asked: string, names: string[]): string | undefined {
   return undefined
 }
 
-type Look = { count: number; signature: string; names: string[] }
+type Look = { count: number; signature: string; names: string[]; roleCount: number }
 
-async function look(locator: Locator, role: string | undefined): Promise<Look> {
-  const count = await locator.count()
-  if (count > 0) {
-    return { count, signature: '', names: [] }
-  }
-  const page = locator.page()
-  // Element count and text length change with anything the page adds, removes or rewrites.
-  const signature = await page.evaluate(() => {
-    const doc = (globalThis as any).document
-    return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+/** The frame the lookup runs in: a locator inside an iframe waits there, not in the top document. */
+function lookupFrame(locator: Locator): any {
+  return (locator as any)._frame ?? locator.page().mainFrame()
+}
+
+/** The visible names of a role, as the error lists them. */
+async function roleNames(locator: Locator, role: string): Promise<string[]> {
+  const names = await lookupFrame(locator)
+    .getByRole(role)
+    .evaluateAll((elements: any[]) => {
+      return elements
+        .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
+        .map((element) => (element.getAttribute('aria-label') || element.innerText || element.value || element.title || '').trim().replace(/\s+/g, ' ').slice(0, 40))
+        .filter(Boolean)
+    })
+  return [...new Set(names as string[])]
+}
+
+/**
+ * One look at a missing element. The names of its role are read on each look only when a near name is to be
+ * found; otherwise a count of the role is enough until the error is thrown.
+ */
+async function look(locator: Locator, role: string | undefined, wantNames: boolean): Promise<Look> {
+  // The tool's own looks are not actions of agent code.
+  return scriptActions.exit(async () => {
+    const count = await locator.count()
+    if (count > 0) {
+      return { count, signature: '', names: [], roleCount: 0 }
+    }
+    const frame = lookupFrame(locator)
+    // Element count and text length change with anything the page adds, removes or rewrites. Text length,
+    // not the text: building the whole text as one string costs a large page a lot on every look.
+    const signature = await frame.evaluate(() => {
+      const doc = (globalThis as any).document
+      return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+    })
+    if (!role) {
+      return { count, signature, names: [], roleCount: 0 }
+    }
+    if (wantNames) {
+      const names = await roleNames(locator, role)
+      return { count, signature, names, roleCount: names.length }
+    }
+    return { count, signature, names: [], roleCount: await frame.getByRole(role).count() }
   })
-  if (!role) {
-    return { count, signature, names: [] }
-  }
-  const names = await page.getByRole(role as Parameters<Locator['getByRole']>[0]).evaluateAll((elements: any[]) => {
-    return elements
-      .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
-      .map((element) => (element.getAttribute('aria-label') || element.innerText || element.value || element.title || '').trim().replace(/\s+/g, ' ').slice(0, 40))
-      .filter(Boolean)
-  })
-  return { count, signature, names: [...new Set(names)] }
 }
 
 function listNames(role: string, names: string[], asked: string): string {
@@ -180,9 +204,10 @@ function stopEarly(
     () => (settled = true),
   )
   const started = Date.now()
-  const stop = (reason: string, names: string[]) => {
+  const stop = async (reason: string, seenNames: string[]) => {
     call.catch(() => {})
     abort()
+    const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
     const seconds = Math.round((Date.now() - started) / 1000)
     if (!asked) {
       return new Error(
@@ -197,7 +222,7 @@ function stopEarly(
     await new Promise((resolve) => setTimeout(resolve, MISSING_CONTROL_FIRST_LOOK_MS))
     let previous: { signature: string; near?: string; since: number } | undefined
     while (!settled) {
-      const seen = await look(locator, asked?.role).catch(() => undefined)
+      const seen = await look(locator, asked?.role, Boolean(asked?.literal)).catch(() => undefined)
       if (settled) {
         break
       }
@@ -207,11 +232,11 @@ function stopEarly(
         const near = asked?.literal ? nearName(asked.literal, seen.names) : undefined
         // Seen twice in a row: not a control that is about to be renamed or replaced.
         if (near && previous?.near === near) {
-          throw stop(`The page has ${asked!.role} "${near}", a letter or two away.`, seen.names)
+          throw await stop(`The page has ${asked!.role} "${near}", a letter or two away.`, seen.names)
         }
         const since = previous && previous.signature === seen.signature ? previous.since : Date.now()
-        if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.names.length > 0)) {
-          throw stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
+        if (Date.now() - since >= MISSING_CONTROL_QUIET_MS && (!asked || seen.roleCount > 0)) {
+          throw await stop(`The page has not changed for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s, so it is not on its way.`, seen.names)
         }
         previous = { signature: seen.signature, near, since }
       }

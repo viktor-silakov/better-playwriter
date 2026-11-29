@@ -379,7 +379,7 @@ describe('Relay Core Tests', () => {
   it('should ignore duplicate dialog dismissals from multiple CDP clients', async () => {
     const browserContext = getBrowserContext()
     const serviceWorker = await getExtensionServiceWorker(browserContext)
-    const logFilePath = `${process.cwd()}/relay-server.log`
+    const logFilePath = testCtx!.logFilePath
     const logLineCountBefore = fs.existsSync(logFilePath)
       ? fs
           .readFileSync(logFilePath, 'utf-8')

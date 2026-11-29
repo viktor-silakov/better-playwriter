@@ -5,6 +5,8 @@
  * Type imports use @xmorse/playwright-core for both drivers.
  */
 
+import { scriptActions } from './missing-control.js'
+
 export type {
   Page,
   Frame,
@@ -71,8 +73,9 @@ export async function evaluateIsolated<R>({
     options?: undefined,
     isolatedContext?: boolean,
   ) => Promise<R>
+  // The tool's own look at the page: not an action of agent code, even when an agent script runs.
   if (patchrightChromium && page.context().browser()?.browserType() === patchrightChromium) {
-    return await evaluate(fn, arg, undefined, true)
+    return await scriptActions.exit(() => evaluate(fn, arg, undefined, true))
   }
-  return await evaluate(fn, arg)
+  return await scriptActions.exit(() => evaluate(fn, arg))
 }

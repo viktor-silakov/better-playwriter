@@ -79,6 +79,8 @@ export interface TestContext {
   sessionCounterFile: string
   /** This relay's own cdp.jsonl. Parallel test relays must not share ~/.playwriter/cdp.jsonl */
   cdpLogger: CdpLogger
+  /** This relay's own log file, relay-server-<port>.log in the playwriter folder */
+  logFilePath: string
 }
 
 export async function setupTestContext({
@@ -114,7 +116,9 @@ export async function setupTestContext({
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix))
   // Keep the session counter out of ~/.playwriter and away from other test runs
   const sessionCounterFile = path.join(userDataDir, 'playwriter-session-counter.json')
-  const localLogPath = path.join(process.cwd(), 'relay-server.log')
+  // One log per test file (each uses its own port): files running side by side would rotate and read each
+  // other's lines in a shared one.
+  const localLogPath = path.join(process.cwd(), `relay-server-${port}.log`)
   const logger = createFileLogger({ logFilePath: localLogPath })
   const cdpLogger = createCdpLogger({ logFilePath: path.join(userDataDir, 'cdp.jsonl') })
   const relayServer = await startPlayWriterCDPRelayServer({ cdpLogger, ...relayOptions, port, logger, sessionCounterFile })
@@ -149,7 +153,7 @@ export async function setupTestContext({
     })
   }
 
-  return { browserContext, userDataDir, relayServer, sessionCounterFile, cdpLogger }
+  return { browserContext, userDataDir, relayServer, sessionCounterFile, cdpLogger, logFilePath: localLogPath }
 }
 
 export async function cleanupTestContext(

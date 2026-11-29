@@ -427,6 +427,36 @@ describe('agent snapshot views', () => {
     expect(JSON.parse(result.text.replace('[return value] ', ''))).toEqual({ first: true, second: true })
   }, 60000)
 
+  it('stops a missing control inside an iframe early and lists the names of that frame', async () => {
+    const result = await executor.execute(`
+      const framePage = await context.newPage()
+      await framePage.setContent('<h1>Top</h1><iframe srcdoc="<button>Alpha</button><button>Beta</button>"></iframe>')
+      await framePage.waitForTimeout(300)
+      const frame = framePage.frames()[1]
+      const started = Date.now()
+      const message = await frame.getByRole('button', { name: 'Gamma' }).click({ timeout: 20000 }).catch((error) => error.message)
+      await framePage.close()
+      return JSON.stringify({ message, ms: Date.now() - started })
+    `, { timeout: 40000 })
+    const { message, ms } = JSON.parse(result.text.replace('[return value] ', ''))
+    expect(message).toContain('No button named Gamma')
+    expect(message).toMatch(/"Alpha"/)
+    expect(ms).toBeLessThan(9000)
+  }, 60000)
+
+  it('shows the part a smaller snapshot cut off instead of "no changes"', async () => {
+    const result = await executor.execute(`
+      const bigPage = await context.newPage()
+      await bigPage.setContent(Array.from({ length: 60 }, (_, i) => '<button>Button number ' + i + '</button>').join(''))
+      const small = await snapshot({ page: bigPage, maxChars: 600 })
+      const larger = await snapshot({ page: bigPage, maxChars: 6000 })
+      const same = await snapshot({ page: bigPage, maxChars: 6000 })
+      await bigPage.close()
+      return JSON.stringify({ smallHasLast: small.includes('Button number 59'), largerHasLast: larger.includes('Button number 59'), sameNoChange: same.includes('No changes') })
+    `, { timeout: 30000 })
+    expect(JSON.parse(result.text.replace('[return value] ', ''))).toEqual({ smallHasLast: false, largerHasLast: true, sameNoChange: true })
+  }, 60000)
+
   it('says what an action changed, and nothing when it changed nothing', async () => {
     const setup = await executor.execute(`
       state.fx = await context.newPage()
