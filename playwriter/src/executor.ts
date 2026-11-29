@@ -887,7 +887,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''} Recipe: skill --ref snapshots --section "Collect a list"; to read the pane each row fills, --section "Open each row".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''} To collect rows: skill --ref snapshots --section "Collect a list".]`
     })
     .join('\n')
 }
@@ -3252,6 +3252,123 @@ export class PlaywrightExecutor {
         return domInfo
       }
 
+
+      // Open each row of a list in screen order and read the pane the click fills. The pane is the region
+      // whose text changes after the first click, unless the caller names it.
+      const openEachRow = async (options: { list: Locator; key: string; pane?: Locator; count?: number }) => {
+        const { list, key, count = 10 } = options ?? ({} as { list: Locator; key: string })
+        if (!list || typeof (list as Locator).count !== 'function') {
+          throw new Error("openEachRow requires list: a locator of the list, e.g. openEachRow({ list: state.page.getByRole('listbox').first(), key: 'data-id' }).")
+        }
+        if (typeof key !== 'string' || !key) {
+          throw new Error("openEachRow requires key: the row attribute the [scrolls] note names, e.g. key: 'data-id'.")
+        }
+        const listEl = list.first()
+        if ((await list.count()) === 0) {
+          await listEl.waitFor({ state: 'attached', timeout: SNAPSHOT_SCOPE_WAIT_MS }).catch(() => {
+            throw new Error(`openEachRow: the list locator matched 0 elements (${list}). Take a snapshot to find the list.`)
+          })
+        }
+        const listPage = listEl.page()
+        const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+        const landmarks = listPage.locator('[role=main], main, [role=region][aria-label], [role=complementary], [role=document], article')
+        // A main region is the pane far more often than a labelled toolbar or side region that also redraws.
+        const landmarkRanks = async (): Promise<number[]> =>
+          landmarks.evaluateAll((elements: any[]) =>
+            elements.map((element) => (element.matches('main, [role=main]') ? 0 : element.matches('[role=document], article') ? 1 : 2)),
+          )
+        const landmarkTexts = async (): Promise<Array<string | null>> => {
+          const listHandle = await listEl.elementHandle()
+          return landmarks.evaluateAll(
+            (elements: any[], listNode: any) => elements.map((element) => (element.contains(listNode) || listNode.contains(element) ? null : String(element.innerText))),
+            listHandle,
+          )
+        }
+        // Changed and then unchanged for a second. Two rows can show the same text: after 4 s a selected row counts.
+        const settle = async (read: () => Promise<string>, before: string, row: Locator) => {
+          let text = before
+          for (let i = 0, same = 0; i < 60 && same < 4; i++) {
+            await sleep(250)
+            const now = await read()
+            const changed = now !== before || (i >= 16 && (await row.getAttribute('aria-selected').catch(() => null)) === 'true')
+            same = now.trim() && changed && now === text ? same + 1 : 0
+            text = now
+          }
+        }
+        let pane = options.pane
+        const readBody = async () => {
+          const body = pane!.locator('[role=document], article').first()
+          return ((await body.count()) ? await body.innerText() : await pane!.innerText()).trim()
+        }
+        await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
+        const results: Array<{ id: string; row: string; text: string }> = []
+        const opened = new Set<string>()
+        let step = 300
+        for (let round = 0; round < 60 && results.length < count; round++) {
+          const ids = [
+            ...new Set(
+              await listEl.locator(`[${key}]`).evaluateAll(
+                (rows: any[], name: string) =>
+                  rows
+                    .filter((row) => row.getBoundingClientRect().height > 0)
+                    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+                    .map((row) => row.getAttribute(name) as string),
+                key,
+              ),
+            ),
+          ].filter((id) => id && !opened.has(id))
+          let redrawn = false
+          for (const id of ids.slice(0, count - results.length)) {
+            const row = listEl.locator(`[${key}=${JSON.stringify(id)}]`).first()
+            if (!(await row.count())) {
+              redrawn = true
+              break
+            }
+            opened.add(id)
+            // The row's own text, to match the pane to it: the list may redraw the row after the click.
+            const rowText = (await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 80)
+            if (options.pane) {
+              const before = await pane!.innerText()
+              await row.click()
+              await settle(() => pane!.innerText(), before, row)
+            } else {
+              const before = await landmarkTexts()
+              await row.click()
+              await settle(async () => JSON.stringify(await landmarkTexts()), JSON.stringify(before), row)
+              const after = await landmarkTexts()
+              const ranks = await landmarkRanks()
+              // A region that changed, of the best kind, then the outermost one: it holds the most text. With no
+              // change the row was open already.
+              const score = (index: number) => [after[index] !== before[index] ? 0 : 1, ranks[index] ?? 2, -(after[index]?.length ?? 0)]
+              let best = -1
+              after.forEach((text, index) => {
+                if (text === null) return
+                const [a, b] = [score(index), best < 0 ? undefined : score(best)]
+                if (!b || a[0]! < b[0]! || (a[0] === b[0] && (a[1]! < b[1]! || (a[1] === b[1] && a[2]! < b[2]!)))) {
+                  best = index
+                }
+              })
+              if (best < 0) {
+                throw new Error('openEachRow: found no region outside the list for the pane. Pass pane: a locator of it.')
+              }
+              // Found again for each row: a pane can replace its body element on each click.
+              pane = landmarks.nth(best)
+            }
+            results.push({ id, row: rowText, text: await readBody() })
+          }
+          if (results.length >= count || redrawn) {
+            continue
+          }
+          const moved = await scrollRegion({ locator: listEl, by: step })
+          if (!moved.scrolled && ids.length === 0) {
+            break
+          }
+          // Less than the visible height: a longer jump skips rows the page never drew.
+          step = Math.round(moved.viewHeight * 0.7) || step
+        }
+        return results
+      }
+
       let vmContextObj: any = {
         context,
         browser: this.browser,
@@ -3264,6 +3381,7 @@ export class PlaywrightExecutor {
         refToLocator,
         elementForRef,
         scrollRegion,
+        openEachRow,
         getCleanHTML: async (options: GetCleanHTMLOptions) => {
           if (options?.ref) {
             // A snapshot ref reaches elements that no role or label locator finds.

@@ -40,47 +40,7 @@ Use the ref with the page that returned it. A surviving DOM node keeps its ref w
 
 Plain text of one region: `await locator.innerText()`.
 
-**Open each row of a list and read the pane it fills.** In an app a click loads the pane without a navigation, and the list redraws its rows, so a row found by `nth()`, by `.all()` or by an attribute you set yourself is soon another row or gone. Use an attribute the page gives the row, and read the pane until it has changed and stopped changing; two rows can hold the same text, so after 4 s a row that says `aria-selected="true"` counts as changed. The list redraws after a click: a row that is gone is opened in the next round. Read the whole pane, not one element in it: some rows open in another layout. For the body without the header, read the `document` or `article` inside the pane. For "the first 10", open rows in screen order and scroll down when the page has no more. The first row has nothing to compare with: open it again if its text is much shorter than the rest.
-
-```js
-const list = state.page.getByRole('listbox').first()
-const pane = state.page.getByRole('main')
-const opened = new Set()
-const sizes = []
-await scrollRegion({ locator: list, by: -100000 }) // "the first 10" start at the top
-let step = 300
-for (let round = 0; round < 20 && sizes.length < 10; round++) {
-  const ids = await list.locator('[data-id]').evaluateAll((rows) =>
-    rows.filter((row) => row.getBoundingClientRect().height > 0).sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((row) => row.dataset.id))
-  let redrawn = false
-  for (const id of ids.filter((id) => !opened.has(id)).slice(0, 10 - sizes.length)) {
-    const row = list.locator(`[data-id="${id}"]`)
-    if (!(await row.count())) { redrawn = true; break } // gone after a redraw: read the rows again
-    opened.add(id)
-    const before = await pane.innerText()
-    await row.click()
-    let text = before
-    for (let i = 0, same = 0; i < 60 && same < 4; i++) { // unchanged for a second: a loading state can hold for half of one
-      await state.page.waitForTimeout(250)
-      const now = await pane.innerText()
-      const changed = now !== before || (i >= 16 && (await row.getAttribute('aria-selected')) === 'true')
-      same = now.trim() && changed && now === text ? same + 1 : 0
-      text = now
-    }
-    // A header can hold still before the body comes: give a text much shorter than all the others a few more seconds.
-    for (let i = 0; i < 12 && sizes.length && text.length * 3 < Math.min(...sizes.map((size) => size.pane)); i++) {
-      await state.page.waitForTimeout(250)
-      text = await pane.innerText()
-    }
-    // The header can be most of the pane: the body is the document or article inside it, when there is one.
-    const body = pane.locator('[role=document], article').first()
-    sizes.push({ pane: text.length, body: (await body.count()) ? (await body.innerText()).length : null })
-  }
-  // Less than the visible height: a longer jump skips rows the page never drew.
-  if (sizes.length < 10 && !redrawn) step = Math.round((await scrollRegion({ locator: list, by: step })).viewHeight * 0.7) || step
-}
-return sizes
-```
+**Open each row of a list and read the pane it fills.** `await openEachRow({ list, key, count: 10 })` opens rows in screen order from the top, scrolls the list as it goes, waits until the pane has changed and held still, and returns `[{ id, row, text }]`: `row` is the start of the row's text, `text` is the document or article in the pane when it has one, else the whole pane. `key` is the row attribute the `[scrolls: …]` note names. The pane is the region whose text changes after the first click; pass `pane` when the page has several. Give the execute `--timeout 60000`: each row takes one to two seconds.
 
 **Collect a list that loads more as it scrolls** (history, feed, long table). It keeps only the rows near the viewport in the page, and a snapshot, also one with `search`, ends with a `[scrolls: …]` note for it. Keep what you saw in `state`, keyed by a stable attribute of the row, and scroll until nothing new comes:
 

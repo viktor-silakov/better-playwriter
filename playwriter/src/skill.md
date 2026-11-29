@@ -17,7 +17,7 @@ better-playwriter session new --browser 'Work' --tab-group docs
 better-playwriter -s 1 -e 'state.page = await context.newPage(); await state.page.goto("https://example.com", { waitUntil: "domcontentloaded" }); return await snapshot({ page: state.page })'
 ```
 
-An execute stops after 10 seconds. For a slow page or a long wait pass `--timeout 30000`; there is no upper limit. Navigation waits three quarters of it, 60 seconds at most; actions give up after 15 seconds at most unless you pass them a `timeout`.
+An execute stops after 10 seconds. For a slow page or a long wait pass `--timeout 30000`; there is no upper limit. Put a long script in a file and pass `-f script.js` instead of `-e`, so the shell does not touch its quotes. Navigation waits three quarters of it, 60 seconds at most; actions give up after 15 seconds at most unless you pass them a `timeout`.
 
 Use one short word for tab groups. To load details, run `better-playwriter skill --ref snapshots` and substitute another topic from the table below; add `--section "<words>"` to print one part.
 
@@ -35,7 +35,7 @@ For an unfamiliar page, get a short accessibility snapshot. Act on a returned re
 return await snapshot({ page: state.page })
 ```
 
-To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`.
+To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills, use `state.rows = await openEachRow({ list, key: 'data-id', count: 10 })`; it returns `[{ id, row, text }]`.
 
 When you already know the unique control and expected outcome, combine the action and verification in the same execute. Return just the result:
 

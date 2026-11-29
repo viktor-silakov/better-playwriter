@@ -304,6 +304,27 @@ describe('agent snapshot views', () => {
     expect(result.text).toContain('First')
   }, 60000)
 
+  it('openEachRow opens rows in screen order and reads the pane each fills', async () => {
+    const result = await executor.execute(`
+      const paneTest = await context.newPage()
+      const rows = Array.from({ length: 30 }, (_, i) => '<div role="option" data-key="k' + i + '" style="height:30px">Row ' + i + '</div>').join('')
+      await paneTest.setContent('<div role="listbox" aria-label="Rows" style="height:120px;overflow-y:auto">' + rows + '</div><div role="region" aria-label="Ribbon"><span id="ribbon"></span>' + 'Tools '.repeat(200) + '</div><main aria-label="Pane"><h2></h2><article></article></main>')
+      await paneTest.evaluate(() => document.querySelectorAll('[role=option]').forEach((row, i) => row.addEventListener('click', () => {
+        document.querySelectorAll('[role=option]').forEach((other) => other.removeAttribute('aria-selected'))
+        row.setAttribute('aria-selected', 'true')
+        document.querySelector('#ribbon').textContent = 'Selected ' + i
+        setTimeout(() => { document.querySelector('h2').textContent = 'Subject ' + i; const article = document.createElement('article'); article.textContent = i === 3 || i === 4 ? 'Same' : 'Body ' + i; document.querySelector('article').replaceWith(article) }, 300)
+      })))
+      const read = await openEachRow({ list: paneTest.getByRole('listbox'), key: 'data-key', count: 10 })
+      await paneTest.close()
+      return JSON.stringify(read)
+    `, { timeout: 60000 })
+    expect(result.isError).toBe(false)
+    const read = JSON.parse(result.text.replace('[return value] ', ''))
+    expect(read.map((row: { id: string }) => row.id)).toEqual(['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9'])
+    expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Same', 'Same', 'Body 5', 'Body 6', 'Body 7', 'Body 8', 'Body 9'])
+  }, 90000)
+
   it('takes a Locator passed as the page as the scope', async () => {
     const result = await executor.execute(`
       const scopePage = await context.newPage()
@@ -343,7 +364,7 @@ describe('agent snapshot views', () => {
     const { whole, scoped } = JSON.parse(result.text.replace('[return value] ', ''))
     expect(whole).toMatchInlineSnapshot(`
       [
-        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. Recipe: skill --ref snapshots --section "Collect a list"; to read the pane each row fills, --section "Open each row".]",
+        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. To open each row and read the pane it fills: await openEachRow({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
       ]
     `)
     expect(scoped).toEqual(whole)
@@ -368,7 +389,7 @@ describe('agent snapshot views', () => {
     expect(again).toMatchObject({ scrolled: true, atEnd: true })
     expect(plain).toMatchInlineSnapshot(`
       [
-        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). Recipe: skill --ref snapshots --section "Collect a list"; to read the pane each row fills, --section "Open each row".]",
+        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it). To open each row and read the pane it fills: await openEachRow({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
       ]
     `)
     await executor.execute(`
