@@ -19,7 +19,7 @@ const form = state.page.getByRole('form', { name: 'Lookup' })
 return await snapshot({ locator: form, mode: 'compact', maxDepth: 4, maxChars: 1800 })
 ```
 
-A snapshot taken within 5 seconds of a navigation first waits until the page's content holds still, up to 8 seconds, so no fixed wait is needed after `goto`. Pass `waitForLoad: false` to skip that.
+A snapshot taken within 5 seconds of a navigation first waits until the page's content holds still, up to 4 seconds, so no fixed wait is needed after `goto`. Pass `waitForLoad: false` to skip that.
 
 Subsequent snapshots of the same scope can return a diff when it is shorter. Use `showDiffSinceLastCall: false` for a fresh view. Search uses a fresh view by default. A navigated document needs a fresh snapshot.
 

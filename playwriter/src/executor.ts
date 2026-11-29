@@ -641,7 +641,7 @@ const DEFAULT_SNAPSHOT_MAX_CHARS = 4000
 const MIN_SNAPSHOT_MAX_CHARS = 100
 const SNAPSHOT_NAVIGATION_RETRY_MS = 5000
 const SNAPSHOT_SETTLE_WINDOW_MS = 5000
-const SNAPSHOT_SETTLE_TIMEOUT_MS = 8000
+const SNAPSHOT_SETTLE_TIMEOUT_MS = 4000
 const SNAPSHOT_SETTLE_QUIET_MS = 500
 // A page that is still fetching may be a shell waiting for its data, so its content has to hold still longer.
 const SNAPSHOT_SETTLE_STABLE_MS = 750
