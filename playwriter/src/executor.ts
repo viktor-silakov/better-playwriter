@@ -3284,11 +3284,20 @@ export class PlaywrightExecutor {
       const openEachRow = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
         const { count = 10 } = options ?? {}
         let { list, key } = options ?? {}
+        const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
         // No list given: the tallest named list that scrolls inside the page, the one a [scrolls] note names first.
         if (!list && options?.page) {
-          const main = await mainScrollingList(options.page)
-          list = main?.list
-          key ||= main?.key || undefined
+          // A single-page app draws its list after domcontentloaded: wait for one, up to 15 s.
+          let main = await mainScrollingList(options.page)
+          for (const started = Date.now(); !main && Date.now() - started < 15_000; ) {
+            await sleep(500)
+            main = await mainScrollingList(options.page)
+          }
+          if (!main) {
+            throw new Error('openEachRow: the page has no named list that scrolls after 15 s. Take a snapshot to find the list and pass list: a locator of it.')
+          }
+          list = main.list
+          key ||= main.key || undefined
         }
         if (!list || typeof (list as Locator).count !== 'function') {
           throw new Error("openEachRow requires list: a locator of the list, e.g. openEachRow({ list: state.page.getByRole('listbox').first() }), or page: a page with a named list that scrolls.")
@@ -3332,7 +3341,6 @@ export class PlaywrightExecutor {
           throw new Error("openEachRow: found no attribute that tells the rows apart. Pass key: one, e.g. key: 'data-id'; getCleanHTML of one row shows its attributes.")
         }
         const listPage = listEl.page()
-        const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
         const landmarks = listPage.locator('[role=main], main, [role=region][aria-label], [role=complementary], [role=document], article')
         // A main region is the pane far more often than a labelled toolbar or side region that also redraws.
         const landmarkRanks = async (): Promise<number[]> =>
@@ -3361,6 +3369,10 @@ export class PlaywrightExecutor {
         let pane = options.pane
         const readBody = async (): Promise<{ text: string; from: 'body' | 'pane' }> => {
           const body = pane!.locator('[role=document], article').first()
+          // The header can come first and hold still while the body is still on its way: give it 3 s more.
+          for (let i = 0; i < 12 && !(await body.count()); i++) {
+            await sleep(250)
+          }
           return (await body.count()) ? { text: (await body.innerText()).trim(), from: 'body' } : { text: (await pane!.innerText()).trim(), from: 'pane' }
         }
         await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
@@ -3430,6 +3442,8 @@ export class PlaywrightExecutor {
           // Less than the visible height: a longer jump skips rows the page never drew.
           step = Math.round(moved.viewHeight * 0.7) || step
         }
+        // Back at the top, where the rows start, so the caller's next look finds them in order.
+        await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
         return results
       }
 

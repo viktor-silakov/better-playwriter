@@ -313,7 +313,8 @@ describe('agent snapshot views', () => {
         document.querySelectorAll('[role=option]').forEach((other) => other.removeAttribute('aria-selected'))
         row.setAttribute('aria-selected', 'true')
         document.querySelector('#ribbon').textContent = 'Selected ' + i
-        setTimeout(() => { document.querySelector('h2').textContent = 'Subject ' + i; const article = document.createElement('article'); article.textContent = i === 3 || i === 4 ? 'Same' : 'Body ' + i; document.querySelector('article').replaceWith(article) }, 300)
+        setTimeout(() => { document.querySelector('h2').textContent = 'Subject ' + i }, 100)
+        setTimeout(() => { const article = document.createElement('article'); article.textContent = i === 3 || i === 4 ? 'Same' : 'Body ' + i; document.querySelector('article').replaceWith(article) }, 300)
       })))
       const read = await openEachRow({ page: paneTest, count: 10 })
       await paneTest.close()
