@@ -1272,6 +1272,33 @@ export function condenseSnapshotLines(input: string[]): { lines: string[]; disab
 }
 
 /** Matching snapshot lines with context. Strings match case-insensitively. */
+/** The top-level alternatives of a pattern, "To|(?:Cc|Bcc)" giving "To" and "(?:Cc|Bcc)"; one when there is no "|". */
+export function splitAlternatives(source: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let inClass = false
+  let start = 0
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i]
+    if (char === '\\') {
+      i++
+    } else if (inClass) {
+      inClass = char !== ']'
+    } else if (char === '[') {
+      inClass = true
+    } else if (char === '(') {
+      depth++
+    } else if (char === ')') {
+      depth--
+    } else if (char === '|' && depth === 0) {
+      parts.push(source.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(source.slice(start))
+  return parts.length > 1 ? parts.filter(Boolean) : []
+}
+
 export function searchSnapshot({ snapshot, search }: { snapshot: string; search: string | RegExp }): string {
   const lines = snapshot.split('\n')
   const needle = typeof search === 'string' ? search.toLowerCase() : ''
@@ -1319,8 +1346,20 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
     }
     return single ? single.exec(name)?.[0] === name : name.toLowerCase() === needle
   }
-  const rank = (i: number) => (isWholeName(lines[i]!) ? 0 : / @e\d+\b/.test(lines[i]!) ? 1 : 2)
-  const wholeNames = isTree ? matchIndices.filter((i) => rank(i) === 0).slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES).length : 0
+  // Then what lies in the main content, a dialog or a form, before the page's bars and menus: short words
+  // such as "To" or "Send" match many controls of the chrome around the part the agent works in.
+  const inWorkArea = new Set<number>()
+  if (isTree) {
+    const stack: Array<{ indent: number; work: boolean }> = []
+    lines.forEach((line, i) => {
+      const indent = line.search(/\S/)
+      while (stack.length && stack.at(-1)!.indent >= indent) stack.pop()
+      if (stack.some((entry) => entry.work)) inWorkArea.add(i)
+      stack.push({ indent, work: /^\s*- (?:main|dialog|alertdialog|form)\b/.test(line) })
+    })
+  }
+  const rank = (i: number) => (isWholeName(lines[i]!) ? 0 : 4) + (inWorkArea.has(i) ? 0 : 2) + (/ @e\d+\b/.test(lines[i]!) ? 0 : 1)
+  const wholeNames = isTree ? matchIndices.filter((i) => rank(i) < 4).slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES).length : 0
   const shown = isTree
     ? [...matchIndices]
         .sort((a, b) => rank(a) - rank(b) || a - b)
@@ -1349,10 +1388,28 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   }
 
   const total = matchIndices.length
+  // Each alternative of a pattern such as /To|Attach|Send/ that matched nothing: a guessed name, said plainly.
+  const missing =
+    single === undefined
+      ? []
+      : splitAlternatives(single.source).filter((alternative) => {
+          let part: RegExp
+          try {
+            part = new RegExp(alternative, single.flags)
+          } catch {
+            return false
+          }
+          return !matchIndices.some((i) => {
+            const text = lines[i]!.replace(/ @e\d+\b/g, '')
+            const name = text.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1]
+            return part.test(text) || (name !== undefined && part.test(name))
+          })
+        })
+  const missingNote = missing.length ? ` Nothing matched ${missing.map((alternative) => `/${alternative}/`).join(', ')}.` : ''
   const header =
-    total > shown.length
+    (total > shown.length
       ? `${total} matches (showing ${shown.length}${wholeNames ? `, the ${wholeNames} whose whole name matches among them` : ''}). Use a more specific search to see the rest.`
-      : `${total} ${total === 1 ? 'match' : 'matches'}`
+      : `${total} ${total === 1 ? 'match' : 'matches'}`) + missingNote
   const result: string[] = [header]
   const sortedIndices = [...includedLines].sort((a, b) => a - b)
   for (let i = 0; i < sortedIndices.length; i++) {
@@ -1924,6 +1981,65 @@ export class PlaywrightExecutor {
       })
       .catch(() => {})
     return notes.join('')
+  }
+
+  /** Elements of the pages in state whose name or text has a word of a locator that matched nothing. */
+  private async describeElementsWithWords(message: string): Promise<string> {
+    const locatorText =
+      /Nothing matches (.+?) after \d+ s\./.exec(message)?.[1] ?? message.split('\n').find((line) => line.includes('waiting for '))?.split('waiting for ')[1] ?? ''
+    if (!locatorText || /getByRole\(/.test(locatorText)) {
+      return ''
+    }
+    // Words from the quoted strings and patterns of the locator; selector syntax says nothing.
+    const literals = [...locatorText.matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|\/((?:[^/\\]|\\.)+)\//g)].map((match) => match[1] ?? match[2] ?? match[3] ?? '')
+    const stop = new Set(['data', 'aria', 'role', 'name', 'class', 'div', 'span', 'button', 'input', 'first', 'last', 'nth', 'text', 'has', 'internal', 'label', 'true', 'false', 'html', 'body'])
+    const words = [...new Set(literals.join(' ').toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])].filter((word) => !stop.has(word)).slice(0, 5)
+    if (words.length === 0) {
+      return ''
+    }
+    const pages = [...new Set(Object.values(this.userState).filter((value): value is Page => this.pagesWithListeners.has(value as Page)))]
+      .reverse()
+      .slice(0, 2)
+    const found: string[] = []
+    const chromium = await getChromium({ patchright: this.patchright })
+    await chromium
+      .runWithAbortSignal(AbortSignal.timeout(1500), async () => {
+        for (const page of pages) {
+          if (page.isClosed()) continue
+          const lines = await evaluateIsolated({
+            target: page,
+            fn: (wanted: string[]) => {
+              const doc = (globalThis as any).document
+              const roleOf = (element: any) => {
+                const role = element.getAttribute('role')
+                if (role) return role
+                const tag = element.tagName.toLowerCase()
+                if (tag === 'a') return 'link'
+                if (tag === 'select') return 'combobox'
+                if (tag === 'textarea') return 'textbox'
+                if (tag === 'input') return /^(checkbox|radio)$/.test(element.type) ? element.type : element.type === 'submit' || element.type === 'button' ? 'button' : 'textbox'
+                if (/^h[1-6]$/.test(tag)) return 'heading'
+                return tag
+              }
+              const out: string[] = []
+              for (const element of [...doc.querySelectorAll('a[href],button,input,textarea,select,[role],h1,h2,h3,label,[aria-label],[title],[placeholder]')].slice(0, 3000) as any[]) {
+                const name = (element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.getAttribute('title') || element.innerText || '').trim().replace(/\s+/g, ' ')
+                if (!name || name.length > 80 || !wanted.some((word) => name.toLowerCase().includes(word))) continue
+                if (element.checkVisibility && !element.checkVisibility()) continue
+                const line = `${roleOf(element)} "${name}"`
+                if (!out.includes(line)) out.push(line)
+                if (out.length >= 6) break
+              }
+              return out
+            },
+            arg: words,
+          })
+          found.push(...lines)
+          if (found.length) return
+        }
+      })
+      .catch(() => {})
+    return found.length ? ` Elements with its words: ${found.slice(0, 6).join(', ')}. Act on one by role and name, or on its ref from a snapshot.` : ''
   }
 
   /**
@@ -4043,6 +4159,10 @@ export class PlaywrightExecutor {
       const failedRole =
         !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*getByRole\(/.test(String(error?.message))
       const liveRole = failedRole ? await this.describeLiveRole(String(error.message)).catch(() => '') : ''
+      // A locator that is not a role and name matched nothing: what on the page carries its words.
+      const missedLocator =
+        !resolvedThenTimedOut && !failedRole && (/^locator\.\w+: Nothing matches /m.test(String(error?.message)) || (/Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for /.test(String(error?.message))))
+      const withWords = missedLocator ? await this.describeElementsWithWords(String(error.message)).catch(() => '') : ''
       const attributeMiss =
         !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*locator\('[^\n]*\[[^\n]*=/.test(String(error?.message))
           ? await this.describeAttributeMiss(String(error.message)).catch(() => '')
@@ -4089,6 +4209,12 @@ export class PlaywrightExecutor {
         }
         if (attributeMiss) {
           return `\n\n[HINT: Nothing matched this locator.${attributeMiss} Read the values from one element with getAttribute(), or act on a ref from a snapshot.]`
+        }
+        if (/^locator\.\w+: Nothing matches /m.test(message) && withWords) {
+          return `\n\n[HINT:${withWords}]`
+        }
+        if (/Timeout \d+ms exceeded/.test(message) && /waiting for /.test(message) && withWords) {
+          return `\n\n[HINT: Nothing matched this locator.${withWords} Or take a snapshot to see what is there now.]`
         }
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for /.test(message)) {
           return '\n\n[HINT: Nothing matched this locator. Take a snapshot to see what is there now. If the target is a row of a list that scrolls inside the page, bring it back with scrollRegion({ locator, by }).]'

@@ -15,6 +15,7 @@ import {
   navigationTimeoutFor,
   restoreCutMessage,
   describeStateChange,
+  splitAlternatives,
 } from './executor.js'
 import { trimStackForAgent } from './process-guard.js'
 
@@ -558,5 +559,29 @@ describe('search with many matches', () => {
     const result = searchSnapshot({ snapshot, search: /To|Subject/i })
     expect(result).toContain('textbox "To" @e1')
     expect(result).toContain('textbox "Subject" @e2')
+  })
+})
+
+describe('describeStateChange', () => {
+  it('names a new status, a dialog and the address without ids', () => {
+    const before = { url: 'https://mail.example.com/mail/inbox', dialogs: [], statuses: [], focus: '' }
+    const after = { url: 'https://mail.example.com/mail/inbox/id/AAQkADk3NzQ5YjQ4LTE2ZWEtNGI2Ny04MTdh', dialogs: ['Compose'], statuses: ['Saved'], focus: '' }
+    expect(describeStateChange(before, after)).toEqual(['URL /mail/inbox → /mail/inbox/id/…', 'status "Saved"', 'dialog "Compose" opened'])
+  })
+})
+
+describe('snapshot search in a busy page', () => {
+  const nav = Array.from({ length: 40 }, (_, i) => `  - button "To Do item ${i}" @e${i + 1}`)
+  const snapshot = ['- navigation "Apps":', ...nav, '- dialog "New message":', '  - textbox "To" @e100', '  - button "Send later" @e101', '  - button "Send" @e102'].join('\n')
+  it('shows the work area first and names the alternatives that matched nothing', () => {
+    const result = searchSnapshot({ snapshot, search: /To|Send|Attach/ })
+    expect(result.split('\n')[0]).toContain('Nothing matched /Attach/.')
+    expect(result).toContain('textbox "To" @e100')
+    expect(result).toContain('button "Send" @e102')
+    expect(result).toContain('button "Send later" @e101')
+  })
+  it('splits only top-level alternatives', () => {
+    expect(splitAlternatives('To|(?:Cc|Bcc)|[|]x')).toEqual(['To', '(?:Cc|Bcc)', '[|]x'])
+    expect(splitAlternatives('Send')).toEqual([])
   })
 })

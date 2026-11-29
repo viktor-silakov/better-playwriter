@@ -462,6 +462,19 @@ describe('agent snapshot views', () => {
     await executor.execute('await state.refPage.close()')
   }, 90000)
 
+  it('a locator that matched nothing names the elements that carry its words', async () => {
+    await executor.execute(`
+      state.wordsPage = await context.newPage()
+      await state.wordsPage.setContent('<button>Save draft</button><a href="#d">Drafts</a><button>Send</button><p>Other</p>')
+    `, { timeout: 30000 })
+    const stopped = await executor.execute(`await state.wordsPage.locator('#draft-button').click({ timeout: 20000 })`, { timeout: 30000 })
+    expect(stopped.text).toContain("Nothing matches locator('#draft-button')")
+    expect(stopped.text).toContain('Elements with its words: button "Save draft", link "Drafts"')
+    const timedOut = await executor.execute(`await state.wordsPage.locator('.send-now').click({ timeout: 800 })`, { timeout: 30000 })
+    expect(timedOut.text).toContain('Elements with its words: button "Send"')
+    await executor.execute('await state.wordsPage.close()')
+  }, 60000)
+
   it('stops a missing control inside an iframe early and lists the names of that frame', async () => {
     const result = await executor.execute(`
       const framePage = await context.newPage()
