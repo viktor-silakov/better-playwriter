@@ -327,6 +327,23 @@ describe('agent snapshot views', () => {
     expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Same', 'Same', 'Body 5', 'Body 6', 'Body 7', 'Body 8', 'Body 9'])
   }, 90000)
 
+  it('collectRows scrolls a history up and returns the newest rows in screen order', async () => {
+    const result = await executor.execute(`
+      const historyPage = await context.newPage()
+      const rows = Array.from({ length: 60 }, (_, i) => '<div role="listitem" data-mid="m' + i + '" style="height:30px">Message ' + i + '</div>').join('')
+      await historyPage.setContent('<div role="list" aria-label="Chat history" style="height:150px;overflow-y:auto">' + rows + '</div>')
+      await historyPage.evaluate(() => { const list = document.querySelector('[role=list]'); list.scrollTop = list.scrollHeight })
+      const collected = await collectRows({ page: historyPage, count: 50 })
+      await historyPage.close()
+      return JSON.stringify(collected.map((row) => row.text))
+    `, { timeout: 60000 })
+    expect(result.isError).toBe(false)
+    const texts = JSON.parse(result.text.replace('[return value] ', ''))
+    expect(texts).toHaveLength(50)
+    expect(texts[0]).toBe('Message 10')
+    expect(texts[49]).toBe('Message 59')
+  }, 90000)
+
   it('marks the current item of a set', async () => {
     const result = await executor.execute(`
       const navPage = await context.newPage()
@@ -399,7 +416,7 @@ describe('agent snapshot views', () => {
     const { whole, scoped } = JSON.parse(result.text.replace('[return value] ', ''))
     expect(whole).toMatchInlineSnapshot(`
       [
-        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. To open each row and read the pane it fills: await openEachRow({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
+        "[scrolls: listbox "Rows" has 40 rows in the page and shows 10% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByRole('listbox', { name: /^Rows/ }).first(), by: 1500 }) to go down. Track rows by their data-id attribute. To open each row and read the pane it fills: await openEachRow({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 10 }), with --timeout 60000. To collect rows: await collectRows({ list: page.getByRole('listbox', { name: /^Rows/ }).first(), key: 'data-id', count: 100 }).]",
       ]
     `)
     expect(scoped).toEqual(whole)
@@ -424,7 +441,7 @@ describe('agent snapshot views', () => {
     expect(again).toMatchObject({ scrolled: true, atEnd: true })
     expect(plain).toMatchInlineSnapshot(`
       [
-        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it; tracking by it leaves out the others, often dividers or headers). To open each row and read the pane it fills: await openEachRow({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 10 }), with --timeout 60000. To collect rows: skill --ref snapshots --section "Collect a list".]",
+        "[scrolls: div "Thread" has 30 rows in the page and shows 7% of its height. More rows load as it scrolls: await scrollRegion({ locator: page.getByLabel(/^Thread/).first(), by: 1500 }) to go down. Track rows by their data-mid attribute (20 of 30 rows have it; tracking by it leaves out the others, often dividers or headers). To open each row and read the pane it fills: await openEachRow({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 10 }), with --timeout 60000. To collect rows: await collectRows({ list: page.getByLabel(/^Thread/).first(), key: 'data-mid', count: 100 }).]",
       ]
     `)
     await executor.execute(`

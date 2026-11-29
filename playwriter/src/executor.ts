@@ -902,7 +902,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''} To collect rows: skill --ref snapshots --section "Collect a list".]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''}${list.key ? ` To collect rows: await collectRows({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 100 }).` : ' To collect rows: skill --ref snapshots --section "Collect a list".'}]`
     })
     .join('\n')
 }
@@ -3279,12 +3279,10 @@ export class PlaywrightExecutor {
       }
 
 
-      // Open each row of a list in screen order and read the pane the click fills. The pane is the region
-      // whose text changes after the first click, unless the caller names it.
-      const openEachRow = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
-        const { count = 10 } = options ?? {}
+      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+      // The list a row helper works on and the attribute that tells its rows apart: given, or found.
+      const resolveRows = async (helper: string, options: { list?: Locator; page?: Page; key?: string }): Promise<{ listEl: Locator; key: string }> => {
         let { list, key } = options ?? {}
-        const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
         // No list given: the tallest named list that scrolls inside the page, the one a [scrolls] note names first.
         if (!list && options?.page) {
           // A single-page app draws its list after domcontentloaded: wait for one, up to 15 s.
@@ -3294,21 +3292,21 @@ export class PlaywrightExecutor {
             main = await mainScrollingList(options.page)
           }
           if (!main) {
-            throw new Error('openEachRow: the page has no named list that scrolls after 15 s. Take a snapshot to find the list and pass list: a locator of it.')
+            throw new Error(`${helper}: the page has no named list that scrolls after 15 s. Take a snapshot to find the list and pass list: a locator of it.`)
           }
           list = main.list
           key ||= main.key || undefined
         }
         if (!list || typeof (list as Locator).count !== 'function') {
-          throw new Error("openEachRow requires list: a locator of the list, e.g. openEachRow({ list: state.page.getByRole('listbox').first() }), or page: a page with a named list that scrolls.")
+          throw new Error(`${helper} requires list: a locator of the list, e.g. ${helper}({ list: state.page.getByRole('listbox').first() }), or page: a page with a named list that scrolls.`)
         }
         if (key !== undefined && (typeof key !== 'string' || !key)) {
-          throw new Error("openEachRow: key is the row attribute the [scrolls] note names, e.g. key: 'data-id', or leave it out.")
+          throw new Error(`${helper}: key is the row attribute the [scrolls] note names, e.g. key: 'data-id', or leave it out.`)
         }
         const listEl = list.first()
         if ((await list.count()) === 0) {
           await listEl.waitFor({ state: 'attached', timeout: SNAPSHOT_SCOPE_WAIT_MS }).catch(() => {
-            throw new Error(`openEachRow: the list locator matched 0 elements (${list}). Take a snapshot to find the list.`)
+            throw new Error(`${helper}: the list locator matched 0 elements (${list}). Take a snapshot to find the list.`)
           })
         }
         // No key given: the id or data attribute that most rows carry, each with its own value.
@@ -3338,8 +3336,16 @@ export class PlaywrightExecutor {
           )
         })
         if (!key) {
-          throw new Error("openEachRow: found no attribute that tells the rows apart. Pass key: one, e.g. key: 'data-id'; getCleanHTML of one row shows its attributes.")
+          throw new Error(`${helper}: found no attribute that tells the rows apart. Pass key: one, e.g. key: 'data-id'; getCleanHTML of one row shows its attributes.`)
         }
+        return { listEl, key }
+      }
+
+      // Open each row of a list in screen order and read the pane the click fills. The pane is the region
+      // whose text changes after the first click, unless the caller names it.
+      const openEachRow = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
+        const { count = 10 } = options ?? {}
+        const { listEl, key } = await resolveRows('openEachRow', options ?? {})
         const listPage = listEl.page()
         const landmarks = listPage.locator('[role=main], main, [role=region][aria-label], [role=complementary], [role=document], article')
         // A main region is the pane far more often than a labelled toolbar or side region that also redraws.
@@ -3447,6 +3453,49 @@ export class PlaywrightExecutor {
         return results
       }
 
+      // Collect the rows of a list that scrolls inside the page, each by the attribute that tells it apart.
+      const collectRows = async (options: { list?: Locator; page?: Page; key?: string; count?: number; by?: number }) => {
+        const { count = 100 } = options ?? {}
+        const { listEl, key } = await resolveRows('collectRows', options ?? {})
+        const readRows = (): Promise<Array<[string, string]>> =>
+          listEl.locator(`[${key}]`).evaluateAll(
+            (rows: any[], name: string) =>
+              rows
+                .filter((row) => row.getBoundingClientRect().height > 0)
+                .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+                .map((row) => [row.getAttribute(name) as string, String(row.innerText).trim()] as [string, string]),
+            key,
+          )
+        // A history opens at its end and grows upward; a feed grows downward.
+        let by = options?.by
+        if (by === undefined) {
+          const view = await scrollRegion({ locator: listEl, by: 0 })
+          by = view.top > (view.height - view.viewHeight) / 2 ? -1500 : 1500
+        }
+        const texts = new Map<string, string>()
+        let order: string[] = []
+        for (let round = 0, idle = 0; round < 200 && texts.size < count && idle < 3; round++) {
+          const seen = await readRows()
+          const added = [...new Set(seen.map(([id]) => id).filter((id) => id && !texts.has(id)))]
+          // A row seen half drawn comes back with its whole text.
+          for (const [id, text] of seen) {
+            if (id && text.length >= (texts.get(id)?.length ?? 0)) texts.set(id, text)
+          }
+          order = by < 0 ? [...added, ...order] : [...order, ...added]
+          idle = added.length ? 0 : idle + 1
+          if (texts.size >= count) break
+          const before = seen.map(([id]) => id).join()
+          await scrollRegion({ locator: listEl, by })
+          // Older rows come a moment after the scroll: wait for the rows to change, up to 2 s.
+          for (let i = 0; i < 8; i++) {
+            await sleep(250)
+            if ((await readRows()).map(([id]) => id).join() !== before) break
+          }
+        }
+        const picked = by < 0 ? order.slice(-count) : order.slice(0, count)
+        return picked.map((id) => ({ id, text: texts.get(id)! }))
+      }
+
       let vmContextObj: any = {
         context,
         browser: this.browser,
@@ -3460,6 +3509,7 @@ export class PlaywrightExecutor {
         elementForRef,
         scrollRegion,
         openEachRow,
+        collectRows,
         getCleanHTML: async (options: GetCleanHTMLOptions) => {
           if (options?.ref) {
             // A snapshot ref reaches elements that no role or label locator finds.
