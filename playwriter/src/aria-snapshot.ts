@@ -433,7 +433,10 @@ function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined): s
   const current = dom?.attributes.get('aria-current')
   // A field the page marked wrong after a submit: the reason a Next or Save button did nothing.
   const invalid = dom?.attributes.get('aria-invalid') === 'true' ? '[invalid]' : ''
-  const marks = [current && current !== 'false' ? '[current]' : '', invalid].filter(Boolean).join(' ')
+  // Which way a column is sorted: agents clicked a header and could not tell which order they had.
+  const sort = dom?.attributes.get('aria-sort')
+  const sorted = sort === 'ascending' || sort === 'descending' ? `[sort=${sort}]` : ''
+  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted].filter(Boolean).join(' ')
   if (!marks) return state
   return state ? `${state} ${marks}` : marks
 }
@@ -951,14 +954,14 @@ function controlHints({
   }
   const hints = new Map<string, string>()
   const clean = (text: string) => JSON.stringify(text.replace(/\s+/g, ' ').slice(0, 72))
-  /** The nearest text before a node, among the earlier siblings of it and of its first few ancestors. */
-  function textBefore(nodeId: string | undefined): string | undefined {
+  /** The nearest text before (or after) a node, among the siblings of it and of its first few ancestors. */
+  function textBefore(nodeId: string | undefined, after = false): string | undefined {
     let current = nodeId ? axById.get(nodeId) : undefined
     for (let level = 0; current && level < 3; level++) {
       const parent = current.parentId ? axById.get(current.parentId) : undefined
       const siblings = parent?.childIds ?? []
       const at = siblings.indexOf(current.nodeId)
-      for (let index = at - 1; index >= 0; index--) {
+      for (let index = after ? at + 1 : at - 1; after ? index < siblings.length : index >= 0; index += after ? 1 : -1) {
         const sibling = axById.get(siblings[index]!)
         if (!sibling) continue
         const role = getAxRole(sibling)
@@ -983,7 +986,9 @@ function controlHints({
     // An image link without text is told apart by where it goes.
     const href = ref.role === 'link' ? domByBackendId.get(ref.backendNodeId)?.attributes?.get('href') : undefined
     if (href && !ref.name && !href.startsWith('javascript:')) {
-      hint = `href ${clean(href)}`
+      // A card's image link: the product name is the text right after it.
+      const next = textBefore(axByBackendId.get(ref.backendNodeId)?.nodeId, true)
+      hint = `href ${clean(href)}${next && next.length <= 60 ? `, then ${clean(next)}` : ''}`
       ancestorId = undefined
     }
     while (ancestorId) {
@@ -996,7 +1001,8 @@ function controlHints({
         // of its first field, which agents took for the control's own name: only their own name counts.
         const own = getAxValueString(ancestor.name).trim()
         const text = ROW_CONTEXT_ROLES.has(role) || tag === 'ARTICLE' || tag === 'SECTION' ? content(ancestor, ref.name, 4) : own && own !== ref.name ? own : undefined
-        if (text) {
+        // A calendar week or a pager row starts with a bare number: "in row \"02\"" told agents nothing.
+        if (text && !/^[\p{N}\p{P}\s]{1,3}$/u.test(text)) {
           // Says where the control is, in words that cannot pass for its name.
           hint = `in ${CONTROL_CONTEXT_ROLES.has(role) ? role : String(tag).toLowerCase()} ${clean(text)}`
           break

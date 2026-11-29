@@ -45,6 +45,14 @@ export function installPageActionNotice(page: Page): void {
     return
   }
   proto[PAGE_PATCHED] = true
+  // waitForURL() waited for the load event, which a page with ads or a stalled file never sends, after the
+  // address had long matched. The address and a parsed document are what an agent waits for.
+  const waitForURL = proto.waitForURL
+  if (typeof waitForURL === 'function') {
+    proto.waitForURL = function (this: Page, url: unknown, options?: { waitUntil?: string; timeout?: number }) {
+      return waitForURL.call(this, url, options?.waitUntil ? options : { ...options, waitUntil: 'domcontentloaded' })
+    }
+  }
   // A page restored from the back-forward cache sends no load event: goBack() waited out its timeout
   // after the page was already back. Return when it commits, then give it a moment to draw.
   for (const method of ['goBack', 'goForward']) {
@@ -258,12 +266,24 @@ function coveringElement(el: any): string {
     const name = (box.getAttribute('aria-label') || box.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 50)
     return name ? `${role} "${name}"` : `${role}${box.className && typeof box.className === 'string' ? '.' + box.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
   }
+  // A part of the same widget drawn over the target (a select's input over its placeholder): close the widget
+  // has nothing to close; the agent should act on the widget itself.
+  for (let ancestor = el.parentElement, level = 0; ancestor && level < 3; ancestor = ancestor.parentElement, level++) {
+    if (ancestor.contains(hit)) return `${describe(hit)}, a part of the same control: click the control itself (its combobox or textbox, or its ref from a snapshot)`
+  }
+  // The outermost fixed box over the page (an overlay, an ad, a consent wall), as a selector to remove it by.
+  let overlay: any
+  for (let node = hit; node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+    if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) overlay = node
+  }
+  const selectorOf = (node: any) => (node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`)
+  const removable = overlay ? `; if it has no close control, remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove())` : ''
   const dialogs = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal'
   const box = hit.closest(dialogs)
-  if (box) return describe(box)
+  if (box) return describe(box) + removable
   // The backdrop of a modal takes the click: name the modal the agent has to close.
   const modal = [...doc.querySelectorAll(dialogs)].find((el: any) => el.getBoundingClientRect().width > 0 && view.getComputedStyle(el).visibility !== 'hidden')
-  return modal ? `${describe(hit)}, the backdrop of ${describe(modal)}` : describe(hit)
+  return (modal ? `${describe(hit)}, the backdrop of ${describe(modal)}` : describe(hit)) + removable
 }
 
 /** Calls that type into a field: they wait for it to be editable. */
@@ -285,6 +305,11 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     const found = roles.filter((_, index) => counts[index]! > 0)
     if (found.length) {
       return `The page has ${found.map((role) => `${role} "${name}"`).join(' and ')}: use getByRole('${found[0]}', { name: ${JSON.stringify(name)} }). `
+    }
+    // There but hidden: a wizard's Next appears when the field above is valid or loses focus.
+    const hidden = await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true }))
+    if (hidden) {
+      return `The page has ${asked.role} "${name}" but it is hidden: it may appear once a field above is valid or loses focus (press Tab), or after another step. `
     }
     // A clickable element without a role Playwright knows (an <a> without href, a div with a handler).
     const byText = await count(frame.getByText(name, { exact: true }))
@@ -427,7 +452,7 @@ function stopEarly(
           call.catch(() => {})
           abort()
           throw new Error(
-            `locator.${method}: ${String(locator)} is covered by ${cover} and stayed so for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s. Close or finish what covers it first (its close button, or keyboard.press('Escape')), or scroll the target clear of it.`,
+            `locator.${method}: ${String(locator)} is covered by ${cover} and stayed so for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s.${/a part of the same control/.test(cover) ? '' : " Close or finish what covers it first (its close button, or keyboard.press('Escape')), or scroll the target clear of it."}`,
           )
         }
         previous = undefined
@@ -487,7 +512,8 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         if (method === 'fill' && typeof args[0] === 'string' && args[0]) {
           return runStopped().then(async (result) => {
             const value = await scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
-            if (value === '') await notifyAction(this.page(), 'fillHadNoEffect', [String(this)])
+            // Checked again when the call ends: a date picker often takes the value back on blur.
+            await notifyAction(this.page(), value === '' ? 'fillHadNoEffect' : 'filled', [String(this), this])
             return result
           })
         }
@@ -502,6 +528,17 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced)
       }
       return ACTION_METHODS.has(method) ? notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(run(), after)) : run()
+    }
+  }
+  // A read of every match that matched nothing returns [] without a word: a guessed class name looked like an
+  // empty page. Say so in the result.
+  for (const method of ['allInnerTexts', 'allTextContents']) {
+    const original = proto[method]
+    if (typeof original !== 'function') continue
+    proto[method] = async function (this: Locator, ...args: any[]) {
+      const result = await original.apply(this, args)
+      if (Array.isArray(result) && result.length === 0) await notifyAction(this.page(), 'emptyRead', [String(this), method])
+      return result
     }
   }
   // A drag that failed half way (its target covered, or a timeout) leaves the mouse button down and Chrome in a
