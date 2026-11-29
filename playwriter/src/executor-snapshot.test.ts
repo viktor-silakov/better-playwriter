@@ -324,6 +324,7 @@ describe('agent snapshot views', () => {
     const read = JSON.parse(result.text.replace('[return value] ', ''))
     expect(read.map((row: { id: string }) => row.id)).toEqual(['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9'])
     expect(read.every((row: { fresh: boolean; from: string }) => row.fresh && row.from === 'body')).toBe(true)
+    expect(result.text).not.toContain('After your actions')
     expect(read.map((row: { text: string }) => row.text)).toEqual(['Body 0', 'Body 1', 'Body 2', 'Same', 'Same', 'Body 5', 'Body 6', 'Body 7', 'Body 8', 'Body 9'])
   }, 90000)
 

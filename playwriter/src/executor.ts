@@ -3522,7 +3522,7 @@ export class PlaywrightExecutor {
 
       // Open each row of a list in screen order and read the pane the click fills. The pane is the region
       // whose text changes after the first click, unless the caller names it.
-      const openEachRow = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
+      const openEachRowInner = async (options: { list?: Locator; page?: Page; key?: string; pane?: Locator; count?: number }) => {
         const { count = 10 } = options ?? {}
         const { listEl, key } = await resolveRows('openEachRow', options ?? {})
         const listPage = listEl.page()
@@ -3645,6 +3645,12 @@ export class PlaywrightExecutor {
         await scrollRegion({ locator: listEl, by: -1_000_000 }).catch(() => {})
         return results
       }
+
+      // Its clicks are its own: the "after your actions" line would only describe the last row it opened.
+      const openEachRow = (options: Parameters<typeof openEachRowInner>[0]) =>
+        scriptActions.run(async (page) => {
+          this.touchedAt.set(page, Date.now())
+        }, () => openEachRowInner(options))
 
       // Collect the rows of a list that scrolls inside the page, each by the attribute that tells it apart.
       const collectRows = async (options: { list?: Locator; page?: Page; key?: string; count?: number; by?: number }) => {
