@@ -416,6 +416,7 @@ function stopEarly(
   method: string,
   abort: () => void,
   forced = false,
+  wanted?: unknown,
 ): Promise<unknown> {
   let page: Page | undefined
   try {
@@ -483,6 +484,33 @@ function stopEarly(
           throw new Error(
             `locator.${method}: ${String(locator)} is ${locked} and stayed so for ${Math.round(MISSING_CONTROL_QUIET_MS / 1000)} s. ${locked === 'read-only' ? 'Some pages unlock a field when it gets focus: click it first, then fill. ' : 'Something on the page enables it, often a choice made earlier in the form. '}Check its state with locator.isEditable().`,
           )
+        }
+        previous = undefined
+      } else if (seen && seen.count > 0 && method === 'selectOption' && wanted !== undefined) {
+        // A select that has none of the asked options: selectOption would wait out its timeout for them.
+        const missing = await scriptActions
+          .exit(() =>
+            locator.first().evaluate((el: any, asked: any) => {
+              if (!el.options) return null
+              const list = Array.isArray(asked) ? asked : [asked]
+              const options = [...el.options].map((option: any) => ({ label: option.label.trim(), value: option.value }))
+              const found = (item: any) =>
+                typeof item === 'string'
+                  ? options.some((option) => option.value === item || option.label === item)
+                  : typeof item === 'object' && item
+                    ? options.some((option, index) => (item.value === undefined || option.value === item.value) && (item.label === undefined || option.label === item.label) && (item.index === undefined || index === item.index))
+                    : true
+              return list.filter((item) => !found(item)).length ? options.slice(0, 15).map((option) => option.label || option.value) : null
+            }, wanted),
+          )
+          .catch(() => null)
+        if (settled) break
+        if (!missing) {
+          lockedSince = undefined
+        } else if (Date.now() - (lockedSince ??= Date.now()) >= MISSING_CONTROL_QUIET_MS) {
+          call.catch(() => {})
+          abort()
+          throw new Error(`locator.selectOption: ${String(locator)} has no option ${JSON.stringify(wanted)}. Its options: ${missing.map((label: string) => JSON.stringify(label)).join(', ')}.`)
         }
         previous = undefined
       } else if (seen && seen.count > 0 && POINTER_METHODS.has(method) && !forced) {
@@ -586,7 +614,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
         const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
         const forced = args.some((arg) => arg && typeof arg === 'object' && arg.force === true)
-        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced)
+        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced, method === 'selectOption' ? args[0] : undefined)
       }
       return ACTION_METHODS.has(method) ? notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(run(), after)) : run()
     }

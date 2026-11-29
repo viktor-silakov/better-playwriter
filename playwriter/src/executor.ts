@@ -2367,6 +2367,10 @@ export class PlaywrightExecutor {
               : false,
             complete: doc?.readyState === 'complete',
             scripts: doc?.scripts?.length ?? 0,
+            // An app that says it is loading (aria-busy, a progress bar with no value) is not settled yet.
+            busy: body
+              ? [...body.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].filter((element: any) => element.getClientRects().length > 0).length
+              : 0,
           }
         },
         // A redirect destroyed the document under the check: the next one is still on its way.
@@ -2394,8 +2398,9 @@ export class PlaywrightExecutor {
       }
       if (base && isSameContentSize(base, size)) {
         const stableFor = Date.now() - stableSince
-        // A loaded page that fetches nothing is ready after one confirming look.
-        if (stableFor >= SNAPSHOT_SETTLE_STABLE_MS || (size.complete && networkIdle)) {
+        // A loaded page that fetches nothing is ready after one confirming look; one showing a busy mark waits,
+        // up to the settle timeout.
+        if (!size.busy && (stableFor >= SNAPSHOT_SETTLE_STABLE_MS || (size.complete && networkIdle))) {
           break
         }
       } else {
