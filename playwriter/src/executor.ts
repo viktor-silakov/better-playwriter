@@ -1654,6 +1654,10 @@ export class PlaywrightExecutor {
       this.enqueueWarning(`keyboard typing into the focused field (${String(args?.[0]).slice(0, 60)}) left its value unchanged: the field ignores typed keys (often a date picker or a masked input). Try locator.fill(), or pick the value in the widget's popup.`)
       return
     }
+    if (method === 'dragByEvents') {
+      this.enqueueWarning('dragTo: the source and the target do not fit on one screen, so the drop was done with the page\'s drag events (dragstart, dragover, drop). Check that the page shows the result.')
+      return
+    }
     if (method === 'rawMouse') {
       this.mousePages?.add(page)
       return

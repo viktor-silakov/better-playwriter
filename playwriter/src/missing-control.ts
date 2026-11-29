@@ -33,6 +33,66 @@ async function afterSuccess<T>(call: Promise<T> | T, after: void | (() => Promis
   return result
 }
 
+/**
+ * Scrolls so that a drag's source and target are both on screen; a mouse drag cannot reach a target out of view.
+ * When they are too far apart for one screen and the source is an HTML5 draggable, the page's drag events are the
+ * way to drop it: returns 'events' then.
+ */
+async function bringIntoOneView(source: Locator, target: Locator): Promise<'native' | 'events'> {
+  const sourceHandle = await source.elementHandle({ timeout: 5000 })
+  const targetHandle = await target.elementHandle({ timeout: 5000 })
+  if (!sourceHandle || !targetHandle) return 'native'
+  try {
+    return (await sourceHandle.evaluate(
+      (src: any, dst: any) => {
+        const view = src.ownerDocument.defaultView
+        const a = src.getBoundingClientRect()
+        const b = dst.getBoundingClientRect()
+        const top = Math.min(a.top, b.top)
+        const bottom = Math.max(a.bottom, b.bottom)
+        if (top >= 0 && bottom <= view.innerHeight) return 'native'
+        // The nearest box that scrolls and holds both, else the page.
+        let box: any = src.parentElement
+        while (box && !(box.scrollHeight > box.clientHeight + 1 && /(auto|scroll)/.test(view.getComputedStyle(box).overflowY) && box.contains(dst))) box = box.parentElement
+        box = box ?? src.ownerDocument.scrollingElement
+        const height = box === src.ownerDocument.scrollingElement ? view.innerHeight : box.clientHeight
+        if (bottom - top > height - 20) {
+          const draggable = src.closest('[draggable="true"]')
+          return draggable ? 'events' : 'native'
+        }
+        box.scrollBy(0, (top + bottom) / 2 - (box === src.ownerDocument.scrollingElement ? view.innerHeight / 2 : box.getBoundingClientRect().top + height / 2))
+        return 'native'
+      },
+      targetHandle,
+    )) as 'native' | 'events'
+  } finally {
+    await sourceHandle.dispose().catch(() => {})
+    await targetHandle.dispose().catch(() => {})
+  }
+}
+
+/** Drops an HTML5 draggable on a target with the page's own drag events and one DataTransfer. */
+async function dragByEvents(source: Locator, target: Locator): Promise<void> {
+  const targetHandle = await target.elementHandle({ timeout: 5000 })
+  try {
+    await source.evaluate((src: any, dst: any) => {
+      const from = src.closest('[draggable="true"]') ?? src
+      const win = src.ownerDocument.defaultView
+      const data = new win.DataTransfer()
+      const rect = dst.getBoundingClientRect()
+      const fire = (el: any, type: string) =>
+        el.dispatchEvent(new win.DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 }))
+      fire(from, 'dragstart')
+      fire(dst, 'dragenter')
+      fire(dst, 'dragover')
+      fire(dst, 'drop')
+      fire(from, 'dragend')
+    }, targetHandle)
+  } finally {
+    await targetHandle?.dispose().catch(() => {})
+  }
+}
+
 /** Lets go of a mouse button a failed drag or press left down; the tool's own call, not one of the agent's. */
 export async function releaseMouse(page: Page): Promise<void> {
   await scriptActions.exit(() => page.mouse.up()).catch(() => {})
@@ -74,19 +134,23 @@ export function installPageActionNotice(page: Page): void {
       if (typeof original !== 'function') continue
       keyboardProto[method] = async function (this: any, text: string, ...rest: any[]) {
         const owner = this._page as Page | undefined
-        const read = () =>
+        // The same field before and after: a code input moves focus to its next box after each key.
+        const read = (mark: boolean) =>
           owner
             ? scriptActions.exit(() =>
-                owner.evaluate(() => {
-                  const el = (globalThis as any).document.activeElement
+                owner.evaluate((first: boolean) => {
+                  const w = globalThis as any
+                  const el = w.document.activeElement
+                  if (first) w.__betterPlaywriterTyped = el
+                  else if (el !== w.__betterPlaywriterTyped) return null
                   return el && 'value' in el && !el.readOnly ? `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` : null
-                }),
+                }, mark),
               ).catch(() => null)
             : Promise.resolve(null)
-        const before = text ? await read() : null
+        const before = text ? await read(true) : null
         const result = await original.call(this, text, ...rest)
         if (before !== null && owner) {
-          const after = await read()
+          const after = await read(false)
           if (after === before) await notifyAction(owner, 'typingIgnored', [before.split('|')[1] || before.split('|')[0]])
         }
         return result
@@ -252,7 +316,8 @@ async function roleNames(locator: Locator, role: string): Promise<string[]> {
           const labelledBy = element.getAttribute('aria-labelledby')
           const byId = labelledBy ? element.ownerDocument.getElementById(labelledBy.split(/\s+/)[0])?.innerText : ''
           const field = /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)
-          const name = element.getAttribute('aria-label') || byId || (field ? element.labels?.[0]?.innerText || element.placeholder : element.innerText) || element.title || ''
+          // textContent, not innerText: CSS text-transform changes innerText ("BOOST") but not the name ("Boost").
+          const name = element.getAttribute('aria-label') || byId || (field ? element.labels?.[0]?.textContent || element.placeholder : element.textContent) || element.title || ''
           return String(name).trim().replace(/\s+/g, ' ').slice(0, 40)
         })
         .filter(Boolean)
@@ -356,6 +421,11 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     const found = roles.filter((_, index) => counts[index]! > 0)
     if (found.length) {
       return `The page has ${found.map((role) => `${role} "${name}"`).join(' and ')}: use getByRole('${found[0]}', { name: ${JSON.stringify(name)} }). `
+    }
+    // Shown in capitals by CSS (text-transform) while the name itself is not: a case-sensitive pattern misses it.
+    const anyCase = new RegExp(name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), 'i')
+    if (await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name: anyCase }))) {
+      return `getByRole('${asked.role}', { name: ${anyCase} }) finds it: its name is in other letter case than shown (CSS text-transform), so match it without case. `
     }
     // There but hidden: a wizard's Next appears when the field above is valid or loses focus.
     const hidden = await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true }))
@@ -658,6 +728,16 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
   if (typeof dragTo === 'function') {
     proto.dragTo = async function (this: Locator, ...args: any[]) {
       try {
+        // A drop target out of view when the drag starts was missed on long lists: the drag did nothing.
+        const target = args[0] as Locator | undefined
+        if (target && typeof target.elementHandle === 'function') {
+          const plan = await scriptActions.exit(() => bringIntoOneView(this, target)).catch(() => 'native')
+          if (plan === 'events') {
+            await scriptActions.exit(() => dragByEvents(this, target))
+            await notifyAction(this.page(), 'dragByEvents')
+            return
+          }
+        }
         const result = await dragTo.apply(this, args)
         await notifyAction(this.page(), 'rawMouse')
         return result

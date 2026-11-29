@@ -1203,18 +1203,18 @@ function findSnapshotScope(marker: string) {
  */
 async function getFlattenedDocument(session: ICDPSession): Promise<Protocol.DOM.Node[]> {
   const release = await holdDomains(session, ['DOM'])
+  const document = session.send('DOM.getFlattenedDocument', { depth: -1, pierce: true })
+  const released = release()
   try {
-    const { nodes } = await session.send('DOM.getFlattenedDocument', { depth: -1, pierce: true })
-    // The flattened document leaves shadow roots out: a parent id it lacks is one. Ask for those while the
-    // DOM agent is on, so a control inside a closed root (which Playwright cannot locate) can say "use ref".
-    const known = new Set(nodes.map((node) => node.nodeId))
-    const roots = [...new Set(nodes.flatMap((node) => (node.parentId !== undefined && !known.has(node.parentId) ? [node.parentId] : [])))].slice(0, 20)
-    const described = await Promise.all(
-      roots.map((nodeId) => session.send('DOM.describeNode', { nodeId }).then(({ node }) => ({ ...node, nodeId }), () => undefined)),
+    const { nodes } = await document
+    // The flattened list leaves shadow roots out, but a host names its roots: keep the closed ones, which
+    // Playwright cannot locate inside, so their controls can say "use ref".
+    const closedRoots = nodes.flatMap((node) =>
+      (node.shadowRoots ?? []).filter((root) => root.shadowRootType === 'closed').map(({ nodeId, backendNodeId, nodeType, nodeName, localName, nodeValue, shadowRootType }) => ({ nodeId, backendNodeId, nodeType, nodeName, localName, nodeValue, shadowRootType })),
     )
-    return [...nodes, ...described.filter((node): node is Protocol.DOM.Node => Boolean(node?.shadowRootType))]
+    return closedRoots.length ? [...nodes, ...closedRoots] : nodes
   } finally {
-    await release()
+    await released
   }
 }
 

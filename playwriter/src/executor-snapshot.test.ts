@@ -927,6 +927,53 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(view, view).toMatch(/button "Hidden action" \[use ref\] @e\d+/)
   }, 120000)
 
+  it('drags between list items that are not on one screen', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setViewportSize({ width: 800, height: 600 })
+      await p.setContent('<ul id="list" style="margin:0;padding:0;list-style:none">' + Array.from({ length: 14 }, (_, i) => '<li draggable="true" style="height:100px;border:1px solid #999">Item ' + i + '</li>').join('') + '</ul>')
+      await p.evaluate(() => {
+        let dragged
+        for (const li of document.querySelectorAll('li')) {
+          li.addEventListener('dragstart', () => { dragged = li })
+          li.addEventListener('dragover', (event) => event.preventDefault())
+          li.addEventListener('drop', (event) => { event.preventDefault(); if (dragged && dragged !== li) li.before(dragged) })
+        }
+      })
+      const order = () => p.locator('li').allInnerTexts()
+      await p.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+      await p.locator('li').nth(9).dragTo(p.locator('li').nth(5))
+      const near = (await order()).slice(4, 7).join(',')
+      await p.locator('li').nth(13).dragTo(p.locator('li').nth(0))
+      const far = (await order())[0]
+      await p.close()
+      return JSON.stringify({ near, far })
+    `, { timeout: 60000 })
+    expect(result.text).toContain("the drop was done with the page's drag events")
+    expect(JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))).toEqual({ near: 'Item 4,Item 9,Item 5', far: 'Item 13' })
+  }, 90000)
+
+  it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<div>' + [0, 1, 2, 3].map((i) => '<input aria-label="Digit ' + i + '" maxlength="1">').join('') + '</div><button style="text-transform:uppercase">Boost</button>')
+      await p.evaluate(() => {
+        const boxes = [...document.querySelectorAll('input')]
+        boxes.forEach((box, i) => box.addEventListener('input', () => boxes[i + 1]?.focus()))
+      })
+      await p.getByLabel('Digit 0').click()
+      await p.keyboard.type('1234')
+      const code = await p.locator('input').evaluateAll((els) => els.map((el) => el.value).join(''))
+      const miss = await p.getByRole('button', { name: /BOOST/ }).click({ timeout: 8000 }).then(() => 'clicked', (error) => error.message)
+      await p.close()
+      return JSON.stringify({ code, miss })
+    `, { timeout: 60000 })
+    expect(result.text).not.toContain('ignores typed keys')
+    const { code, miss } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(code).toBe('1234')
+    expect(miss).toContain("getByRole('button', { name: /BOOST/i }) finds it")
+  }, 90000)
+
   it('names visible iframes that a page snapshot does not include', async () => {
     const server = await createSimpleServer({
       routes: {
