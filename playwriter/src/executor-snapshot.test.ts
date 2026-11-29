@@ -411,6 +411,21 @@ describe('agent snapshot views', () => {
     }
   }, 60000)
 
+  it('gives the short scrolls note after an in-app address change and a renamed list', async () => {
+    const result = await executor.execute(`
+      const notePage = await context.newPage()
+      const rows = Array.from({ length: 40 }, (_, i) => '<div role="option" data-id="n' + i + '" style="height:30px">Row ' + i + '</div>').join('')
+      await notePage.setContent('<div role="listbox" aria-label="Messages none selected" style="height:120px;overflow-y:auto">' + rows + '</div>')
+      const first = await snapshot({ page: notePage, showDiffSinceLastCall: false })
+      await notePage.evaluate(() => { history.pushState({}, '', '#item'); document.querySelector('[role=listbox]').setAttribute('aria-label', 'Messages 1 selected') })
+      const second = await snapshot({ page: notePage, showDiffSinceLastCall: false })
+      await notePage.close()
+      const note = (text) => text.split('\\n').find((line) => line.startsWith('[scrolls')) ?? ''
+      return JSON.stringify({ first: note(first).includes('openEachRow('), second: note(second).includes("this page's first [scrolls] note") })
+    `, { timeout: 30000 })
+    expect(JSON.parse(result.text.replace('[return value] ', ''))).toEqual({ first: true, second: true })
+  }, 60000)
+
   it('says what an action changed, and nothing when it changed nothing', async () => {
     const setup = await executor.execute(`
       state.fx = await context.newPage()
@@ -436,6 +451,20 @@ describe('agent snapshot views', () => {
     `, { timeout: 30000 })
     expect(viaRef.text).toContain('[After your actions: status "Noted"]')
     await executor.execute('await state.fx.close()')
+  }, 60000)
+
+  it('shows in full an error after a click that changes the address without a reload', async () => {
+    const result = await executor.execute(`
+      state.spa = await context.newPage()
+      await state.spa.setContent('<button id="open">Open</button>')
+      await state.spa.evaluate(() => document.querySelector('#open').addEventListener('click', () => { history.pushState({}, '', '#item'); setTimeout(() => { throw new Error('click-error') }, 0) }))
+      await state.spa.waitForTimeout(2200)
+      await state.spa.locator('#open').click()
+      await state.spa.waitForTimeout(300)
+      return 'ok'
+    `, { timeout: 30000 })
+    expect(result.text).toContain('[ERROR IN PAGE SCRIPT] click-error')
+    await executor.execute('await state.spa.close()')
   }, 60000)
 
   it('says when a navigation ends on another host', async () => {

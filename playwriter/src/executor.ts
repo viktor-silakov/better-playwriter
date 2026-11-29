@@ -911,11 +911,20 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
   })) as PageActionState
 }
 
+/** A path segment that is an id, not a word: long, or made of letters, digits and code characters. */
+const ID_LIKE_SEGMENT = /^(?=.*\d)[\w%=+.~-]{16,}$|^[\w%=+.~-]{32,}$/
+
 function shortUrl(url: string, base: string): string {
   try {
     const parsed = new URL(url)
     const sameSite = new URL(base).host === parsed.host
-    const text = sameSite ? parsed.pathname + parsed.search + parsed.hash : parsed.host + parsed.pathname
+    // Ids in the path and long queries say nothing to the reader and can be private: keep the words.
+    const path = parsed.pathname
+      .split('/')
+      .map((segment) => (ID_LIKE_SEGMENT.test(segment) ? '…' : segment))
+      .join('/')
+    const rest = (parsed.search + parsed.hash).length > 30 ? (parsed.search ? '?…' : '#…') : parsed.search + parsed.hash
+    const text = sameSite ? path + rest : parsed.host + path
     return text.length > 80 ? `${text.slice(0, 79)}…` : text
   } catch {
     return url.slice(0, 80)
@@ -1377,6 +1386,8 @@ export class PlaywrightExecutor {
   /** When the main frame of a page last navigated, so a snapshot taken right after can wait for the content. */
   private lastNavigationAt: WeakMap<Page, number> = new WeakMap()
   private lastLoadAt: WeakMap<Page, number> = new WeakMap()
+  /** When the main frame last requested a new document: an in-app address change requests none. */
+  private lastDocumentAt: WeakMap<Page, number> = new WeakMap()
   /** When agent code last acted on or evaluated in a page, and last changed it. */
   private touchedAt: WeakMap<Page, number> = new WeakMap()
   private lastActionAt: WeakMap<Page, number> = new WeakMap()
@@ -1785,6 +1796,9 @@ export class PlaywrightExecutor {
       this.lastLoadAt.set(page, Date.now())
     })
     page.on('request', (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        this.lastDocumentAt.set(page, Date.now())
+      }
       const starts = this.navigationStartHosts
       if (!starts || starts.has(page) || !request.isNavigationRequest() || request.frame() !== page.mainFrame() || request.redirectedFrom()) {
         return
@@ -1960,14 +1974,17 @@ export class PlaywrightExecutor {
 
   /** The whole note of a scrolling list is shown once per document: later snapshots get a short form. */
   private firstSearchNote(page: Page, note: string): boolean {
-    const generation = this.pageDocumentGenerations.get(page) || 0
+    // Per page, not per document: an app changes its address on every click without loading a new one.
     let shown = this.shownSearchNotes.get(page)
-    if (!shown || shown.generation !== generation) {
-      shown = { generation, notes: new Set() }
+    if (!shown) {
+      shown = { generation: 0, notes: new Set() }
       this.shownSearchNotes.set(page, shown)
     }
-    // The counts change as the list scrolls: the same list is the same note.
-    const key = note.replace(/\d+/g, '#')
+    // The same list is the same note: its counts change as it scrolls, and the end of its name often says
+    // what is selected. Its role, the first word of its name and its row attribute stay.
+    const match = /^\[scrolls: (\S+)(?: "([^"]*)")?/.exec(note)
+    const rowKey = /Track rows by their (\S+) attribute/.exec(note)?.[1] ?? ''
+    const key = match ? `${match[1]} ${(match[2] ?? '').split(/\s+/)[0]} ${rowKey}` : note.replace(/\d+/g, '#')
     if (shown.notes.has(key)) {
       return false
     }
@@ -2180,14 +2197,14 @@ export class PlaywrightExecutor {
     if (this.stateKeysForPage(options.page).length > 0) {
       // Once agent code acted on the page, an error may be its doing: show it in full.
       const touchedAt = this.touchedAt.get(options.page) ?? 0
-      const loading = this.isPageLoading(options.page) && touchedAt < (this.lastNavigationAt.get(options.page) ?? 0)
+      const loading = this.isPageLoading(options.page) && touchedAt < (this.lastDocumentAt.get(options.page) ?? 0)
       this.enqueueOutputEvent({ type: 'page-error', message: options.message, loading })
     }
   }
 
-  /** From a navigation until 2 s after its load event: errors then come from the page starting up. */
+  /** From a document request until 2 s after its load event: errors then come from the page starting up. */
   private isPageLoading(page: Page): boolean {
-    const navigatedAt = this.lastNavigationAt.get(page)
+    const navigatedAt = this.lastDocumentAt.get(page)
     if (navigatedAt === undefined) {
       return false
     }

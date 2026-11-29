@@ -14,6 +14,7 @@ import {
   describeActionCap,
   navigationTimeoutFor,
   restoreCutMessage,
+  describeStateChange,
 } from './executor.js'
 import { trimStackForAgent } from './process-guard.js'
 
