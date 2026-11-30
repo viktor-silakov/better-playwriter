@@ -1725,6 +1725,10 @@ export class PlaywrightExecutor {
       this.enqueueWarning(`keyboard typing into the focused field (${String(args?.[0]).slice(0, 60)}) left its value unchanged: the field ignores typed keys (often a date picker or a masked input). Try locator.fill(), or pick the value in the widget's popup.`)
       return
     }
+    if (method === 'typedAppended') {
+      this.enqueueWarning(`The typed text went next to the field's old text ("${args?.[0]}" became "${args?.[1]}"): select-all did not reach this input. Clear it first with locator.fill(''), or use fill() with the whole value.`)
+      return
+    }
     if (method === 'typingLost') {
       this.enqueueWarning(`keyboard.type: ${args?.[0]} keys typed, but the fields took only ${args?.[1]}: the field holds fewer characters, or focus moves to the next box by itself and keys typed faster than it moves were lost. Type one key at a time, e.g. keyboard.type(text, { delay: 150 }), or fill each field.`)
       return

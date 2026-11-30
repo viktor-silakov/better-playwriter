@@ -159,9 +159,12 @@ export function installPageActionNotice(page: Page): void {
           const after = await read()
           if (after && after.at === before.at && before.field && after.field === before.field) {
             await notifyAction(owner, 'typingIgnored', [before.field.split('|')[1] || before.field.split('|')[0]])
-          } else if (after && (after.at !== before.at || (before.max > 0 && before.max < text.length)) && !/[\n\t]/.test(text)) {
+          } else if (after && !/[\n\t]/.test(text)) {
+            // Fewer characters than keys, and the text is not in the field: keys were dropped (a code box that
+            // moves focus, a field that takes one character), not typed over a selection.
             const took = after.total - before.total
-            if (took > 0 && took < text.length) await notifyAction(owner, 'typingLost', [String(text.length), String(took)])
+            const kept = after.at === before.at && after.field.split('|').slice(2).join('|').includes(text)
+            if (took > 0 && took < text.length && !kept) await notifyAction(owner, 'typingLost', [String(text.length), String(took)])
           }
         }
         return result
@@ -457,6 +460,20 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     // There but hidden: a wizard's Next appears when the field above is valid or loses focus.
     const hidden = await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true }))
     if (hidden) {
+      // An open modal dialog hides everything outside it from role queries.
+      const modal = await frame
+        .evaluate(() => {
+          const doc = (globalThis as any).document
+          const open = [...doc.querySelectorAll('dialog, [aria-modal="true"]')].find((el: any) => (el.tagName === 'DIALOG' ? el.matches(':modal') : el.checkVisibility?.() !== false))
+          if (!open) return null
+          const labelled = open.getAttribute('aria-labelledby')
+          const title = open.getAttribute('aria-label') || (labelled && doc.getElementById(labelled.split(/\s+/)[0])?.textContent) || open.querySelector('h1, h2, h3, h4')?.textContent || ''
+          return String(title).trim().replace(/\s+/g, ' ').slice(0, 60)
+        })
+        .catch(() => null)
+      if (modal !== null) {
+        return `The page has ${asked.role} "${name}", but an open dialog${modal ? ` "${modal}"` : ''} hides the rest of the page from role queries: close it first (its close button, or keyboard.press('Escape')). `
+      }
       return `The page has ${asked.role} "${name}" but it is hidden: it may appear once a field above is valid or loses focus (press Tab), or after another step. `
     }
     // A clickable element without a role Playwright knows (an <a> without href, a div with a handler).
@@ -714,7 +731,10 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
           const read = () => scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
           return read().then((before) =>
             runStopped().then(async (result) => {
-              if (before !== null && (await read()) === before) await notifyAction(this.page(), 'typingIgnored', [String(this)])
+              const after = before !== null ? await read() : null
+              if (before !== null && after === before) await notifyAction(this.page(), 'typingIgnored', [String(this)])
+              // Typed after the old text rather than over it: select-all does not reach some inputs.
+              else if (before && after && after.length === before.length + args[0].length && (after === before + args[0] || after === args[0] + before)) await notifyAction(this.page(), 'typedAppended', [before.slice(0, 40), after.slice(0, 60)])
               return result
             }),
           )

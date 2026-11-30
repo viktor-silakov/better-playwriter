@@ -971,21 +971,27 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       await p.setContent([0, 1, 2, 3].map((i) => '<input aria-label="Box ' + i + '" maxlength="1">').join(''))
       await p.evaluate(() => {
         const boxes = [...document.querySelectorAll('input')]
-        boxes.forEach((box, i) => box.addEventListener('keyup', () => { if (box.value) setTimeout(() => boxes[i + 1]?.focus(), 60) }))
+        boxes.forEach((box, i) => box.addEventListener('keyup', () => { if (box.value) setTimeout(() => boxes[i + 1]?.focus(), 400) }))
         boxes.forEach((box) => box.addEventListener('keydown', (event) => { if (box.value) event.preventDefault() }))
       })
       await p.getByLabel('Box 0').click()
       await p.keyboard.type('5678')
+      // An input whose old text select-all does not reach, and a modal dialog over the page.
+      await p.setContent('<input aria-label="Date" value="30 Nov"><div aria-hidden="true"><button>Behind</button></div><div role="dialog" aria-modal="true" aria-label="Promo"><button>Close</button></div>')
+      await p.getByLabel('Date').pressSequentially('15 Jan')
+      const behind = await p.getByRole('button', { name: 'Behind' }).click({ timeout: 8000 }).then(() => 'clicked', (error) => error.message)
       await p.close()
-      return JSON.stringify({ code, miss, ms })
+      return JSON.stringify({ code, miss, ms, behind })
     `, { timeout: 60000 })
     expect(result.text).not.toContain('ignores typed keys')
-    const { code, miss, ms } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    const { code, miss, ms, behind } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect(code).toBe('1234')
     expect(miss).toContain("getByRole('button', { name: /BOOST/i }) finds it")
     expect(miss).not.toContain('another role')
     expect(ms).toBeLessThan(3000)
     expect(result.text).toMatch(/4 keys typed, but the fields took only [123]/)
+    expect(result.text).toMatch(/"30 Nov" became "(30 Nov15 Jan|15 Jan30 Nov)"/)
+    expect(behind).toContain('an open dialog "Promo" hides the rest of the page')
   }, 90000)
 
   it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {

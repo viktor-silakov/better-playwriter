@@ -22,3 +22,4 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - A role guess that finds nothing at all (a link taken for a button) lists the named controls of that frame or page.
 - keyboard.type into code boxes that take one character each says when keys were lost and suggests typing one key at a time; the check leaves no mark on the page. A name in other letter case than CSS shows stops at once with the case-free pattern, without a hint about another role.
 - The note for an iframe a page snapshot leaves out lists the frame's controls when it has eight or fewer (role and name), so its role need not be guessed.
+- A control hidden by an open modal dialog: the early stop names the dialog and says to close it. Text typed next to a field's old text instead of over it, and keys a field drops, are reported.
