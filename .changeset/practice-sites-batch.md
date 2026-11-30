@@ -27,3 +27,6 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - Snapshots show a name that CSS draws in capitals (text-transform) as it is in the page ("Boost", not "BOOST"), the name getByRole matches.
 - Enter that sends a form is reported with its script line and field ("Enter (line 7) in field "First Name" submitted its form"), so a result dialog that covers the next click has a known cause; the check leaves no global on the page.
 - keyboard.type after Control+a that lands next to the old text is reported, with the macOS reason: there Control+a moves to the line start, select all is ControlOrMeta+a.
+- The tool's own page scripts in Playwright sessions run in an isolated world, as in Patchright ones: pages no longer see its globals (__readability, __a11y, the input and move counters) in window.
+- dragTo with a source or target the page does not have stops after a few seconds like a click, instead of waiting out its timeout.
+- An error from page.frames()[n] right after goto says the frame may not be attached yet and points to frameLocator.

@@ -946,18 +946,23 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const near = (await order()).slice(4, 7).join(',')
       await p.locator('li').nth(13).dragTo(p.locator('li').nth(0))
       const far = (await order())[0]
+      const missStarted = Date.now()
+      const missing = await p.locator('li').nth(1).dragTo(p.locator('li[data-slot]'), { timeout: 15000 }).then(() => 'dragged', (error) => error.message)
+      const missingMs = Date.now() - missStarted
       await p.evaluate(() => { const cover = document.createElement('div'); cover.id = 'cover'; cover.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.3)'; document.body.append(cover) })
       const started = Date.now()
       const blocked = await p.locator('li').nth(1).dragTo(p.locator('li').nth(2)).then(() => 'dragged', (error) => error.message)
       const blockedMs = Date.now() - started
       await p.close()
-      return JSON.stringify({ near, far, blocked, blockedMs })
+      return JSON.stringify({ near, far, blocked, blockedMs, missing, missingMs })
     `, { timeout: 60000 })
     expect(result.text).toContain("the drop was done with the page's drag events")
     const parsed = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect({ near: parsed.near, far: parsed.far }).toEqual({ near: 'Item 4,Item 9,Item 5', far: 'Item 13' })
     expect(parsed.blocked).toMatch(/locator\.dragTo: its source is covered by div; if it has no close control, remove it: .*#cover/)
     expect(parsed.blockedMs).toBeLessThan(5000)
+    expect(parsed.missing).toContain("locator.dragTo: Nothing matches locator('li[data-slot]')")
+    expect(parsed.missingMs).toBeLessThan(9000)
   }, 90000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
@@ -1021,7 +1026,9 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       await p.getByLabel('Tag').fill('Old')
       await p.keyboard.press('Control+a')
       await p.keyboard.type('New')
-      const own = await p.evaluate(() => Object.keys(window).filter((key) => /betterPlaywriter/i.test(key)))
+      await p.getByRole('button', { name: 'Send' }).click()
+      await snapshot({ page: p })
+      const own = await p.evaluate(() => Object.keys(window).filter((key) => /playwriter|a11y|readability/i.test(key)))
       await p.close()
       return JSON.stringify(own)
     `, { timeout: 60000 })
@@ -1030,9 +1037,22 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).not.toContain('field "Tag"')
     expect(result.text).toContain('"Old" became "OldNew"')
     expect(result.text).toContain('use ControlOrMeta+a')
-    // The watch is a handle, not a page global.
-    expect(result.text).not.toContain('__betterPlaywriterSubmits')
+    // The tool's own scripts run in an isolated world: nothing of theirs in window.
+    expect(result.text).toContain('[return value] []')
   }, 90000)
+
+  it('hints at frameLocator when a frame read by index is not there yet', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<p>No frames yet</p>')
+        await p.frames()[1].getByRole('button').click()
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(result.text).toContain("Use page.frameLocator('iframe')")
+  }, 60000)
 
   it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {
     const result = await executor.execute(`

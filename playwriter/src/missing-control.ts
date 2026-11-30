@@ -809,6 +809,14 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       return result
     }
   }
+  const waitForDragEnd = async (end: Locator, timeout?: number) => {
+    if (await scriptActions.exit(() => end.count()).catch(() => 1)) return
+    const own = new AbortController()
+    const outer = scriptSignal.getStore()
+    const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
+    const call = runWithSignal(signal, () => scriptActions.exit(() => end.first().elementHandle({ timeout }).then((handle) => handle?.dispose()))) as Promise<unknown>
+    await stopEarly(end, call, askedControl(String(end)), 'dragTo', () => own.abort(new Error('stopped: missing control')))
+  }
   // A drag that failed half way (its target covered, or a timeout) leaves the mouse button down and Chrome in a
   // drag: the tab then takes no keys and Playwright skips the press of every later click. Let go of it.
   const dragTo = proto.dragTo
@@ -817,6 +825,9 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       try {
         // A drop target out of view when the drag starts was missed on long lists: the drag did nothing.
         const target = args[0] as Locator | undefined
+        // An end the page does not have waited out the whole timeout: stop as early as a click would.
+        await waitForDragEnd(this, args[1]?.timeout)
+        if (target && typeof target.count === 'function') await waitForDragEnd(target, args[1]?.timeout)
         if (target && typeof target.elementHandle === 'function') {
           const plan = await scriptActions.exit(() => bringIntoOneView(this, target)).catch(() => 'native')
           if (plan === 'events') {

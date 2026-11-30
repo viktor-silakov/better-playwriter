@@ -2075,28 +2075,15 @@ export async function showAriaRefLabels({
     const renderStart = Date.now()
     const labelCount = await evaluateIsolated({
       target: page,
-      fn: ({ entries, root, interactiveOnly: intOnly }) => {
-        const a11y = (
-          globalThis as {
-            __a11y?: {
-              renderA11yLabels?: (labels: typeof entries) => number
-              computeA11ySnapshot?: (options: { root: unknown; interactiveOnly: boolean; renderLabels: boolean }) => {
-                labelCount: number
-              }
-            }
-          }
-        ).__a11y
+      // The client is injected fresh above, so it always has renderA11yLabels; plain data keeps this in the isolated world.
+      fn: ({ entries }) => {
+        const a11y = (globalThis as { __a11y?: { renderA11yLabels?: (labels: typeof entries) => number } }).__a11y
         if (a11y?.renderA11yLabels) {
           return a11y.renderA11yLabels(entries)
         }
-        if (a11y?.computeA11ySnapshot) {
-          const rootElement = root || document.body
-          return a11y.computeA11ySnapshot({ root: rootElement, interactiveOnly: intOnly, renderLabels: true })
-            .labelCount
-        }
         throw new Error('a11y client not loaded')
       },
-      arg: { entries: shortLabels, root: rootHandle, interactiveOnly },
+      arg: { entries: shortLabels },
     })
 
     log(`[showAriaRefLabels] renderA11yLabels: ${Date.now() - renderStart}ms (${labelCount} labels)`)

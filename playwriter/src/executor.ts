@@ -771,27 +771,29 @@ export async function describeDraggables(page: Page): Promise<string> {
 }
 
 /**
- * Watches for a form the page sends, and names the focused field. Returned as a handle, never stored on the page:
- * stop() removes the listener, and it goes by itself after 30 s if the key press failed and nobody read it.
+ * Counts the forms a document sends; with start, also names the focused field. Runs in the isolated world, so
+ * the listener and the counter are out of the page's reach; a new document starts again from zero.
  */
-function watchSubmits(): { count: number; form: string; field: string; stop: () => void } {
-  const doc = (globalThis as any).document
-  const el = doc.activeElement
+function watchSubmits(start: boolean): { count: number; form: string; field: string } {
+  const g = globalThis as any
+  const doc = g.document
+  let state = g.__betterPlaywriterSubmits
+  if (!state) {
+    state = g.__betterPlaywriterSubmits = { count: 0, form: '' }
+    doc.addEventListener(
+      'submit',
+      (event: any) => {
+        const form = event.target
+        state.count += 1
+        const label = form.getAttribute?.('aria-label') || form.getAttribute?.('name')
+        state.form = form.id ? `form#${form.id}` : label ? `form "${String(label).slice(0, 40)}"` : ''
+      },
+      true,
+    )
+  }
+  const el = start ? doc.activeElement : null
   const name = el && el !== doc.body ? el.labels?.[0]?.textContent || el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '' : ''
-  const state = { count: 0, form: '', field: String(name).replace(/\s+/g, ' ').trim().slice(0, 60), stop: () => {} }
-  const onSubmit = (event: any) => {
-    const form = event.target
-    state.count += 1
-    const label = form.getAttribute?.('aria-label') || form.getAttribute?.('name')
-    state.form = form.id ? `form#${form.id}` : label ? `form "${String(label).slice(0, 40)}"` : ''
-  }
-  doc.addEventListener('submit', onSubmit, true)
-  const timer = setTimeout(() => state.stop(), 30_000)
-  state.stop = () => {
-    clearTimeout(timer)
-    doc.removeEventListener('submit', onSubmit, true)
-  }
-  return state
+  return { count: state.count, form: state.form, field: String(name).replace(/\s+/g, ' ').trim().slice(0, 60) }
 }
 
 /** Role and name of a frame's visible controls, as getByRole would see them; [] when it has more than eight. Runs in the frame. */
@@ -1746,18 +1748,15 @@ export class PlaywrightExecutor {
 
   private onAgentAction = async (page: Page, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> => {
     if (method === 'enterKey') {
-      // The watch lives only behind a handle: no page global, and its listener goes when it is read.
+      // Counted in the isolated world: the page sees neither the listener nor the counter.
       const target = (args?.[1] as Frame | undefined) ?? page.mainFrame()
-      const watch = await scriptActions.exit(() => target.evaluateHandle(watchSubmits)).catch(() => null)
-      if (!watch) return
+      const before = await evaluateIsolated({ target, fn: watchSubmits, arg: true }).catch(() => null)
+      if (!before) return
       const line = String(args?.[0] ?? '')
       return async () => {
-        const seen = await scriptActions
-          .exit(() => watch.evaluate((state) => (state.stop(), { count: state.count, form: state.form, field: state.field })))
-          .catch(() => null)
-        watch.dispose().catch(() => {})
-        if (!seen?.count) return
-        this.enqueueWarning(`Enter${line ? ` (line ${line})` : ''} in ${seen.field ? `field "${seen.field}"` : 'the focused element'} submitted its form${seen.form ? ` (${seen.form})` : ''}. If it was meant to pick an option or confirm a value, click the option or press Tab instead.`)
+        const after = await evaluateIsolated({ target, fn: watchSubmits, arg: false }).catch(() => null)
+        if (!after || after.count <= before.count) return
+        this.enqueueWarning(`Enter${line ? ` (line ${line})` : ''} in ${before.field ? `field "${before.field}"` : 'the focused element'} submitted its form${after.form ? ` (${after.form})` : ''}. If it was meant to pick an option or confirm a value, click the option or press Tab instead.`)
       }
     }
     if (method === 'typingIgnored') {
@@ -4794,6 +4793,10 @@ export class PlaywrightExecutor {
         if (isTimeoutError) return ''
         if (NAVIGATION_RACE_ERROR.test(message)) {
           return '\n\n[HINT: The page navigated while this ran. Wait for it to load, then run the step again. Do not reset the session.]'
+        }
+        // A child frame read by index right after goto: the page had not attached it yet.
+        if (/Cannot read properties of (undefined|null)/.test(message) && /\b(frames|childFrames)\(\)\s*\[/.test(code)) {
+          return "\n\n[HINT: page.frames() lists only the frames attached so far: right after goto a child frame may not be there yet. Use page.frameLocator('iframe') (nested: .frameLocator('iframe') again), which waits for the frame, or wait for the iframe element first.]"
         }
         // A script's own error (a TypeError, a denied file path) is not a connection problem: no reset advice.
         if (!/Protocol error|Target closed|has been closed|WebSocket|Connection closed|Session closed|not connected|ECONNREFUSED|ECONNRESET|socket hang up|Internal error/i.test(message)) {
