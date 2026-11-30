@@ -946,11 +946,18 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const near = (await order()).slice(4, 7).join(',')
       await p.locator('li').nth(13).dragTo(p.locator('li').nth(0))
       const far = (await order())[0]
+      await p.evaluate(() => { const cover = document.createElement('div'); cover.id = 'cover'; cover.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.3)'; document.body.append(cover) })
+      const started = Date.now()
+      const blocked = await p.locator('li').nth(1).dragTo(p.locator('li').nth(2)).then(() => 'dragged', (error) => error.message)
+      const blockedMs = Date.now() - started
       await p.close()
-      return JSON.stringify({ near, far })
+      return JSON.stringify({ near, far, blocked, blockedMs })
     `, { timeout: 60000 })
     expect(result.text).toContain("the drop was done with the page's drag events")
-    expect(JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))).toEqual({ near: 'Item 4,Item 9,Item 5', far: 'Item 13' })
+    const parsed = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect({ near: parsed.near, far: parsed.far }).toEqual({ near: 'Item 4,Item 9,Item 5', far: 'Item 13' })
+    expect(parsed.blocked).toMatch(/locator\.dragTo: its source is covered by div; if it has no close control, remove it: .*#cover/)
+    expect(parsed.blockedMs).toBeLessThan(5000)
   }, 90000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {

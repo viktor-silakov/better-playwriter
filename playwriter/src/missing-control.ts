@@ -414,7 +414,7 @@ function coveringElement(el: any): string {
   }
   // A part of the same widget drawn over the target (a select's input over its placeholder): close the widget
   // has nothing to close; the agent should act on the widget itself.
-  for (let ancestor = el.parentElement, level = 0; ancestor && level < 3; ancestor = ancestor.parentElement, level++) {
+  for (let ancestor = el.parentElement, level = 0; ancestor && ancestor !== doc.body && ancestor !== doc.documentElement && level < 3; ancestor = ancestor.parentElement, level++) {
     if (ancestor.contains(hit)) return `${describe(hit)}, a part of the same control: click the control itself (its combobox or textbox, or its ref from a snapshot)`
   }
   // The outermost fixed box over the page (an overlay, an ad, a consent wall), as a selector to remove it by.
@@ -785,6 +785,23 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
             await scriptActions.exit(() => dragByEvents(this, target))
             await notifyAction(this.page(), 'dragByEvents')
             return
+          }
+        }
+        // An overlay (an ad frame, a dialog) over either end takes the mouse: the drag waited out its timeout.
+        if (target && typeof target.first === 'function') {
+          const covered = () =>
+            scriptActions.exit(async () => {
+              for (const [end, side] of [
+                ['source', this],
+                ['target', target],
+              ] as const) {
+                const cover = await side.first().evaluate(coveringElement, undefined, { timeout: 2000 }).catch(() => '')
+                if (cover && !/a part of the same control/.test(cover)) return `its ${end} is covered by ${cover}`
+              }
+              return ''
+            })
+          if ((await covered()) && (await new Promise((resolve) => setTimeout(resolve, 1000)), await covered())) {
+            throw new Error(`locator.dragTo: ${await covered()}. A mouse drag cannot pass through it: close or remove it first, then drag.`)
           }
         }
         const result = await dragTo.apply(this, args)

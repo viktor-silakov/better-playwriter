@@ -23,3 +23,4 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - keyboard.type into code boxes that take one character each says when keys were lost and suggests typing one key at a time; the check leaves no mark on the page. A name in other letter case than CSS shows stops at once with the case-free pattern, without a hint about another role.
 - The note for an iframe a page snapshot leaves out lists the frame's controls when it has eight or fewer (role and name), so its role need not be guessed.
 - A control hidden by an open modal dialog: the early stop names the dialog and says to close it. Text typed next to a field's old text instead of over it, and keys a field drops, are reported.
+- dragTo with an overlay over either end stops at once and says how to remove it, instead of waiting out its timeout. An overlay added straight to the page body is no longer taken for a part of the target's own control.
