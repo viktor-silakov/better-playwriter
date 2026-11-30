@@ -871,7 +871,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
         await p.close()
         return view
       `, { timeout: 30000 })
-      expect(result.text).toContain('[iframe "Form in a frame" not included: about:srcdoc.')
+      expect(result.text).toContain('[iframe "Form in a frame" not included: about:srcdoc, it has button "Inner".')
       expect(result.text).not.toContain('ended on')
     } finally {
       await server.close()
@@ -1035,8 +1035,8 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       expect(result.isError).toBe(false)
       const { pageSnapshot, frameSnapshot } = JSON.parse(result.text.replace('[return value] ', '')) as { pageSnapshot: string; frameSnapshot: string }
       expect(pageSnapshot).toContain('Host action')
-      expect(pageSnapshot).not.toContain('Embedded event')
-      expect(pageSnapshot).toContain(`[iframe not included: ${server.baseUrl}/calendar. Read it with snapshot({ page, frame: page.frames()[`)
+      expect(pageSnapshot).not.toContain('- button "Embedded event"')
+      expect(pageSnapshot).toContain(`[iframe not included: ${server.baseUrl}/calendar, it has button "Embedded event". Read it with snapshot({ page, frame: page.frames()[`)
       expect(pageSnapshot).not.toContain('/pixel')
       expect(frameSnapshot).toContain('Embedded event')
       expect(frameSnapshot).not.toContain('iframe not included')

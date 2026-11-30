@@ -770,6 +770,25 @@ export async function describeDraggables(page: Page): Promise<string> {
   return `[${found.count} draggable element${found.count > 1 ? 's' : ''} without a role ${found.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${found.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target), and if that changes nothing, with page.mouse.down() and mouse.move(x, y, { steps: 10 }) to the target, then mouse.up().]`
 }
 
+/** Role and name of a frame's visible controls, as getByRole would see them; [] when it has more than eight. Runs in the frame. */
+function frameControls(): string[] {
+  const doc = (globalThis as any).document
+  const out: string[] = []
+  for (const el of doc.querySelectorAll('a[href], button, input, select, textarea, [role=button], [role=link], [role=tab], [role=checkbox]') as Iterable<any>) {
+    if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue
+    const type = String(el.type || '').toLowerCase()
+    if (el.tagName === 'INPUT' && type === 'hidden') continue
+    const role =
+      el.getAttribute('role') ||
+      (el.tagName === 'A' ? 'link' : el.tagName === 'SELECT' ? 'combobox' : el.tagName === 'BUTTON' || /^(button|submit|reset)$/.test(type) ? 'button' : type === 'checkbox' || type === 'radio' ? type : 'textbox')
+    // textContent, as Playwright names it: CSS text-transform changes what innerText shows.
+    const name = (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.placeholder || el.value && /^(button|submit|reset)$/.test(type) && el.value || el.textContent || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 40)
+    out.push(name ? `${role} "${name}"` : role)
+    if (out.length > 8) return []
+  }
+  return out
+}
+
 export async function describeChildFrames(page: Page): Promise<string> {
   const main = page.mainFrame()
   const frames = page.frames()
@@ -807,7 +826,19 @@ export async function describeChildFrames(page: Page): Promise<string> {
         .then((element) => element.evaluate((el: any) => el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('aria-label') || el.id || ''))
         .catch(() => '')
       const where = depth === 2 ? ` inside page.frames()[${frames.indexOf(parent!)}]` : ''
-      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
+      // A small frame shows its controls here: agents guessed their roles (a link taken for a button) rather
+      // than take one more snapshot.
+      let timer2: ReturnType<typeof setTimeout> | undefined
+      const controls = await Promise.race([
+        evaluateIsolated({ target: frame, fn: frameControls }),
+        new Promise<string[]>((resolve) => {
+          timer2 = setTimeout(() => resolve([]), 1000)
+        }),
+      ])
+        .catch(() => [] as string[])
+        .finally(() => clearTimeout(timer2))
+      const has = controls.length && controls.length <= 8 ? `, it has ${controls.join(', ')}` : ''
+      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
     }),
   )
   return notes.filter(Boolean).slice(0, 6).join('\n')
