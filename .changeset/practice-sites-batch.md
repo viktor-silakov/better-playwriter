@@ -30,3 +30,5 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - The tool's own page scripts in Playwright sessions run in an isolated world, as in Patchright ones: pages no longer see its globals (__readability, __a11y, the input and move counters) in window.
 - dragTo with a source or target the page does not have stops after a few seconds like a click, instead of waiting out its timeout.
 - An error from page.frames()[n] right after goto says the frame may not be attached yet and points to frameLocator.
+- A step covered by a dialog after an Enter in the same script sent a form names that Enter's line as the likely cause.
+- A strict-mode error where one match is an option of a native select says so (Playwright counts it as visible while the select is closed) and how to reach each list.

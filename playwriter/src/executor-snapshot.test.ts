@@ -1041,6 +1041,35 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('[return value] []')
   }, 90000)
 
+  it('ties a covered step to the Enter that sent the form, and names a native option among strict-mode matches', async () => {
+    const covered = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<form id="f"><input aria-label="Topic"></form><button>Next</button>')
+        await p.evaluate(() => document.querySelector('form').addEventListener('submit', (event) => {
+          event.preventDefault()
+          document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-label="Thanks" style="position:fixed;inset:0;background:#fff">Thanks</div>')
+        }))
+        await p.getByLabel('Topic').fill('Maths')
+        await p.keyboard.press('Enter')
+        await p.locator('button').click({ timeout: 8000 })
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(covered.text).toContain('Enter at line 10 sent the form earlier in this script')
+    const strict = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<select><option>Black</option><option>Blue</option></select><div role="listbox"><div role="option">Black</div></div>')
+        await p.getByRole('option', { name: 'Black' }).click({ timeout: 3000 })
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(strict.text).toContain('One match is an <option> of a native <select>')
+  }, 60000)
+
   it('hints at frameLocator when a frame read by index is not there yet', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

@@ -1739,6 +1739,8 @@ export class PlaywrightExecutor {
   private mousePages: Set<Page> | null = null
   /** Fields this execute filled, checked again when it ends. */
   private filledFields: Array<{ page: Page; locator: Locator; text: string; url: string; at: number }> | null = null
+  /** Script lines whose Enter sent a form in this call: a dialog over a later step is most likely its result. */
+  private enterSubmits: string[] | null = null
   /** When this execute last clicked in each page. */
   private lastClickAt = new WeakMap<Page, number>()
   /** Pages this execute clicked in: a click that changed nothing is worth a line. */
@@ -1756,6 +1758,7 @@ export class PlaywrightExecutor {
       return async () => {
         const after = await evaluateIsolated({ target, fn: watchSubmits, arg: false }).catch(() => null)
         if (!after || after.count <= before.count) return
+        this.enterSubmits?.push(line)
         this.enqueueWarning(`Enter${line ? ` (line ${line})` : ''} in ${before.field ? `field "${before.field}"` : 'the focused element'} submitted its form${after.form ? ` (${after.form})` : ''}. If it was meant to pick an option or confirm a value, click the option or press Tab instead.`)
       }
     }
@@ -4577,6 +4580,7 @@ export class PlaywrightExecutor {
       this.inputChecks = new Map()
       this.clickedPages = new Set()
       this.filledFields = []
+      this.enterSubmits = []
       this.mousePages = new Set()
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -4722,6 +4726,10 @@ export class PlaywrightExecutor {
           : ''
       const resetHint = (() => {
         const message = error instanceof Error ? error.message : String(error)
+        const sentBy = this.enterSubmits?.at(-1)
+        if (sentBy !== undefined && /is covered by|intercepts pointer events|hides the rest of the page/.test(message)) {
+          return `\n\n[HINT: Enter${sentBy ? ` at line ${sentBy}` : ''} sent the form earlier in this script, so what covers this step is most likely its result. Where Enter was meant to pick an option or confirm a value, click the option or press Tab instead; or close the dialog before this step.]`
+        }
         if (/intercepts pointer events/.test(message)) {
           if (coveringDialog === undefined) {
             // No dialog: often a control that only shows on hover, such as a message's menu button.
@@ -4766,7 +4774,11 @@ export class PlaywrightExecutor {
         }
         if (/strict mode violation: .* resolved to \d+ elements/i.test(message)) {
           // A hidden copy (a native select behind a custom one, a closed menu) often makes the second match.
-          return '\n\n[HINT: Several elements match. When only one of them is visible, add .filter({ visible: true }); otherwise narrow it to its container (a row, a dialog, a form) or take the ref from a snapshot. Add exact: true when one name only contains the other.]'
+          // Playwright counts the options of a native select as visible while the select is closed.
+          const nativeOption = /\n\s*\d+\) <option\b/.test(message)
+            ? " One match is an <option> of a native <select>, which counts as visible even while it is closed: pick it with selectOption() on its select, and reach the custom list's option with page.locator('[role=option]', { hasText: ... }), which leaves native options out."
+            : ''
+          return `\n\n[HINT: Several elements match.${nativeOption} When only one of them is visible, add .filter({ visible: true }); otherwise narrow it to its container (a row, a dialog, a form) or take the ref from a snapshot. Add exact: true when one name only contains the other.]`
         }
         if (/net::ERR_BLOCKED_BY_CLIENT/i.test(message)) {
           // Chrome's "Always use secure connections" warning page, or an extension that blocks the address.
@@ -4827,6 +4839,7 @@ export class PlaywrightExecutor {
       this.inputChecks = null
       this.clickedPages = null
       this.filledFields = null
+      this.enterSubmits = null
       this.mousePages = null
     }
   }
