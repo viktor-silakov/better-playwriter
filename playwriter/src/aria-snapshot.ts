@@ -1519,6 +1519,29 @@ export async function getAriaSnapshot({
       }
     }
 
+    // Chrome names a control by its text as CSS draws it ("BOOST" under text-transform: uppercase), Playwright by
+    // the text in the DOM ("Boost"): show the name getByRole matches, or a role locator copied from the line misses.
+    let rawById: Map<Protocol.DOM.NodeId, Protocol.DOM.Node> | undefined
+    const domText = (nodeId: Protocol.DOM.NodeId, budget = { left: 300 }): string => {
+      const node = rawById!.get(nodeId)
+      if (!node || budget.left <= 0) return ''
+      if (node.nodeType === 3) {
+        budget.left -= node.nodeValue.length
+        return node.nodeValue
+      }
+      if (node.nodeName === 'SCRIPT' || node.nodeName === 'STYLE') return ''
+      return (childrenByParent.get(nodeId) ?? []).map((child) => domText(child, budget)).join('')
+    }
+    for (const node of axNodes) {
+      const shown = node.name?.value
+      if (typeof shown !== 'string' || !node.backendDOMNodeId || shown !== shown.toUpperCase() || shown === shown.toLowerCase()) continue
+      const info = domByBackendId.get(node.backendDOMNodeId)
+      if (!info) continue
+      rawById ??= new Map(domNodes.map((raw) => [raw.nodeId, raw]))
+      const text = domText(info.nodeId).replace(/\s+/g, ' ').trim()
+      if (text && text !== shown && text.toUpperCase() === shown) node.name!.value = text
+    }
+
     // Index AX nodes by backendDOMNodeId for O(1) lookups during promotion
     // and root finding (instead of repeated O(n) axNodes.find() calls)
     const axByBackendId = new Map<Protocol.DOM.BackendNodeId, Protocol.Accessibility.AXNode>()
