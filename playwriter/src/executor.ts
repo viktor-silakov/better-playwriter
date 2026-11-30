@@ -2341,8 +2341,14 @@ export class PlaywrightExecutor {
     // Playwright dismisses a dialog nobody listens for, without a word: a prompt answered "Cancel" then
     // looked like a page bug. Dismiss it the same way and say so; an agent's own handler takes it instead.
     page.on('dialog', async (dialog) => {
-      if (((page as unknown as { listenerCount?: (event: string) => number }).listenerCount?.('dialog') ?? 2) > 1) return
+      const handlers = ((page as unknown as { listenerCount?: (event: string) => number }).listenerCount?.('dialog') ?? 2) - 1
       const text = dialog.message().replace(/\s+/g, ' ').slice(0, 80)
+      // A handler set in an earlier call stays on the page and answers this dialog too, often first.
+      if (handlers > 1) {
+        this.enqueueWarning(`${handlers} dialog handlers ran for the ${dialog.type()} "${text}": handlers set in earlier calls stay on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`)
+        return
+      }
+      if (handlers > 0) return
       this.enqueueWarning(`A ${dialog.type()} dialog "${text}" opened and was dismissed, as no dialog handler was set. To answer it, call page.once('dialog', (d) => d.accept()) (or d.accept('text') for a prompt) before the action that opens it.`)
       await dialog.dismiss().catch(() => {})
     })
@@ -4807,7 +4813,7 @@ export class PlaywrightExecutor {
           return '\n\n[HINT: The page navigated while this ran. Wait for it to load, then run the step again. Do not reset the session.]'
         }
         // A child frame read by index right after goto: the page had not attached it yet.
-        if (/Cannot read properties of (undefined|null)/.test(message) && /\b(frames|childFrames)\(\)\s*\[/.test(code)) {
+        if (/Cannot read properties of (undefined|null)/.test(message) && /\b(frames|childFrames)\(\)\s*\[|\.frame\(/.test(code)) {
           return "\n\n[HINT: page.frames() lists only the frames attached so far: right after goto a child frame may not be there yet. Use page.frameLocator('iframe') (nested: .frameLocator('iframe') again), which waits for the frame, or wait for the iframe element first.]"
         }
         // A script's own error (a TypeError, a denied file path) is not a connection problem: no reset advice.

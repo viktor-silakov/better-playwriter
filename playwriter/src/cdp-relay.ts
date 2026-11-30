@@ -400,6 +400,13 @@ export async function startPlayWriterCDPRelayServer({
     }
   }
 
+  /**
+   * Sessions each client has been told about. The extension's own attachedToTarget goes to all clients while a
+   * client's setAutoAttach replays the known ones: a frame or worker that attached in between reached that
+   * client twice, and Playwright then answered the first session's calls on a second one ("Assertion error").
+   */
+  const announcedSessions = new WeakMap<object, Set<string>>()
+
   function sendToPlaywright({
     message,
     clientId,
@@ -448,6 +455,24 @@ export async function startPlayWriterCDPRelayServer({
     // arrives after callbacks were cleared. We wrap in try-catch to handle this gracefully.
     const isScreencastFrame = eventMethod === 'Page.screencastFrame'
     const safeSend = (client: relayState.PlaywrightClient) => {
+      const sessionEvent = eventMethod === 'Target.attachedToTarget' || eventMethod === 'Target.detachedFromTarget'
+      const announcedId = sessionEvent ? (message as { params?: { sessionId?: string } }).params?.sessionId : undefined
+      if (announcedId) {
+        let announced = announcedSessions.get(client.ws)
+        if (!announced) announcedSessions.set(client.ws, (announced = new Set()))
+        const parentId = (message as { sessionId?: string }).sessionId
+        if (eventMethod === 'Target.detachedFromTarget') {
+          announced.delete(announcedId)
+        } else if (parentId && !announced.has(parentId)) {
+          // Under a parent this client has not been told about: Playwright drops it, and the replay that
+          // follows the parent is the one it takes. Send it as before, but do not count it.
+        } else if (announced.has(announcedId)) {
+          logger?.log(pc.gray(`[Relay] Skipped a second attachedToTarget for ${announcedId} to client ${client.id}`))
+          return
+        } else {
+          announced.add(announcedId)
+        }
+      }
       // A client that reads slower than Chrome produces frames would grow relay memory without bound.
       // The extension already acknowledged the frame, so dropping it only lowers that client's frame rate.
       const bufferedAmount = (client.ws.raw as { bufferedAmount?: number } | undefined)?.bufferedAmount ?? 0

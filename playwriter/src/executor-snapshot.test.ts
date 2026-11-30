@@ -991,7 +991,12 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       await p.keyboard.type('5678')
       // An input whose old text select-all does not reach, and a modal dialog over the page.
       await p.setContent('<input aria-label="Date" value="30 Nov"><div aria-hidden="true"><button>Behind</button></div><div role="dialog" aria-modal="true" aria-label="Promo"><button>Close</button></div>')
+      await p.evaluate(() => document.querySelector('input').addEventListener('keydown', (event) => { if (event.key === 'a' && (event.ctrlKey || event.metaKey)) event.preventDefault() }))
+      await p.getByLabel('Date').press('Control+a')
       await p.getByLabel('Date').pressSequentially('15 Jan')
+      // An append on purpose: no select-all before it, so no note.
+      await p.getByLabel('Date').press('End')
+      await p.getByLabel('Date').pressSequentially(' 2026')
       const behind = await p.getByRole('button', { name: 'Behind' }).click({ timeout: 8000 }).then(() => 'clicked', (error) => error.message)
       await p.close()
       return JSON.stringify({ code, miss, ms, behind, view })
@@ -1005,6 +1010,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(ms).toBeLessThan(3000)
     expect(result.text).toMatch(/4 keys typed, but the fields took only [123]/)
     expect(result.text).toMatch(/"30 Nov" became "(30 Nov15 Jan|15 Jan30 Nov)"/)
+    expect(result.text).not.toContain('2026"')
     expect(behind).toContain('an open dialog "Promo" hides the rest of the page')
   }, 90000)
 
@@ -1071,6 +1077,16 @@ it('stops early on a read-only field and on a target a modal covers, and names t
   }, 60000)
 
   it('hints at frameLocator when a frame read by index is not there yet', async () => {
+    const byUrl = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<p>No frames yet</p>')
+        await p.frame({ url: /editor/ }).locator('body').click()
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(byUrl.text).toContain("Use page.frameLocator('iframe')")
     const result = await executor.execute(`
       const p = await context.newPage()
       try {
@@ -1081,6 +1097,28 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       }
     `, { timeout: 30000 })
     expect(result.text).toContain("Use page.frameLocator('iframe')")
+  }, 60000)
+
+  it('reports text typed next to an editor frame\'s old text, and dialog handlers left from earlier calls', async () => {
+    await executor.execute(`
+      state.dp = await context.newPage()
+      await state.dp.setContent('<button onclick="document.title = String(prompt(\\'Name?\\'))">Ask</button>')
+      state.dp.on('dialog', (dialog) => dialog.accept('first').catch(() => {}))
+    `, { timeout: 30000 })
+    const result = await executor.execute(`
+      const p = state.dp
+      p.on('dialog', (dialog) => dialog.accept('second').catch(() => {}))
+      await p.getByRole('button', { name: 'Ask' }).click()
+      await p.setContent('<iframe srcdoc="<body contenteditable>Old</body>"></iframe>')
+      const editor = p.frameLocator('iframe').locator('body')
+      await editor.evaluate((body) => body.addEventListener('keydown', (event) => { if (event.key === 'a' && (event.ctrlKey || event.metaKey)) event.preventDefault() }))
+      await editor.click()
+      await p.keyboard.press('Control+a')
+      await p.keyboard.type('New')
+      await p.close()
+    `, { timeout: 30000 })
+    expect(result.text).toContain('2 dialog handlers ran for the prompt "Name?"')
+    expect(result.text).toMatch(/"Old" became "(OldNew|NewOld)"/)
   }, 60000)
 
   it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {

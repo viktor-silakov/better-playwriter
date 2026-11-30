@@ -155,9 +155,22 @@ export function installPageActionNotice(page: Page): void {
             ? scriptActions
                 .exit(() =>
                   owner.evaluate(() => {
-                    const doc = (globalThis as any).document
+                    let doc = (globalThis as any).document
+                    let el = doc.activeElement
+                    // Focus inside a same-origin frame (a rich text editor): read the frame's focused element.
+                    while (el && /^I?FRAME$/.test(el.tagName)) {
+                      let inner = null
+                      try {
+                        inner = el.contentDocument
+                      } catch {}
+                      if (!inner) break
+                      doc = inner
+                      el = doc.activeElement
+                    }
+                    if (el && (el.isContentEditable || doc.designMode === 'on') && !('value' in el)) {
+                      return { at: -2, total: 0, max: 0, field: `EDITABLE|${el.getAttribute('aria-label') || el.id || ''}|${String(el.innerText ?? '').replace(/\n$/, '')}` }
+                    }
                     const fields = [...doc.querySelectorAll('input, textarea')]
-                    const el = doc.activeElement
                     const at = fields.indexOf(el)
                     const total = fields.reduce((sum: number, field: any) => sum + String(field.value ?? '').length, 0)
                     const max = at >= 0 && el.maxLength > 0 ? el.maxLength : 0
@@ -169,7 +182,7 @@ export function installPageActionNotice(page: Page): void {
             : Promise.resolve(null)
         const before = text ? await read() : null
         const result = await original.call(this, text, ...rest)
-        if (before && before.at >= 0 && owner) {
+        if (before && (before.at >= 0 || before.at === -2) && owner) {
           const after = await read()
           if (after && after.at === before.at && before.field && after.field === before.field) {
             await notifyAction(owner, 'typingIgnored', [before.field.split('|')[1] || before.field.split('|')[0]])
@@ -755,6 +768,10 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       }
       const asked = askedControl(String(this))
       const enterStack = method === 'press' && ENTER_KEY.test(String(args[0])) ? (new Error().stack ?? '') : undefined
+      if (method === 'press') {
+        if (SELECT_ALL_KEY.test(String(args[0]))) selectAllPressed.add(this.page().keyboard)
+        else selectAllPressed.delete(this.page().keyboard)
+      }
       // A wait may be for content that comes later while the page holds still, such as a new row: only a
       // control is not on its way then. An action or a read of anything missing from a still page cannot succeed.
       if (!asked && method === 'waitFor') {
@@ -762,14 +779,16 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       }
       const run = () => {
         if ((method === 'pressSequentially' || method === 'type') && typeof args[0] === 'string' && args[0]) {
-          // Typing into a field that keeps its value (a date picker, a masked input): say so.
+          // Typing into a field that keeps its value (a date picker, a masked input): say so. Text next to the old
+          // text counts only after a select-all: an append on purpose (End, then typing) is no slip.
+          const selected = selectAllPressed.delete(this.page().keyboard)
           const read = () => scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
           return read().then((before) =>
             runStopped().then(async (result) => {
               const after = before !== null ? await read() : null
               if (before !== null && after === before) await notifyAction(this.page(), 'typingIgnored', [String(this)])
               // Typed after the old text rather than over it: select-all does not reach some inputs.
-              else if (before && after && after.length === before.length + args[0].length && (after === before + args[0] || after === args[0] + before)) await notifyAction(this.page(), 'typedAppended', [before.slice(0, 40), after.slice(0, 60)])
+              else if (selected && before && after && after.length === before.length + args[0].length && (after === before + args[0] || after === args[0] + before)) await notifyAction(this.page(), 'typedAppended', [before.slice(0, 40), after.slice(0, 60)])
               return result
             }),
           )

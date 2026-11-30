@@ -32,3 +32,6 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - An error from page.frames()[n] right after goto says the frame may not be attached yet and points to frameLocator.
 - A step covered by a dialog after an Enter in the same script sent a form names that Enter's line as the likely cause.
 - A strict-mode error where one match is an option of a native select says so (Playwright counts it as visible while the select is closed) and how to reach each list.
+- The relay no longer tells a client about the same frame or worker session twice (the extension's event and the setAutoAttach replay could both reach it under load); Playwright then answered calls on the wrong session object and threw "Assertion error".
+- Text typed next to the old text is reported only after a select-all, so an append on purpose is quiet; it is also found in a rich text editor inside a frame.
+- Two or more dialog handlers on a page (one left from an earlier call) are reported when a dialog opens; the frame hint also covers page.frame() that returned null.
