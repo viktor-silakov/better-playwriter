@@ -974,6 +974,31 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(miss).toContain("getByRole('button', { name: /BOOST/i }) finds it")
   }, 90000)
 
+  it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<button>Go</button><div id="host"></div><iframe srcdoc="<a href=#>Open it</a><input aria-label=Code>"></iframe>')
+      await p.evaluate(() => {
+        const root = document.querySelector('#host').attachShadow({ mode: 'open' })
+        root.innerHTML = '<div class="track"><div class="bar" style="width: 10%"></div></div>'
+        document.querySelector('button').addEventListener('click', () => { root.querySelector('.bar').style.width = '95%' })
+      })
+      await snapshot({ page: p })
+      await p.getByRole('button', { name: 'Go' }).click()
+      const after = await snapshot({ page: p })
+      const frame = p.frames()[1]
+      const started = Date.now()
+      const miss = await frame.getByRole('button').click({ timeout: 15000 }).then(() => 'clicked', (error) => error.message)
+      const ms = Date.now() - started
+      await p.close()
+      return JSON.stringify({ after, miss, ms })
+    `, { timeout: 60000 })
+    const { after, miss, ms } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(after).toMatch(/div#host shadow > div\.bar style "width: 10%;?" → "width: 95%;?"/)
+    expect(miss).toContain('This frame has link "Open it", textbox "Code"')
+    expect(ms).toBeLessThan(12000)
+  }, 90000)
+
   it('names visible iframes that a page snapshot does not include', async () => {
     const server = await createSimpleServer({
       routes: {

@@ -354,6 +354,22 @@ async function look(locator: Locator, role: string | undefined, wantNames: boole
   })
 }
 
+const PRESENT_ROLES = ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'tab', 'menuitem', 'option']
+
+/** The named controls of the locator's frame, for an error whose role guess found nothing: a link taken for a button. */
+async function presentControls(locator: Locator): Promise<string> {
+  const frame = lookupFrame(locator)
+  const found: string[] = []
+  for (const role of PRESENT_ROLES) {
+    if (found.length >= 10) break
+    const names = await roleNames(locator, role).catch(() => [] as string[])
+    found.push(...names.slice(0, 10 - found.length).map((name) => `${role} "${name}"`))
+  }
+  if (!found.length) return ''
+  const where = frame === frame.page().mainFrame() ? 'The page' : 'This frame'
+  return `${where} has ${found.join(', ')}. `
+}
+
 function listNames(role: string, names: string[], asked: string): string {
   const words = asked.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []
   const close = (name: string) => words.some((word) => name.toLowerCase().includes(word))
@@ -516,6 +532,8 @@ function stopEarly(
   const stop = async (reason: string, seenNames: string[]) => {
     const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
     const elsewhere = await scriptActions.exit(() => otherWaysToFind(locator, asked)).catch(() => '')
+    // Nothing of the guessed role: name what is there instead.
+    const present = !elsewhere && (!asked || names.length === 0) ? await scriptActions.exit(() => presentControls(locator)).catch(() => '') : ''
     // A field that getByRole cannot see (an editable div) is often found by its label.
     const byLabel = asked
       ? await scriptActions
@@ -533,11 +551,11 @@ function stopEarly(
     const seconds = Math.round((Date.now() - started) / 1000)
     if (!asked) {
       return new Error(
-        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} ${elsewhere}${READ_METHODS.has(method) ? 'For content the page draws later (a result after a timer), wait for it first with locator.waitFor({ timeout }): that wait is not cut short. ' : ''}Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
+        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} ${elsewhere}${present}${READ_METHODS.has(method) ? 'For content the page draws later (a result after a timer), wait for it first with locator.waitFor({ timeout }): that wait is not cut short. ' : ''}Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
       )
     }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${elsewhere}${listNames(asked.role, names, asked.name)} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${elsewhere}${names.length ? listNames(asked.role, names, asked.name) : present} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
     )
   }
   const watch = (async () => {

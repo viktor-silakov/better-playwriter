@@ -18,3 +18,5 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - A control inside a closed shadow root, which Playwright's locators cannot reach, is marked `[use ref]` in snapshots.
 - dragTo between list items that are not on one screen works: it scrolls both into view, and when they are too far apart for one screen it drops an HTML5 draggable with the page's drag events and says so.
 - A name shown in capitals by CSS text-transform: an early stop says to match it without case; the names it lists are the real ones. Typing into a code input that moves focus to the next box is no longer reported as ignored.
+- A snapshot that finds no change in the accessibility tree names inline styles that changed since the last one (a bar or slider drawn with CSS, open shadow roots included).
+- A role guess that finds nothing at all (a link taken for a button) lists the named controls of that frame or page.

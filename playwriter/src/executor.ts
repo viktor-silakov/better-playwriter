@@ -997,6 +997,44 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
     .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
 }
 
+/**
+ * Inline styles of the page's elements, open shadow roots included, keyed by a short path. Runs in the page.
+ * Progress bars and sliders drawn with CSS keep their state there and nowhere in the accessibility tree.
+ */
+function readInlineStyles(): Record<string, string> {
+  const out: Record<string, string> = {}
+  const seen = new Map<string, number>()
+  let left = 400
+  const name = (el: any) => {
+    const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : ''
+    return el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls)
+  }
+  const walk = (root: any, prefix: string) => {
+    for (const el of root.querySelectorAll('[style]')) {
+      if (left-- <= 0) return
+      const base = prefix + name(el)
+      const n = seen.get(base) ?? 0
+      seen.set(base, n + 1)
+      out[n ? `${base}[${n}]` : base] = String(el.getAttribute('style')).trim().slice(0, 120)
+    }
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot && left > 0) walk(host.shadowRoot, `${prefix}${name(host)} shadow > `)
+    }
+  }
+  walk((globalThis as any).document, '')
+  return out
+}
+
+/** Up to three elements whose inline style differs between two readings, as 'key: "old" → "new"'. */
+function describeStyleChanges(before: Record<string, string>, after: Record<string, string>): string {
+  const changed = Object.keys(after).filter((key) => key in before && before[key] !== after[key])
+  if (!changed.length || changed.length > 20) return ''
+  return changed
+    .slice(0, 3)
+    .map((key) => `${key} style "${before[key]}" → "${after[key]}"`)
+    .join('; ')
+}
+
 type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string }
 
 /** What an action can change that the agent would check next: the address, dialogs, status lines, focus. */
@@ -1629,6 +1667,8 @@ export class PlaywrightExecutor {
   private lastLoadAt: WeakMap<Page, number> = new WeakMap()
   /** Snapshot cache keys whose last view was cut to maxChars, per page. */
   private cutSnapshotKeys: WeakMap<Page, Map<string, number>> = new WeakMap()
+  /** Inline styles at the last snapshot of each page: a bar or a slider drawn with CSS changes nothing else. */
+  private snapshotStyles: WeakMap<Page, Record<string, string>> = new WeakMap()
   /** When the main frame last requested a new document: an in-app address change requests none. */
   private lastDocumentAt: WeakMap<Page, number> = new WeakMap()
   /** When agent code last acted on or evaluated in a page, and last changed it. */
@@ -3460,6 +3500,10 @@ export class PlaywrightExecutor {
           }
         }
 
+        const stylesBefore = this.snapshotStyles.get(resolvedPage)
+        const stylesNow = shouldCacheSnapshot && !search && !locator ? await resolvedPage.evaluate(readInlineStyles).catch(() => undefined) : undefined
+        if (stylesNow) this.snapshotStyles.set(resolvedPage, stylesNow)
+
         // Diff defaults off when search is provided, but agent can explicitly enable both
         if (showDiffSinceLastCall && previousSnapshot && shouldCacheSnapshot) {
           const diffResult = createSmartDiff({
@@ -3471,8 +3515,11 @@ export class PlaywrightExecutor {
             return withPageUrl(snapshotStr, { condense: true })
           }
           if (diffResult.type === 'no-change') {
+            const restyled = stylesBefore && stylesNow ? describeStyleChanges(stylesBefore, stylesNow) : ''
             return withPageUrl(
-              'No changes since last snapshot. Use showDiffSinceLastCall: false to see full content.',
+              restyled
+                ? `No changes in the accessibility tree since last snapshot, but inline styles changed (a bar, slider or animation drawn with CSS): ${restyled}. Read such state with evaluate.`
+                : 'No changes since last snapshot. Use showDiffSinceLastCall: false to see full content.',
             )
           }
           return withPageUrl(search ? searchSnapshot({ snapshot: diffResult.content, search }) : diffResult.content)
