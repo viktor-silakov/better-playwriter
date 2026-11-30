@@ -134,24 +134,35 @@ export function installPageActionNotice(page: Page): void {
       if (typeof original !== 'function') continue
       keyboardProto[method] = async function (this: any, text: string, ...rest: any[]) {
         const owner = this._page as Page | undefined
-        // The same field before and after: a code input moves focus to its next box after each key.
-        const read = (mark: boolean) =>
+        // The focused field (by its place among the fields, no mark left on the page) and how much text all
+        // fields hold: a code input moves focus to its next box after each key, and drops keys typed too fast.
+        const read = () =>
           owner
-            ? scriptActions.exit(() =>
-                owner.evaluate((first: boolean) => {
-                  const w = globalThis as any
-                  const el = w.document.activeElement
-                  if (first) w.__betterPlaywriterTyped = el
-                  else if (el !== w.__betterPlaywriterTyped) return null
-                  return el && 'value' in el && !el.readOnly ? `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` : null
-                }, mark),
-              ).catch(() => null)
+            ? scriptActions
+                .exit(() =>
+                  owner.evaluate(() => {
+                    const doc = (globalThis as any).document
+                    const fields = [...doc.querySelectorAll('input, textarea')]
+                    const el = doc.activeElement
+                    const at = fields.indexOf(el)
+                    const total = fields.reduce((sum: number, field: any) => sum + String(field.value ?? '').length, 0)
+                    const max = at >= 0 && el.maxLength > 0 ? el.maxLength : 0
+                    if (at < 0 || el.readOnly) return { at, total, max, field: '' }
+                    return { at, total, max, field: `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` }
+                  }),
+                )
+                .catch(() => null)
             : Promise.resolve(null)
-        const before = text ? await read(true) : null
+        const before = text ? await read() : null
         const result = await original.call(this, text, ...rest)
-        if (before !== null && owner) {
-          const after = await read(false)
-          if (after === before) await notifyAction(owner, 'typingIgnored', [before.split('|')[1] || before.split('|')[0]])
+        if (before && before.at >= 0 && owner) {
+          const after = await read()
+          if (after && after.at === before.at && before.field && after.field === before.field) {
+            await notifyAction(owner, 'typingIgnored', [before.field.split('|')[1] || before.field.split('|')[0]])
+          } else if (after && (after.at !== before.at || (before.max > 0 && before.max < text.length)) && !/[\n\t]/.test(text)) {
+            const took = after.total - before.total
+            if (took > 0 && took < text.length) await notifyAction(owner, 'typingLost', [String(text.length), String(took)])
+          }
         }
         return result
       }
@@ -636,7 +647,7 @@ function stopEarly(
         if (asked?.literal && looks++ < 3) {
           const elsewhere = await scriptActions.exit(() => otherWaysToFind(locator, asked)).catch(() => '')
           if (settled) break
-          if (/^The page has /.test(elsewhere) && !/ but it is hidden/.test(elsewhere)) {
+          if ((/^The page has /.test(elsewhere) && !/ but it is hidden/.test(elsewhere)) || /letter case than shown/.test(elsewhere)) {
             const error = await stop('', seen.names)
             if (!error) break
             throw error

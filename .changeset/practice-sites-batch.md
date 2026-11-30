@@ -20,3 +20,4 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - A name shown in capitals by CSS text-transform: an early stop says to match it without case; the names it lists are the real ones. Typing into a code input that moves focus to the next box is no longer reported as ignored.
 - A snapshot that finds no change in the accessibility tree names inline styles that changed since the last one (a bar or slider drawn with CSS, open shadow roots included).
 - A role guess that finds nothing at all (a link taken for a button) lists the named controls of that frame or page.
+- keyboard.type into code boxes that take one character each says when keys were lost and suggests typing one key at a time; the check leaves no mark on the page. A name in other letter case than CSS shows stops at once with the case-free pattern, without a hint about another role.

@@ -1694,6 +1694,10 @@ export class PlaywrightExecutor {
       this.enqueueWarning(`keyboard typing into the focused field (${String(args?.[0]).slice(0, 60)}) left its value unchanged: the field ignores typed keys (often a date picker or a masked input). Try locator.fill(), or pick the value in the widget's popup.`)
       return
     }
+    if (method === 'typingLost') {
+      this.enqueueWarning(`keyboard.type: ${args?.[0]} keys typed, but the fields took only ${args?.[1]}: the field holds fewer characters, or focus moves to the next box by itself and keys typed faster than it moves were lost. Type one key at a time, e.g. keyboard.type(text, { delay: 150 }), or fill each field.`)
+      return
+    }
     if (method === 'dragByEvents') {
       this.enqueueWarning('dragTo: the source and the target do not fit on one screen, so the drop was done with the page\'s drag events (dragstart, dragover, drop). Check that the page shows the result.')
       return
@@ -2296,6 +2300,10 @@ export class PlaywrightExecutor {
    * line it meant, or the names this role does have. Saves the snapshot call that would come next.
    */
   private describeSnapshotRole(message: string): string {
+    // The snapshot shows the text as CSS draws it: the early stop already said to match without case.
+    if (/letter case than shown/.test(message)) {
+      return ''
+    }
     const call = [...message.matchAll(/getByRole\('([a-z]+)'(?:, \{ name: (?:'((?:[^'\\]|\\.)*)'|\/((?:[^/\\]|\\.)+)\/([a-z]*)))?/g)].at(-1)
     if (!call) {
       return ''
