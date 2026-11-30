@@ -25,3 +25,5 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - A control hidden by an open modal dialog: the early stop names the dialog and says to close it. Text typed next to a field's old text instead of over it, and keys a field drops, are reported.
 - dragTo with an overlay over either end stops at once and says how to remove it, instead of waiting out its timeout. An overlay added straight to the page body is no longer taken for a part of the target's own control.
 - Snapshots show a name that CSS draws in capitals (text-transform) as it is in the page ("Boost", not "BOOST"), the name getByRole matches.
+- Enter that sends a form is reported with its script line and field ("Enter (line 7) in field "First Name" submitted its form"), so a result dialog that covers the next click has a known cause; the check leaves no global on the page.
+- keyboard.type after Control+a that lands next to the old text is reported, with the macOS reason: there Control+a moves to the line start, select all is ControlOrMeta+a.

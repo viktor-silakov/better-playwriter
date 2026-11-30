@@ -770,6 +770,30 @@ export async function describeDraggables(page: Page): Promise<string> {
   return `[${found.count} draggable element${found.count > 1 ? 's' : ''} without a role ${found.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${found.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target), and if that changes nothing, with page.mouse.down() and mouse.move(x, y, { steps: 10 }) to the target, then mouse.up().]`
 }
 
+/**
+ * Watches for a form the page sends, and names the focused field. Returned as a handle, never stored on the page:
+ * stop() removes the listener, and it goes by itself after 30 s if the key press failed and nobody read it.
+ */
+function watchSubmits(): { count: number; form: string; field: string; stop: () => void } {
+  const doc = (globalThis as any).document
+  const el = doc.activeElement
+  const name = el && el !== doc.body ? el.labels?.[0]?.textContent || el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '' : ''
+  const state = { count: 0, form: '', field: String(name).replace(/\s+/g, ' ').trim().slice(0, 60), stop: () => {} }
+  const onSubmit = (event: any) => {
+    const form = event.target
+    state.count += 1
+    const label = form.getAttribute?.('aria-label') || form.getAttribute?.('name')
+    state.form = form.id ? `form#${form.id}` : label ? `form "${String(label).slice(0, 40)}"` : ''
+  }
+  doc.addEventListener('submit', onSubmit, true)
+  const timer = setTimeout(() => state.stop(), 30_000)
+  state.stop = () => {
+    clearTimeout(timer)
+    doc.removeEventListener('submit', onSubmit, true)
+  }
+  return state
+}
+
 /** Role and name of a frame's visible controls, as getByRole would see them; [] when it has more than eight. Runs in the frame. */
 function frameControls(): string[] {
   const doc = (globalThis as any).document
@@ -1721,12 +1745,27 @@ export class PlaywrightExecutor {
   private fixedWaitHintShown = false
 
   private onAgentAction = async (page: Page, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> => {
+    if (method === 'enterKey') {
+      // The watch lives only behind a handle: no page global, and its listener goes when it is read.
+      const target = (args?.[1] as Frame | undefined) ?? page.mainFrame()
+      const watch = await scriptActions.exit(() => target.evaluateHandle(watchSubmits)).catch(() => null)
+      if (!watch) return
+      const line = String(args?.[0] ?? '')
+      return async () => {
+        const seen = await scriptActions
+          .exit(() => watch.evaluate((state) => (state.stop(), { count: state.count, form: state.form, field: state.field })))
+          .catch(() => null)
+        watch.dispose().catch(() => {})
+        if (!seen?.count) return
+        this.enqueueWarning(`Enter${line ? ` (line ${line})` : ''} in ${seen.field ? `field "${seen.field}"` : 'the focused element'} submitted its form${seen.form ? ` (${seen.form})` : ''}. If it was meant to pick an option or confirm a value, click the option or press Tab instead.`)
+      }
+    }
     if (method === 'typingIgnored') {
       this.enqueueWarning(`keyboard typing into the focused field (${String(args?.[0]).slice(0, 60)}) left its value unchanged: the field ignores typed keys (often a date picker or a masked input). Try locator.fill(), or pick the value in the widget's popup.`)
       return
     }
     if (method === 'typedAppended') {
-      this.enqueueWarning(`The typed text went next to the field's old text ("${args?.[0]}" became "${args?.[1]}"): select-all did not reach this input. Clear it first with locator.fill(''), or use fill() with the whole value.`)
+      this.enqueueWarning(`The typed text went next to the field's old text ("${args?.[0]}" became "${args?.[1]}"): select-all did not reach this input (on macOS Control+a moves to the line start: use ControlOrMeta+a). Clear it first with locator.fill(''), or use fill() with the whole value.`)
       return
     }
     if (method === 'typingLost') {

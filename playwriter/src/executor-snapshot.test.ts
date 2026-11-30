@@ -1003,6 +1003,37 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(behind).toContain('an open dialog "Promo" hides the rest of the page')
   }, 90000)
 
+  it('says which Enter sent a form, and leaves no mark on the page', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<form id="signup"><label>Topic <input name="topic"></label><label>Tag <input id="tag"></label><button>Send</button></form>')
+      await p.evaluate(() => {
+        document.querySelector('form').addEventListener('submit', (event) => event.preventDefault())
+        document.querySelector('#tag').addEventListener('keydown', (event) => { if (event.key === 'Enter') event.preventDefault() })
+      })
+      await p.getByLabel('Tag').fill('x')
+      await p.keyboard.press('Enter')
+      await p.getByLabel('Topic').fill('Maths')
+      await p.keyboard.press('Enter')
+      await p.getByLabel('Topic').press('Enter')
+      // A select-all the field does not take: the typed text lands next to the old one.
+      await p.evaluate(() => document.querySelector('#tag').addEventListener('keydown', (event) => { if (event.key === 'a' && (event.ctrlKey || event.metaKey)) event.preventDefault() }))
+      await p.getByLabel('Tag').fill('Old')
+      await p.keyboard.press('Control+a')
+      await p.keyboard.type('New')
+      const own = await p.evaluate(() => Object.keys(window).filter((key) => /betterPlaywriter/i.test(key)))
+      await p.close()
+      return JSON.stringify(own)
+    `, { timeout: 60000 })
+    expect(result.text).toMatch(/Enter \(line 11\) in field "Topic" submitted its form \(form#signup\)/)
+    expect(result.text).toMatch(/Enter \(line 12\) in field "Topic" submitted its form/)
+    expect(result.text).not.toContain('field "Tag"')
+    expect(result.text).toContain('"Old" became "OldNew"')
+    expect(result.text).toContain('use ControlOrMeta+a')
+    // The watch is a handle, not a page global.
+    expect(result.text).not.toContain('__betterPlaywriterSubmits')
+  }, 90000)
+
   it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

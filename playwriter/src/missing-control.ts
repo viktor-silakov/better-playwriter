@@ -5,6 +5,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Locator, Page } from '@xmorse/playwright-core'
+import { SANDBOX_FILENAME } from './process-guard.js'
 
 /** The abort signal of the script that runs now: a stopped call is aborted with it combined. */
 export const scriptSignal = new AsyncLocalStorage<AbortSignal>()
@@ -17,6 +18,18 @@ export const ACTION_METHODS = new Set(['click', 'dblclick', 'fill', 'press', 'pr
 const NOTICED_LOCATOR_METHODS = ['evaluate', 'evaluateAll', 'evaluateHandle', 'dispatchEvent', 'tap', 'setInputFiles', 'clear']
 const PAGE_NOTICED_METHODS = ['evaluate', 'evaluateHandle', 'click', 'dblclick', 'fill', 'press', 'type', 'check', 'uncheck', 'selectOption', 'dispatchEvent', 'tap', 'setInputFiles', 'waitForTimeout', 'goto']
 const PAGE_PATCHED = Symbol.for('better-playwriter.pageActionNotice')
+const ENTER_PATCHED = Symbol.for('better-playwriter.enterNotice')
+/** Keyboards whose last press was a select-all shortcut, so the next typing is meant to replace the field's text. */
+const selectAllPressed = new WeakSet<object>()
+const SELECT_ALL_KEY = /^(Control|Meta|ControlOrMeta)\+a$/i
+
+/** A press of Enter, alone or with modifiers: in a field it can send the field's form. */
+const ENTER_KEY = /(^|\+)(Numpad)?Enter$/
+
+/** The line of agent code that made a call, from a stack taken when the call started. */
+function agentLine(stack: string | undefined): string {
+  return stack?.match(new RegExp(SANDBOX_FILENAME.replace(/\./g, '\\.') + ':(\\d+):'))?.[1] ?? ''
+}
 
 /** Tells the running script's hook; what the hook returns runs after the call, such as a note on a wait. */
 export async function notifyAction(page: Page | null | undefined, method: string, args?: unknown[], frame?: unknown): Promise<void | (() => Promise<void>)> {
@@ -134,6 +147,7 @@ export function installPageActionNotice(page: Page): void {
       if (typeof original !== 'function') continue
       keyboardProto[method] = async function (this: any, text: string, ...rest: any[]) {
         const owner = this._page as Page | undefined
+        const selected = selectAllPressed.delete(this)
         // The focused field (by its place among the fields, no mark left on the page) and how much text all
         // fields hold: a code input moves focus to its next box after each key, and drops keys typed too fast.
         const read = () =>
@@ -159,6 +173,11 @@ export function installPageActionNotice(page: Page): void {
           const after = await read()
           if (after && after.at === before.at && before.field && after.field === before.field) {
             await notifyAction(owner, 'typingIgnored', [before.field.split('|')[1] || before.field.split('|')[0]])
+          } else if (selected && after && after.at === before.at && before.field) {
+            // Typed next to the old text after a select-all: Control+a moves to the line start on macOS.
+            const old = before.field.split('|').slice(2).join('|')
+            const now = after.field.split('|').slice(2).join('|')
+            if (old && (now === old + text || now === text + old)) await notifyAction(owner, 'typedAppended', [old.slice(0, 40), now.slice(0, 60)])
           } else if (after && !/[\n\t]/.test(text)) {
             // Fewer characters than keys, and the text is not in the field: keys were dropped (a code box that
             // moves focus, a field that takes one character), not typed over a selection.
@@ -169,6 +188,21 @@ export function installPageActionNotice(page: Page): void {
         }
         return result
       }
+    }
+  }
+  // Enter in a field sends its form when no popup takes the key: a dialog opened later covered the next click,
+  // and nothing said which step had sent the form.
+  const originalPress = keyboardProto?.press
+  if (keyboardProto && typeof originalPress === 'function' && !keyboardProto[ENTER_PATCHED]) {
+    keyboardProto[ENTER_PATCHED] = true
+    keyboardProto.press = async function (this: any, key: string, ...rest: any[]) {
+      const owner = this._page as Page | undefined
+      if (typeof key === 'string' && SELECT_ALL_KEY.test(key)) selectAllPressed.add(this)
+      else selectAllPressed.delete(this)
+      if (!owner || typeof key !== 'string' || !ENTER_KEY.test(key)) return originalPress.call(this, key, ...rest)
+      const line = agentLine(new Error().stack)
+      const after = await notifyAction(owner, 'enterKey', [line])
+      return afterSuccess(originalPress.call(this, key, ...rest), after)
     }
   }
   // Raw mouse moves and presses: a drag done by hand can leave Chrome in a drag that blocks later input.
@@ -720,6 +754,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         return original.apply(this, args)
       }
       const asked = askedControl(String(this))
+      const enterStack = method === 'press' && ENTER_KEY.test(String(args[0])) ? (new Error().stack ?? '') : undefined
       // A wait may be for content that comes later while the page holds still, such as a new row: only a
       // control is not on its way then. An action or a read of anything missing from a still page cannot succeed.
       if (!asked && method === 'waitFor') {
@@ -738,6 +773,9 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
               return result
             }),
           )
+        }
+        if (enterStack !== undefined) {
+          return notifyAction(this.page(), 'enterKey', [agentLine(enterStack), lookupFrame(this)]).then((after) => afterSuccess(runStopped(), after))
         }
         if (method === 'fill' && typeof args[0] === 'string' && args[0]) {
           return runStopped().then(async (result) => {
