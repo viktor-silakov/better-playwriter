@@ -754,6 +754,34 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
 }
 
 /** Reads of an element's content: what they wait for may be a result the page draws later. */
+/** Text inside the open shadow roots under an element (style and script left out), one string per root. */
+function shadowTexts(element: any, max: number): string[] {
+  const found: string[] = []
+  const visit = (root: any) => {
+    for (const node of root.querySelectorAll('*')) {
+      if (found.length >= max) return
+      const shadow = node.shadowRoot
+      if (!shadow) continue
+      const walker = shadow.ownerDocument.createTreeWalker(shadow, 4)
+      const parts: string[] = []
+      for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+        const parent = text.parentElement
+        if (parent && /^(STYLE|SCRIPT|TEMPLATE)$/.test(parent.tagName)) continue
+        // A nested root is read on its own visit.
+        if (text.getRootNode() !== shadow) continue
+        const part = String(text.textContent).trim()
+        if (part) parts.push(part)
+      }
+      const joined = parts.join(' ').replace(/\s+/g, ' ').trim()
+      if (joined) found.push(`${node.tagName.toLowerCase()}: ${joined.slice(0, 80)}`)
+      visit(shadow)
+    }
+  }
+  if (element.shadowRoot) visit({ querySelectorAll: () => [element] })
+  visit(element)
+  return found
+}
+
 const READ_METHODS = new Set(['textContent', 'innerText', 'innerHTML', 'getAttribute', 'inputValue'])
 /** A read this soon after an action on its page waits for the page to stop changing, at most READ_SETTLE_MAX_MS. */
 const READ_SETTLE_AFTER_ACTION_MS = 1500
@@ -1086,8 +1114,15 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
           // page stop changing first, 1 s at most. Its value is kept for the error note if a later step fails.
           const sinceAction = Date.now() - (lastPageAction.get(this.page()) ?? 0)
           const settle = sinceAction < READ_SETTLE_AFTER_ACTION_MS ? scriptActions.exit(() => this.page().evaluate(waitForQuietDom, READ_SETTLE_MAX_MS)).catch(() => {}) : Promise.resolve()
-          return settle.then(() => runStopped()).then((value) => {
+          return settle.then(() => runStopped()).then(async (value) => {
             notifyAction(this.page(), 'readValue', [String(this), method, value]).catch(() => {})
+            // innerText and textContent leave out text inside shadow roots: a greeting or a counter drawn in one
+            // looked missing, and agents spent a call finding it.
+            if ((method === 'innerText' || method === 'textContent') && typeof value === 'string') {
+              const hidden = await scriptActions.exit(() => this.first().evaluate(shadowTexts, 4)).catch(() => [] as string[])
+              const missing = hidden.filter((text) => !value.includes(text))
+              if (missing.length) await notifyAction(this.page(), 'shadowText', [String(this), method, missing]).catch(() => {})
+            }
             return value
           })
         }

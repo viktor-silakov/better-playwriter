@@ -2044,6 +2044,11 @@ export class PlaywrightExecutor {
       }
       return
     }
+    if (method === 'shadowText') {
+      const texts = (args?.[2] as string[]) ?? []
+      this.enqueueWarning(`${String(args?.[0]).slice(0, 100)}.${args?.[1]}() leaves out text inside shadow roots: ${texts.map((text) => JSON.stringify(text)).join(', ')}. Locators reach into open shadow roots: read the host's own element, e.g. page.locator('<host> p').innerText(), or snapshot({ page, search }).`)
+      return
+    }
     if (method === 'emptyRead') {
       this.enqueueWarning(`${String(args?.[0]).slice(0, 120)} matched no elements, so ${args?.[1]}() returned []. Check the selector against a snapshot, or wait for the elements first.`)
       return

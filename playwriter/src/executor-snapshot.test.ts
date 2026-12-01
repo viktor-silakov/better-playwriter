@@ -1211,6 +1211,27 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text.match(/link @e\d+ \(no name, href "#home", class "icon-button"\)/g)).toHaveLength(4)
   }, 60000)
 
+  it('says what text inside shadow roots an innerText read left out', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage(); state.sh = p
+      await p.setContent('<main><h1>Demo</h1><greet-card></greet-card><p>Plain text</p></main>')
+      await p.evaluate(() => {
+        const host = document.querySelector('greet-card')
+        const root = host.attachShadow({ mode: 'open' })
+        root.innerHTML = '<style>p { color: red }</style><p>Hello, Alex Tester!</p><count-box></count-box>'
+        root.querySelector('count-box').attachShadow({ mode: 'open' }).innerHTML = '<span>Count: 3</span>'
+      })
+      const text = await p.locator('main').innerText()
+      const plain = await p.locator('h1').innerText()
+      return text.includes('Hello') ? 'included' : 'left out'
+    `, { timeout: 30000 })
+    await executor.execute(`await state.sh.close()`, { timeout: 30000 })
+    expect(result.text).toContain('left out')
+    expect(result.text).toContain('leaves out text inside shadow roots: "greet-card: Hello, Alex Tester!", "count-box: Count: 3"')
+    expect(result.text).not.toContain('color: red')
+    expect(result.text.match(/leaves out text inside shadow roots/g)).toHaveLength(1)
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
