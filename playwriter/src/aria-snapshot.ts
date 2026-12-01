@@ -526,6 +526,8 @@ function buildTextLine(text: string, indent: number): SnapshotLine {
 export function buildSnapshotLines(nodes: SnapshotNode[], indent = 0): SnapshotLine[] {
   return nodes.flatMap((node) => {
     const nodeIndent = indent + (node.indentOffset ?? 0)
+    // An empty text node (a spacer, an icon font glyph) says nothing and made long pages longer.
+    if (node.role === 'text' && !node.name.trim() && !node.children.length) return []
     const line =
       node.role === 'text'
         ? buildTextLine(node.name, nodeIndent)

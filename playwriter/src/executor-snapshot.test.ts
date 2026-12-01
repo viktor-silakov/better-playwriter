@@ -949,7 +949,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const missStarted = Date.now()
       const missing = await p.locator('li').nth(1).dragTo(p.locator('li[data-slot]'), { timeout: 15000 }).then(() => 'dragged', (error) => error.message)
       const missingMs = Date.now() - missStarted
-      await p.evaluate(() => { const cover = document.createElement('div'); cover.id = 'cover'; cover.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.3)'; document.body.append(cover) })
+      await p.evaluate(() => { const wrap = document.createElement('div'); wrap.id = 'wrap'; const cover = document.createElement('div'); cover.id = 'cover'; cover.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.3)'; wrap.append(cover); document.body.append(wrap) })
       const started = Date.now()
       const blocked = await p.locator('li').nth(1).dragTo(p.locator('li').nth(2)).then(() => 'dragged', (error) => error.message)
       const blockedMs = Date.now() - started
@@ -959,7 +959,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain("the drop was done with the page's drag events")
     const parsed = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect({ near: parsed.near, far: parsed.far }).toEqual({ near: 'Item 4,Item 9,Item 5', far: 'Item 13' })
-    expect(parsed.blocked).toMatch(/locator\.dragTo: its source is covered by div; if it has no close control, remove it: .*#cover/)
+    expect(parsed.blocked).toMatch(/locator\.dragTo: its source is covered by div; if it has no close control, remove it: .*#wrap/)
     expect(parsed.blockedMs).toBeLessThan(5000)
     expect(parsed.missing).toContain("locator.dragTo: Nothing matches locator('li[data-slot]')")
     expect(parsed.missingMs).toBeLessThan(9000)
@@ -1077,6 +1077,19 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     const sorted = await executor.execute(`await state.sp.getByRole('button', { name: 'Sort' }).click()`, { timeout: 30000 })
     await executor.execute(`await state.sp.close()`, { timeout: 30000 })
     expect(sorted.text).not.toContain('nothing on the page changed')
+  }, 60000)
+
+  it('says what a rejected step shows when a wait for the next address times out', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      state.rp = p
+      await p.setContent('<form onsubmit="event.preventDefault(); const f = document.getElementById(\\'phone\\'); f.setAttribute(\\'aria-invalid\\', \\'true\\'); document.getElementById(\\'phone-error\\').textContent = \\'Phone number is required\\'"><label for="phone">Phone</label><input id="phone"><span id="phone-error" class="error"></span><button>Next</button></form>')
+      await p.getByRole('button', { name: 'Next' }).click()
+      await p.waitForURL(/step=review/, { timeout: 2000 })
+    `, { timeout: 30000 })
+    await executor.execute(`await state.rp.close()`, { timeout: 30000 })
+    expect(result.text).toContain('invalid field "Phone"')
+    expect(result.text).toContain('error "Phone number is required"')
   }, 60000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
@@ -1238,6 +1251,14 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text.match(/dialog handlers answered/g)).toHaveLength(1)
     expect(result.text).toContain('Two dialog handlers answered the prompt "Name?"')
     expect(result.text).toContain('title third')
+    const answered = await executor.execute(`
+      state.ap = await context.newPage()
+      await state.ap.setContent('<button onclick="document.title = String(confirm(\\'Sure?\\'))">Ask</button>')
+      state.ap.once('dialog', (dialog) => dialog.accept())
+      await state.ap.getByRole('button', { name: 'Ask' }).click()
+    `, { timeout: 30000 })
+    await executor.execute(`await state.ap.close()`, { timeout: 30000 })
+    expect(answered.text).toContain('confirm "Sure?" accepted')
     expect(result.text).toMatch(/"Old" became "(OldNew|NewOld)"/)
   }, 60000)
 

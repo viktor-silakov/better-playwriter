@@ -624,6 +624,8 @@ const SMALL_PAGE_TEXT_LINES = 15
 const SMALL_PAGE_CONTROLS = 40
 /** How long a snapshot waits for a busy mark (aria-busy, a progress bar without a value) to go. */
 const SNAPSHOT_BUSY_WAIT_MS = 6000
+/** A snapshot this soon after a click waits as long, while a request the page sent is still out. */
+const SNAPSHOT_AFTER_CLICK_MS = 3000
 
 /**
  * Bars drawn with CSS: an empty element whose inline width or height is a percent (a progress fill, a meter).
@@ -1815,8 +1817,8 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
 
 /** Answers to each watched dialog; a waitForEvent('dialog') listens without answering, so listeners alone overcount. */
 const DIALOG_ANSWERS_PATCHED = Symbol('dialogAnswersPatched')
-const dialogAnswers = new WeakMap<object, { count: number; onSecond: () => void }>()
-function watchDialogAnswers(dialog: object, onSecond: () => void): void {
+const dialogAnswers = new WeakMap<object, { count: number; onSecond?: () => void; onFirst?: (method: string, value: unknown) => void }>()
+function watchDialogAnswers(dialog: object, onSecond?: () => void, onFirst?: (method: string, value: unknown) => void): void {
   const proto = Object.getPrototypeOf(dialog)
   if (proto && !proto[DIALOG_ANSWERS_PATCHED]) {
     proto[DIALOG_ANSWERS_PATCHED] = true
@@ -1825,12 +1827,16 @@ function watchDialogAnswers(dialog: object, onSecond: () => void): void {
       if (typeof original !== 'function') continue
       proto[method] = function (this: object, ...args: unknown[]) {
         const watch = dialogAnswers.get(this)
-        if (watch && ++watch.count === 2) watch.onSecond()
+        if (watch) {
+          watch.count++
+          if (watch.count === 1) watch.onFirst?.(method, args[0])
+          if (watch.count === 2) watch.onSecond?.()
+        }
         return original.apply(this, args)
       }
     }
   }
-  dialogAnswers.set(dialog, { count: 0, onSecond })
+  dialogAnswers.set(dialog, { count: 0, onSecond, onFirst })
 }
 
 export class PlaywrightExecutor {
@@ -1877,6 +1883,8 @@ export class PlaywrightExecutor {
   private lastClickAt = new WeakMap<Page, number>()
   /** Pages this execute clicked in: a click that changed nothing is worth a line. */
   private clickedPages: Set<Page> | null = null
+  /** Dialogs the agent's own handler answered in this execute, per page, as "confirm \"…\" accepted". */
+  private answeredDialogs: Map<Page, string[]> | null = null
 
   private fixedWaitHintShown = false
 
@@ -2027,6 +2035,7 @@ export class PlaywrightExecutor {
         continue
       }
       const parts = describeStateChange(before, after)
+      parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
       const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
       if (bars) parts.push(bars)
       // A submit or a button that did nothing at all: agents read on as if it had worked.
@@ -2038,6 +2047,14 @@ export class PlaywrightExecutor {
       }
     }
     return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+  }
+
+  /** Invalid fields and error texts on the pages this call acted on, as " It shows …: the step was likely rejected." */
+  private async describeRejectedStep(): Promise<string> {
+    const pages = [...(this.actionStates?.keys() ?? [])].filter((page) => !page.isClosed()).slice(0, 3)
+    const states = await Promise.all(pages.map((page) => capturePageActionState(page).catch(() => undefined)))
+    const shown = states.flatMap((state) => [...(state?.invalid ?? []).map((name) => `invalid field "${name}"`), ...(state?.errors ?? []).map((text) => `error "${text}"`)]).slice(0, 3)
+    return shown.length ? ` It shows ${shown.join(', ')}: the step was likely turned down, so the address did not change.` : ''
   }
 
   /** A drag done in this call that left Chrome in a drag: input stops reaching the page until the mouse is let go. */
@@ -2478,13 +2495,23 @@ export class PlaywrightExecutor {
       const handlers = ((page as unknown as { listenerCount?: (event: string) => number }).listenerCount?.('dialog') ?? 2) - 1
       const text = dialog.message().replace(/\s+/g, ' ').slice(0, 80)
       // A handler set in an earlier call stays on the page and answers this dialog too, often first.
-      if (handlers > 1) {
-        watchDialogAnswers(dialog, () =>
-          this.enqueueWarning(`Two dialog handlers answered the ${dialog.type()} "${text}": a handler set in an earlier call stays on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`),
+      if (handlers > 0) {
+        // The agent's own handler answered: say how, since the page often shows nothing of it.
+        const answered = (method: string, value: unknown) => {
+          const list = this.answeredDialogs?.get(page) ?? []
+          list.push(`${dialog.type()} "${text.slice(0, 50)}" ${method === 'accept' ? 'accepted' : 'dismissed'}${method === 'accept' && typeof value === 'string' ? ` with ${JSON.stringify(value.slice(0, 40))}` : ''}`)
+          this.answeredDialogs?.set(page, list)
+        }
+        watchDialogAnswers(
+          dialog,
+          handlers > 1
+            ? () =>
+                this.enqueueWarning(`Two dialog handlers answered the ${dialog.type()} "${text}": a handler set in an earlier call stays on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`)
+            : undefined,
+          answered,
         )
         return
       }
-      if (handlers > 0) return
       this.enqueueWarning(`A ${dialog.type()} dialog "${text}" opened and was dismissed, as no dialog handler was set. To answer it, call page.once('dialog', (d) => d.accept()) (or d.accept('text') for a prompt) before the action that opens it.`)
       await dialog.dismiss().catch(() => {})
     })
@@ -3584,6 +3611,10 @@ export class PlaywrightExecutor {
           // A submit that shows "Sending…" (aria-busy, a progress bar without a value): the snapshot taken then
           // showed the busy state, and agents added a fixed wait and a second call for the result.
           await this.settlePage(resolvedPage, SNAPSHOT_BUSY_WAIT_MS)
+        } else if (options.waitForLoad !== false && !frame && Date.now() - (this.lastClickAt.get(resolvedPage) ?? 0) < SNAPSHOT_AFTER_CLICK_MS && getNetworkActivity(resolvedPage).inFlight > 0) {
+          // A click a moment ago whose request is still out (a sign-in, a search): the snapshot showed the old
+          // view, and agents took a second one.
+          await this.settlePage(resolvedPage, SNAPSHOT_AFTER_CLICK_MS)
         }
         const frameNotes =
           !frame && mode !== undefined
@@ -3671,7 +3702,8 @@ export class PlaywrightExecutor {
         }
         // An app that draws itself after DOMContentLoaded gave an empty first snapshot and cost the agent a
         // second call: wait for its first control, once, while the page is fresh.
-        if (mode === 'interactive' && options.waitForLoad !== false && !captured.snapshot.trim() && !locator && !frame && navigatedAt !== undefined && Date.now() - navigatedAt < EMPTY_SNAPSHOT_RETRY_WINDOW_MS) {
+        // A page of text only (a result page after a submit) has nothing to wait for: show its text instead.
+        if (mode === 'interactive' && options.waitForLoad !== false && !captured.snapshot.trim() && !(captured.hiddenText ?? 0) && !locator && !frame && navigatedAt !== undefined && Date.now() - navigatedAt < EMPTY_SNAPSHOT_RETRY_WINDOW_MS) {
           const appeared = await resolvedPage
             .locator('button, a[href], input, select, textarea, [role="button"], [role="link"], [role="textbox"], [tabindex="0"]')
             .first()
@@ -3684,7 +3716,8 @@ export class PlaywrightExecutor {
         }
         // A short page: its few lines of text (a code to type, a step title, a total) cost agents a second call
         // in compact mode. Show them at once when they are few and no mode was asked for.
-        if (mode === 'interactive' && options.mode === undefined && !locator && captured.refs.length <= SMALL_PAGE_CONTROLS && (captured.hiddenText ?? 0) >= HIDDEN_TEXT_NOTE_MIN && (captured.hiddenText ?? 0) <= SMALL_PAGE_TEXT_LINES) {
+        const hiddenLines = captured.hiddenText ?? 0
+        if (mode === 'interactive' && options.mode === undefined && !locator && captured.refs.length <= SMALL_PAGE_CONTROLS && hiddenLines <= SMALL_PAGE_TEXT_LINES && (hiddenLines >= HIDDEN_TEXT_NOTE_MIN || (hiddenLines > 0 && !captured.snapshot.trim()))) {
           mode = 'compact'
           captured = await capture().catch(() => captured)
         }
@@ -4744,6 +4777,7 @@ export class PlaywrightExecutor {
       this.actionStates = new Map()
       this.inputChecks = new Map()
       this.clickedPages = new Set()
+      this.answeredDialogs = new Map()
       this.filledFields = []
       this.enterSubmits = []
       this.mousePages = new Set()
@@ -4889,6 +4923,8 @@ export class PlaywrightExecutor {
         !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*locator\('[^\n]*\[[^\n]*=/.test(String(error?.message))
           ? await this.describeAttributeMiss(String(error.message)).catch(() => '')
           : ''
+      // A wait for a new address after a step the page turned down: what the page shows is why it stayed.
+      const rejectedStep = /^page\.(?:waitForURL|waitForNavigation): Timeout/m.test(String(error?.message)) ? await this.describeRejectedStep().catch(() => '') : ''
       const resetHint = (() => {
         const message = error instanceof Error ? error.message : String(error)
         const sentBy = this.enterSubmits?.at(-1)
@@ -4934,7 +4970,7 @@ export class PlaywrightExecutor {
           // The address the page did reach answers the agent's next question.
           const urls = [...new Set([...(this.actionStates?.keys() ?? []), ...(this.navigatedPages ?? [])].filter((page) => !page.isClosed()).map((page) => page.url()))].slice(0, 3)
           if (urls.length) {
-            return `\n\n[HINT: The page is at ${urls.map((url) => shortenUrlForOutput(url)).join(', ')} now. If that is where the action led, match it, or wait for an element of the new page instead of its address.]`
+            return `\n\n[HINT: The page is at ${urls.map((url) => shortenUrlForOutput(url)).join(', ')} now.${rejectedStep} If that is where the action led, match it, or wait for an element of the new page instead of its address.]`
           }
         }
         if (/strict mode violation: .* resolved to \d+ elements/i.test(message)) {
@@ -5007,6 +5043,7 @@ export class PlaywrightExecutor {
       this.actionStates = null
       this.inputChecks = null
       this.clickedPages = null
+      this.answeredDialogs = null
       this.filledFields = null
       this.enterSubmits = null
       this.mousePages = null

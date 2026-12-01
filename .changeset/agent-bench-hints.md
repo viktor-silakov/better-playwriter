@@ -10,4 +10,7 @@ Fixes from a local agent benchmark (five small apps with the spots agents lost c
 - A role query that misses a control under an overlay's aria-hidden, and a click an overlay covers, name the overlay's close button, inside its frame too, with a ready frameLocator; removing the overlay is offered only when it has no close control.
 - selectOption on a combobox that is a text field says to type and click the suggestion.
 - The note of a long virtual list gives its row pitch and row count, and scrollRegion({ to }) jumps to a position: row n of 5,000 in one call.
-- The skill says to set a dialog handler before a click that may open one, and that fill() sets a slider.
+- The skill says to set a dialog handler before a click that may open one.
+- A snapshot of a small page (up to 40 controls and 15 lines of text) shows its text at once, as compact mode does; a page of text only (a result after a submit) is shown without waiting for a control. A snapshot waits out a busy mark (aria-busy, a progress bar without a value), and, right after a click, a request the page sent.
+- Snapshots note bars drawn with CSS (an empty element with a percent width), leave out empty text lines, and the after-actions line counts a reordered table as a change.
+- The after-actions line says how the agent's own dialog handler answered (`confirm "Sure?" accepted`); a timed-out waitForURL says which invalid fields and errors the page shows; an overlay's hint names its root, not an inner box.

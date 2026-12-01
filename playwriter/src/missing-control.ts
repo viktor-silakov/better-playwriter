@@ -505,6 +505,11 @@ function coveringElement(el: any): string {
   for (let node = hit; node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
     if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) overlay = node
   }
+  // Its root: a wrapper that holds nothing else on screen. Removing only the inner box left the wrapper (a
+  // consent tool's root) to come back over the page.
+  while (overlay && overlay.parentElement && overlay.parentElement !== doc.body && overlay.parentElement !== doc.documentElement && [...overlay.parentElement.children].every((child: any) => child === overlay || child.getClientRects().length === 0)) {
+    overlay = overlay.parentElement
+  }
   const selectorOf = (node: any) => (node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`)
   // Its own close control first, in its frame too (ads draw theirs in an iframe): removing an overlay can
   // leave the page marked aria-hidden or break what the overlay was for.
