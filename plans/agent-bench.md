@@ -57,6 +57,8 @@ e2 before 225 / 29 / 696 / 4 / 1877; after: e3 262 / 31 / 812 / 12 / 1757, e4 21
 e5 232 / 21 / 574 / 2 / 1417, e6 225 / 26 / 627 / 4 / 1484 (e6 ran beside three full test runs, load up to 88),
 e7 232 / 28 / 608 / 5 / 1565 (final build of the day). After the changes, rounds e4–e7 average 227 calls, 25.5
 failed, 625 s in the tool, 5.5 calls over 15 s and 1530 s of agent time, against 225 / 29 / 696 / 4 / 1877 in e2.
+e8 216 / 23 / 495 / 3 / 1283 with the stale-text-wait warning, frame changes in "nothing changed" and the retyped-value fix
+(load 6–13, lower than e7's 12–40, so compare its calls and failures, not its times).
 e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting 15 s; e5 ran after that stopped
 early.
 
