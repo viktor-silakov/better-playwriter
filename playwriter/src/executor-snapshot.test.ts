@@ -1200,6 +1200,17 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('"Population (million) per region in the latest census: Activa…"')
   }, 60000)
 
+  it('does not take the next list item marker for the text after an unnamed link', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage(); state.ch = p
+      await p.setContent('<main><nav><ul>' + [0, 1, 2, 3].map(() => '<li><a href="#home" class="icon-button"><svg width="20" height="20"></svg></a></li>').join('') + '</ul></nav><p>Menu demo</p></main>')
+      return await snapshot({ page: p })
+    `, { timeout: 30000 })
+    await executor.execute(`await state.ch.close()`, { timeout: 30000 })
+    expect(result.text).not.toContain('then "•"')
+    expect(result.text.match(/link @e\d+ \(no name, href "#home", class "icon-button"\)/g)).toHaveLength(4)
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

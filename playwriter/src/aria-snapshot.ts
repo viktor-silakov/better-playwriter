@@ -986,7 +986,7 @@ function controlHints({
   }
   function content(node: Protocol.Accessibility.AXNode, actionName: string, depth: number): string | undefined {
     // A list marker ("1.", "•") comes first in an ordered list item and says nothing about the item.
-    if (depth === 0 || INTERACTIVE_ROLES.has(getAxRole(node)) || getAxRole(node) === 'ListMarker' || getAxRole(node) === 'listmarker') return
+    if (depth === 0 || INTERACTIVE_ROLES.has(getAxRole(node)) || /^list ?marker$/i.test(getAxRole(node))) return
     const name = getAxValueString(node.name).trim()
     if (name && name !== actionName) return name
     for (const childId of node.childIds ?? []) {
@@ -1035,8 +1035,11 @@ function controlHints({
         if (!sibling) continue
         const role = getAxRole(sibling)
         if (INTERACTIVE_ROLES.has(role)) return undefined
-        const text = getAxValueString(sibling.name).trim() || (sibling.childIds ?? []).map((id) => getAxValueString(axById.get(id)?.name).trim()).find(Boolean)
-        if (text) return text
+        // A list marker ("•", "1.") of the next item is no label: "then \"•\"" split identical links into groups.
+        const marker = (node: Protocol.Accessibility.AXNode | undefined) => /^list ?marker$/i.test(node ? getAxRole(node) : '')
+        if (marker(sibling)) continue
+        const text = getAxValueString(sibling.name).trim() || (sibling.childIds ?? []).filter((id) => !marker(axById.get(id))).map((id) => getAxValueString(axById.get(id)?.name).trim()).find(Boolean)
+        if (text && /[\p{L}\p{N}]/u.test(text)) return text
       }
       current = parent
     }
@@ -1798,8 +1801,7 @@ export async function getAriaSnapshot({
         }
       }
     }
-    const hints = references.size ? controlHints({ refs: renderedRefs, axById, axByBackendId, domByBackendId }) : undefined
-    // An editable element that is not an input and has no role attribute: Chrome calls it a textbox,
+    const hints = references.size ? controlHints({ refs: renderedRefs, axById, axByBackendId, domByBackendId }) : undefined    // An editable element that is not an input and has no role attribute: Chrome calls it a textbox,
     // Playwright gives it no role, and getByRole('textbox') does not find it.
     const refOnly = new Set<string>()
     if (references.size) {

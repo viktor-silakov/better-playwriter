@@ -41,9 +41,16 @@ export const hasFfprobe = spawnSync('ffprobe', ['-version']).status === 0
 export async function getExtensionServiceWorker(context: BrowserContext) {
   let serviceWorkers = context.serviceWorkers().filter((sw) => sw.url().startsWith('chrome-extension://'))
   if (serviceWorkers.length === 0) {
-    await context.waitForEvent('serviceworker', {
+    const started = context.waitForEvent('serviceworker', {
       predicate: (sw) => sw.url().startsWith('chrome-extension://'),
     })
+    // A stopped extension worker (MV3 stops it under load) starts again only on an event it listens to: a new tab
+    // is one. Without it every later test of the file waited 30 s for a worker that never came.
+    const woke = await Promise.race([started.then(() => true), new Promise((r) => setTimeout(() => r(false), 3000))])
+    if (!woke) {
+      const page = await context.newPage()
+      await started.finally(() => page.close().catch(() => {}))
+    }
   }
 
   // Check all chrome-extension service workers for the playwriter one (the one
