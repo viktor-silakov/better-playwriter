@@ -31,9 +31,10 @@ alternating rounds (old, new, old, new), never one round each.
 - [x] A/B rounds, old build (before this plan) and new builds alternating, 2026-12-01 (see Results).
 - [x] Held-out apps (settings, booking, notes) that no change was made for: measured only.
 - [ ] Gains that carry over to the held-out apps and to live sites (not shown yet, see Results).
-- [ ] Load-proof full test runs: relay-navigation timeouts raised to the 60 s default; green runs at load 18–25
-  (2026-12-01); one of five runs that day failed on load-sensitive tests that pass alone. Three in a row under
-  load 30 not shown yet.
+- [x] Three full `pnpm test` runs in a row green (534 tests each) at load 16–25, 2026-12-01, after raising the
+  relay-navigation timeouts to the 60 s default. Earlier that day single runs at load 25–40 failed on
+  load-sensitive tests that pass alone, and one run failed on a network error in the extension build.
+- [ ] The same at load 30 and above.
 
 ## Results (2026-12-01, Sonnet agents, five Chrome slots through the extension)
 
