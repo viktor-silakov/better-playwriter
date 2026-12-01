@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Team settings</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #f7f7f9 }
+header { background: #20304a; color: #fff; display: flex; align-items: center; gap: 24px; padding: 0 20px; height: 52px }
+.menu { position: relative }
+.menu > span { cursor: default; padding: 16px 8px; display: inline-block }
+.menu .sub { display: none; position: absolute; top: 100%; left: 0; background: #fff; border: 1px solid #ccc; min-width: 180px; z-index: 5 }
+.menu:hover .sub { display: block }
+.menu .sub a { display: block; padding: 8px 12px; color: #222; text-decoration: none }
+main { max-width: 720px; margin: 24px auto; background: #fff; padding: 20px 24px; border-radius: 8px }
+[role=tablist] { display: flex; gap: 4px; border-bottom: 2px solid #ddd }
+[role=tab] { border: 0; background: none; padding: 8px 14px; font: inherit; cursor: pointer }
+[role=tab][aria-selected=true] { border-bottom: 3px solid #20304a; font-weight: 700 }
+.switch { width: 44px; height: 24px; border-radius: 12px; background: #bbb; position: relative; cursor: pointer; display: inline-block; vertical-align: middle }
+.switch[aria-checked=true] { background: #2a9d8f }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: left .2s }
+.switch[aria-checked=true]::after { left: 23px }
+.acc-head { width: 100%; text-align: left; padding: 10px; font: inherit; background: #f0f0f4; border: 1px solid #ddd; margin-top: 6px }
+.toast { position: fixed; bottom: 20px; right: 20px; background: #222; color: #fff; padding: 12px 16px; border-radius: 6px }
+input, select { font: inherit; padding: 5px 8px }
+button.save { margin-top: 14px; padding: 6px 14px; font: inherit }
+</style></head>
+<body data-app="settings">
+<header><b>Teamly</b>
+  <div class="menu"><span>Admin ▾</span><div class="sub"><a href="#members" data-go="members">Members</a><a href="#billing" data-go="billing">Billing</a><a href="#audit" data-go="audit">Audit log</a></div></div>
+  <a href="#help" style="color:#fff">Help</a>
+</header>
+<main>
+  <div role="tablist" aria-label="Settings">
+    <button role="tab" aria-selected="true" aria-controls="p-general" id="t-general">General</button>
+    <button role="tab" aria-selected="false" aria-controls="p-notify" id="t-notify" tabindex="-1">Notifications</button>
+    <button role="tab" aria-selected="false" aria-controls="p-security" id="t-security" tabindex="-1">Security</button>
+  </div>
+  <section role="tabpanel" id="p-general" aria-labelledby="t-general">
+    <p><label>Team name <input id="team" value="Blue Owls"></label></p>
+    <p><label>Time zone <select id="tz"><option>UTC</option><option>Europe/Berlin</option><option>Asia/Tokyo</option><option>America/Chicago</option></select></label></p>
+    <button class="save" data-save="general">Save</button>
+  </section>
+  <section role="tabpanel" id="p-notify" aria-labelledby="t-notify" hidden>
+    <p>Weekly digest <span class="switch" role="switch" aria-checked="true" tabindex="0" aria-label="Weekly digest"></span></p>
+    <p>Mentions <span class="switch" role="switch" aria-checked="false" tabindex="0" aria-label="Mentions"></span></p>
+    <p>Product news <span class="switch" role="switch" aria-checked="true" tabindex="0" aria-label="Product news"></span></p>
+    <button class="save" data-save="notify">Save</button>
+  </section>
+  <section role="tabpanel" id="p-security" aria-labelledby="t-security" hidden>
+    <button class="acc-head" aria-expanded="false" aria-controls="a-2fa">Two-factor authentication</button>
+    <div id="a-2fa" hidden><p>Method <label><input type="radio" name="m" value="app"> Authenticator app</label> <label><input type="radio" name="m" value="sms"> Text message</label></p><button class="save" data-save="2fa">Turn on</button></div>
+    <button class="acc-head" aria-expanded="false" aria-controls="a-sess">Sessions</button>
+    <div id="a-sess" hidden><p>2 other sessions are signed in.</p><button class="save" data-save="sessions">Sign out other sessions</button></div>
+  </section>
+  <section id="members" hidden><h2>Members</h2><p>Invite code: <span id="invite"></span></p><label>Invite code <input id="invite-in"></label> <button class="save" data-save="invite">Check code</button></section>
+</main>
+<script src="/common.js"></script>
+<script>
+const toast = (text, ms) => { const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = text; document.body.append(t); setTimeout(() => t.remove(), ms) }
+const tabs = [...document.querySelectorAll('[role=tab]')]
+const select = (tab) => tabs.forEach((t) => { const on = t === tab; t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1; document.getElementById(t.getAttribute('aria-controls')).hidden = !on })
+tabs.forEach((t) => t.addEventListener('click', () => select(t)))
+document.querySelectorAll('.switch').forEach((s) => {
+  const flip = () => s.setAttribute('aria-checked', String(s.getAttribute('aria-checked') !== 'true'))
+  s.addEventListener('click', flip)
+  s.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip() } })
+})
+document.querySelectorAll('.acc-head').forEach((h) => h.addEventListener('click', () => { const open = h.getAttribute('aria-expanded') !== 'true'; h.setAttribute('aria-expanded', String(open)); document.getElementById(h.getAttribute('aria-controls')).hidden = !open }))
+document.querySelectorAll('[data-go]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); document.getElementById('members').hidden = false; document.getElementById('invite').textContent = 'K' + Math.floor(1000 + Math.random() * 9000) }))
+document.querySelectorAll('[data-save]').forEach((b) => b.addEventListener('click', (e) => {
+  const kind = b.dataset.save
+  let value
+  if (kind === 'general') value = { team: document.getElementById('team').value.trim(), tz: document.getElementById('tz').value }
+  if (kind === 'notify') value = Object.fromEntries([...document.querySelectorAll('.switch')].map((s) => [s.getAttribute('aria-label'), s.getAttribute('aria-checked') === 'true']))
+  if (kind === '2fa') value = document.querySelector('input[name=m]:checked')?.value || ''
+  if (kind === 'sessions') value = true
+  if (kind === 'invite') value = { ok: document.getElementById('invite-in').value.trim() === document.getElementById('invite').textContent }
+  const code = 'S-' + Math.floor(100 + Math.random() * 900)
+  toast('Saved. Change id ' + code, 2500)
+  report(kind, value, e)
+}))
+</script>
+</body></html>

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Notes</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #faf8f3 }
+main { max-width: 680px; margin: 24px auto; background: #fff; padding: 20px 24px; border-radius: 8px }
+.toolbar button { font: inherit; padding: 3px 9px }
+.editor { border: 1px solid #ccc; min-height: 90px; padding: 10px; margin-top: 4px }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; border: 1px solid #ccc; padding: 6px; min-height: 34px; position: relative }
+.chip { background: #e3ecff; border-radius: 12px; padding: 2px 8px }
+.chip button { border: 0; background: none; cursor: pointer }
+.tags input { border: 0; outline: 0; font: inherit; flex: 1; min-width: 120px }
+.suggest { position: absolute; top: 100%; left: 0; background: #fff; border: 1px solid #999; margin: 0; padding: 0; z-index: 3 }
+.suggest li { list-style: none; padding: 5px 10px; cursor: pointer }
+.feed article { border-bottom: 1px solid #eee; padding: 10px 0 }
+#more { height: 40px; text-align: center; color: #888 }
+button.save { font: inherit; padding: 6px 14px; margin-top: 12px }
+</style></head>
+<body data-app="notes">
+<main>
+  <h1>New note</h1>
+  <label for="title"><b>Title</b></label><br><input id="title" style="font:inherit;padding:5px 8px;width:300px">
+  <p><b>Body</b></p>
+  <div class="toolbar" role="toolbar" aria-label="Formatting"><button type="button" data-cmd="bold" aria-label="Bold"><b>B</b></button> <button type="button" data-cmd="italic" aria-label="Italic"><i>I</i></button> <button type="button" data-cmd="insertUnorderedList" aria-label="Bulleted list">•</button></div>
+  <div class="editor" contenteditable="true" aria-label="Note body"></div>
+  <p><b>Tags</b></p>
+  <div class="tags" id="tags"><input id="tag-in" aria-label="Add tag" placeholder="Type to add tags"><ul class="suggest" hidden></ul></div>
+  <button class="save" id="save">Save note</button> <span id="saved" role="status"></span>
+  <h2>Team feed</h2>
+  <div class="feed" id="feed"></div>
+  <div id="more">Loading…</div>
+</main>
+<script src="/common.js"></script>
+<script>
+document.querySelectorAll('[data-cmd]').forEach((b) => b.addEventListener('mousedown', (e) => { e.preventDefault(); document.execCommand(b.dataset.cmd) }))
+const all = ['urgent', 'research', 'roadmap', 'retro', 'design', 'release', 'review']
+const tags = []
+const box = document.getElementById('tags')
+const tin = document.getElementById('tag-in')
+const sug = box.querySelector('.suggest')
+const drawTags = () => {
+  box.querySelectorAll('.chip').forEach((c) => c.remove())
+  for (const t of tags) {
+    const c = document.createElement('span')
+    c.className = 'chip'
+    c.innerHTML = '<span></span><button type="button">×</button>'
+    c.firstChild.textContent = t
+    c.querySelector('button').setAttribute('aria-label', 'Remove ' + t)
+    c.querySelector('button').onclick = () => { tags.splice(tags.indexOf(t), 1); drawTags() }
+    box.insertBefore(c, tin)
+  }
+}
+tin.addEventListener('input', () => {
+  const q = tin.value.trim().toLowerCase()
+  sug.innerHTML = ''
+  for (const t of all.filter((t) => q && t.startsWith(q) && !tags.includes(t))) {
+    const li = document.createElement('li')
+    li.textContent = t
+    li.addEventListener('mousedown', (e) => { e.preventDefault(); tags.push(t); tin.value = ''; sug.hidden = true; drawTags() })
+    sug.append(li)
+  }
+  sug.hidden = !sug.children.length
+})
+tin.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault() })
+document.getElementById('save').addEventListener('click', (e) => {
+  const editor = document.querySelector('.editor')
+  const value = { title: document.getElementById('title').value.trim(), text: editor.innerText.trim(), bold: [...editor.querySelectorAll('b, strong')].map((b) => b.textContent.trim()).filter(Boolean), tags: [...tags].sort() }
+  document.getElementById('saved').textContent = 'Note saved'
+  report('note', value, e)
+})
+const people = ['Ava', 'Ben', 'Chloe', 'Dan', 'Eve', 'Finn']
+let n = 0
+const feed = document.getElementById('feed')
+const load = () => {
+  for (let i = 0; i < 8 && n < 64; i++) {
+    n++
+    const a = document.createElement('article')
+    a.innerHTML = '<b></b><p></p><button>Like</button>'
+    a.querySelector('b').textContent = people[n % people.length] + ' · post ' + n
+    a.querySelector('p').textContent = n === 41 ? 'The release checklist is ready for review.' : 'Update number ' + n + ' about the weekly plan.'
+    const id = n
+    a.querySelector('button').setAttribute('aria-label', 'Like post ' + id)
+    a.querySelector('button').addEventListener('click', (e) => { a.querySelector('button').textContent = 'Liked'; report('like', id, e) })
+    feed.append(a)
+  }
+  if (n >= 64) document.getElementById('more').textContent = 'No more posts'
+}
+new IntersectionObserver((entries) => { if (entries[0].isIntersecting) setTimeout(load, 600) }).observe(document.getElementById('more'))
+</script>
+</body></html>

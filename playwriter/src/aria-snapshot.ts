@@ -262,7 +262,7 @@ const INTERACTIVE_ROLES = new Set([
 const LABEL_ROLES = new Set(['labeltext'])
 const SIGNAL_ROLES = new Set(['alert', 'alertdialog', 'dialog', 'log', 'progressbar', 'status'])
 const EMPTY_SIGNAL_ROLES = new Set(['alert', 'log', 'status'])
-const CONTROL_CONTEXT_ROLES = new Set(['article', 'form', 'group', 'listitem', 'region', 'row', 'section'])
+const CONTROL_CONTEXT_ROLES = new Set(['article', 'form', 'group', 'listbox', 'listitem', 'menu', 'radiogroup', 'region', 'row', 'section', 'tablist'])
 /** Fields an agent fills: a nameless one is told by the text before it. */
 const FIELD_HINT_ROLES = new Set(['textbox', 'combobox', 'searchbox', 'spinbutton', 'listbox', 'slider'])
 /** Containers whose first text tells one apart from its siblings. */
@@ -431,15 +431,36 @@ export function getAxState(node: Protocol.Accessibility.AXNode): string | undefi
   return parts.length > 0 ? parts.join(' ') : undefined
 }
 
+const domByNodeIdCache = new WeakMap<Map<number, DomNodeInfo>, Map<number, DomNodeInfo>>()
+function domParent(dom: DomNodeInfo, domByBackendId: Map<number, DomNodeInfo> | undefined): DomNodeInfo | undefined {
+  if (!domByBackendId || dom.parentId === undefined) return undefined
+  let byId = domByNodeIdCache.get(domByBackendId)
+  if (!byId) {
+    byId = new Map([...domByBackendId.values()].map((info) => [info.nodeId as number, info]))
+    domByNodeIdCache.set(domByBackendId, byId)
+  }
+  return byId.get(dom.parentId)
+}
+
 /** aria-current (the open item of a set) is not among Chrome's accessibility properties: read it from the DOM. */
-function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined): string | undefined {
+function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined, name = '', domByBackendId?: Map<number, DomNodeInfo>): string | undefined {
   const current = dom?.attributes.get('aria-current')
   // A field the page marked wrong after a submit: the reason a Next or Save button did nothing.
   const invalid = dom?.attributes.get('aria-invalid') === 'true' ? '[invalid]' : ''
   // Which way a column is sorted: agents clicked a header and could not tell which order they had.
-  const sort = dom?.attributes.get('aria-sort')
+  // A header's sort button stands for the header, which the snapshot leaves out: the mark sits on the header.
+  let sort = dom?.attributes.get('aria-sort')
+  for (let up = dom && /^(BUTTON|A|SPAN|DIV)$/.test(dom.nodeName) ? domParent(dom, domByBackendId) : undefined, level = 0; !sort && up && level < 2; up = domParent(up, domByBackendId), level++) {
+    sort = up.attributes.get('aria-sort')
+    if (/^(TH|TD)$/.test(up.nodeName) || /columnheader|rowheader/.test(up.attributes.get('role') ?? '')) break
+  }
   const sorted = sort === 'ascending' || sort === 'descending' ? `[sort=${sort}]` : ''
-  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted].filter(Boolean).join(' ')
+  // The format a field expects ("MM/DD/YYYY") is often only its placeholder; a page clears a value it cannot read.
+  const placeholder = dom && /^(INPUT|TEXTAREA)$/.test(dom.nodeName) && !/\[value=/.test(state ?? '') ? dom.attributes.get('placeholder')?.trim() : undefined
+  const hint = placeholder && placeholder !== name && placeholder.length <= 40 ? `[placeholder=${JSON.stringify(placeholder)}]` : ''
+  // A combobox that is a text field with suggestions, not a <select>: selectOption fails on it.
+  const typed = dom?.nodeName === 'INPUT' && (dom.attributes.get('role') === 'combobox' || dom.attributes.has('list')) ? '[text field: type, then click an option]' : ''
+  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed].filter(Boolean).join(' ')
   if (!marks) return state
   return state ? `${state} ${marks}` : marks
 }
@@ -779,7 +800,7 @@ export function filterInteractiveSnapshotTree(options: {
   const nodeEntry: SnapshotNode = {
     role: isSignal && !includeInteractive && !SIGNAL_ROLES.has(role) ? 'status' : role,
     name: nameToUse,
-    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined),
+    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined, options.node.name, options.domByBackendId),
     baseLocator,
     ref: ref ?? undefined,
     backendNodeId: options.node.backendNodeId,
@@ -889,7 +910,7 @@ export function filterFullSnapshotTree(options: {
   const nodeEntry: SnapshotNode = {
     role: options.preserveSignals && options.node.live && !includeInteractive && !SIGNAL_ROLES.has(role) ? 'status' : role,
     name: nameToUse,
-    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined),
+    state: withCurrent(options.node.state, options.node.backendNodeId ? options.domByBackendId.get(options.node.backendNodeId) : undefined, options.node.name, options.domByBackendId),
     baseLocator,
     ref: ref ?? undefined,
     backendNodeId: options.node.backendNodeId,
@@ -960,6 +981,32 @@ function controlHints({
   }
   const hints = new Map<string, string>()
   const clean = (text: string) => JSON.stringify(text.replace(/\s+/g, ' ').slice(0, 72))
+  // Class words that say what an icon button does, from the button and the elements inside it.
+  const ICON_WORD = /^(?:fa|fas|far|bi|mdi|icon|glyphicon|ti|ri|la|lni|ion|material)-[\w-]+$|(?:trash|delete|remove|edit|pencil|close|plus|add|search|download|upload|copy|share|settings|gear|menu|more|eye|view|save|check|cancel|refresh|filter|sort|info|help|star|heart|cart|logout|login|user|home|arrow|chevron|caret|expand|collapse|print|mail|phone|calendar)/i
+  let childrenOf: Map<number, DomNodeInfo[]> | undefined
+  const iconClass = (backendNodeId: number): string | undefined => {
+    if (!childrenOf) {
+      childrenOf = new Map()
+      for (const info of domByBackendId.values()) {
+        if (info.parentId === undefined) continue
+        const list = childrenOf.get(info.parentId) ?? []
+        list.push(info)
+        childrenOf.set(info.parentId, list)
+      }
+    }
+    const words: string[] = []
+    const take = (info: DomNodeInfo | undefined, depth: number) => {
+      if (!info || words.length >= 2) return
+      for (const word of (info.attributes.get('class') ?? '').split(/\s+/)) {
+        if (word && ICON_WORD.test(word) && !words.includes(word) && words.length < 2) words.push(word)
+      }
+      const use = info.attributes.get('href') ?? info.attributes.get('xlink:href')
+      if (info.nodeName.toLowerCase() === 'use' && use && words.length < 2) words.push(use.replace(/^.*#/, ''))
+      if (depth > 0) for (const child of childrenOf!.get(info.nodeId as number) ?? []) take(child, depth - 1)
+    }
+    take(domByBackendId.get(backendNodeId), 3)
+    return words.length ? words.join(' ') : undefined
+  }
   /** The nearest text before (or after) a node, among the siblings of it and of its first few ancestors. */
   function textBefore(nodeId: string | undefined, after = false): string | undefined {
     let current = nodeId ? axById.get(nodeId) : undefined
@@ -1031,6 +1078,9 @@ function controlHints({
         : stable ? `${stable.attr}=${clean(stable.value)}`
         : undefined
     }
+    // Icon-only buttons in one row share their row hint: the icon's class (bi-trash, icon-pencil) tells them apart.
+    const icon = !ref.name && /^(button|link|menuitem)$/.test(ref.role) ? iconClass(ref.backendNodeId) : undefined
+    if (icon) hint = hint ? `${hint}, class ${clean(icon)}` : `class ${clean(icon)}`
     if (hint) hints.set(ref.ref, ref.name ? hint : `no name, ${hint}`)
   }
   return hints

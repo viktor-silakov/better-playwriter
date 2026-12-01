@@ -618,6 +618,52 @@ const EMPTY_SNAPSHOT_WAIT_MS = 8_000
 
 /** An interactive snapshot that leaves out this many lines of text says so. */
 const HIDDEN_TEXT_NOTE_MIN = 3
+/** At most this many lines of page text: an interactive snapshot shows them in compact mode instead of a note. */
+const SMALL_PAGE_TEXT_LINES = 15
+/** ...on a page with at most this many controls: a long page keeps the short interactive view. */
+const SMALL_PAGE_CONTROLS = 40
+/** How long a snapshot waits for a busy mark (aria-busy, a progress bar without a value) to go. */
+const SNAPSHOT_BUSY_WAIT_MS = 6000
+
+/**
+ * Bars drawn with CSS: an empty element whose inline width or height is a percent (a progress fill, a meter).
+ * The accessibility tree has nothing of them, and agents took screenshots to see how full one was.
+ */
+async function describeCssBars(page: Page): Promise<string> {
+  const bars = (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const out: string[] = []
+      const name = (el: any) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : '')
+      const walk = (root: any, prefix: string) => {
+        for (const el of root.querySelectorAll('[style]') as any) {
+          if (out.length >= 4) return
+          const size = /(?:^|;)\s*(width|height)\s*:\s*([\d.]+%)/.exec(el.getAttribute('style') || '')
+          if (!size || el.children.length || el.textContent.trim() || el.closest('[role=progressbar],[role=meter],[role=slider],progress,meter')) continue
+          // A bar is thin across its length; an empty spacer or a full-page layer is not one.
+          const box = el.getBoundingClientRect()
+          if (!box.width || !box.height || (size[1] === 'width' ? box.height > 40 : box.width > 40)) continue
+          out.push(`${prefix}${name(el)} ${size[1]} ${size[2]}`)
+        }
+        for (const host of root.querySelectorAll('*') as any) if (host.shadowRoot && out.length < 4) walk(host.shadowRoot, `${prefix}${name(host)} shadow > `)
+      }
+      walk((globalThis as any).document, '')
+      return out
+    },
+  })) as string[]
+  return bars.length ? `[bars drawn with CSS, not in the accessibility tree: ${bars.join(', ')}. The after-actions line reports when one changes.]` : ''
+}
+
+/** A busy mark on screen: aria-busy, or a progress bar that has no value yet. */
+async function pageShowsBusy(page: Page): Promise<boolean> {
+  return Boolean(
+    await evaluateIsolated({
+      target: page,
+      fn: () =>
+        [...(globalThis as any).document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].some((element: any) => element.getClientRects().length > 0),
+    }).catch(() => false),
+  )
+}
 
 /** Longest wait of an action that has no timeout of its own, whatever the execute timeout. */
 export const ACTION_TIMEOUT_CAP_MS = 15000
@@ -762,7 +808,8 @@ export async function describeDraggables(page: Page): Promise<string> {
         const rect = el.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0 && !el.getAttribute('role') && !['A', 'IMG', 'BUTTON'].includes(el.tagName)
       })
-      return { count: items.length, texts: items.slice(0, 5).map((el: any) => String(el.innerText || el.id || '').trim().replace(/\s+/g, ' ').slice(0, 30)) }
+      // All of them, in page order, for a list short enough: sorting it needs the whole order, not its start.
+      return { count: items.length, texts: items.slice(0, items.length <= 12 ? 12 : 5).map((el: any) => String(el.innerText || el.id || '').trim().replace(/\s+/g, ' ').slice(0, 30)) }
     },
   })) as { count: number; texts: string[] }
   if (!found.count) return ''
@@ -800,10 +847,17 @@ function watchSubmits(start: boolean): { count: number; form: string; field: str
 function frameControls(): string[] {
   const doc = (globalThis as any).document
   const out: string[] = []
-  for (const el of doc.querySelectorAll('a[href], button, input, select, textarea, [role=button], [role=link], [role=tab], [role=checkbox]') as Iterable<any>) {
+  for (const el of doc.querySelectorAll('a[href], button, input, select, textarea, [role=button], [role=link], [role=tab], [role=checkbox], iframe') as Iterable<any>) {
     if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue
     const type = String(el.type || '').toLowerCase()
     if (el.tagName === 'INPUT' && type === 'hidden') continue
+    // A frame inside the frame: a form's newsletter box often sits one frame deeper.
+    if (el.tagName === 'IFRAME') {
+      const title = (el.getAttribute('title') || el.getAttribute('name') || '').trim().slice(0, 40)
+      out.push(title ? `iframe "${title}"` : 'iframe')
+      if (out.length > 8) return []
+      continue
+    }
     const role =
       el.getAttribute('role') ||
       (el.tagName === 'A' ? 'link' : el.tagName === 'SELECT' ? 'combobox' : el.tagName === 'BUTTON' || /^(button|submit|reset)$/.test(type) ? 'button' : type === 'checkbox' || type === 'radio' ? type : 'textbox')
@@ -863,6 +917,15 @@ export async function describeChildFrames(page: Page): Promise<string> {
       ])
         .catch(() => [] as string[])
         .finally(() => clearTimeout(timer2))
+      // A frame inside this one: give its index, which page.frames() needs and the frame's own note may not.
+      for (const child of frame.childFrames()) {
+        const title = await child
+          .frameElement()
+          .then((element) => element.evaluate((el: any) => (el.getAttribute('title') || el.getAttribute('name') || '').trim().slice(0, 40)))
+          .catch(() => '')
+        const at = controls.indexOf(title ? `iframe "${title}"` : 'iframe')
+        if (at >= 0) controls[at] = `${controls[at]} (page.frames()[${frames.indexOf(child)}])`
+      }
       const has = controls.length && controls.length <= 8 ? `, it has ${controls.join(', ')}` : ''
       return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
     }),
@@ -927,7 +990,7 @@ export async function describeHiddenRegions(page: Page): Promise<string> {
  * Lists that scroll inside the page. An app often keeps only the rows near the viewport in the page, so a
  * snapshot of such a list looks complete while most of its rows are missing.
  */
-function findScrollingLists(root: any): Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number }> {
+function findScrollingLists(root: any): Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number; pitch: number; height: number }> {
   const view = (globalThis as any).window
   const listSelector = '[role=listbox],[role=list],[role=grid],[role=treegrid],[role=tree],[role=feed],[role=log],[role=table],ul,ol,table,[aria-label],[aria-labelledby]'
   const rowSelector = '[role=option],[role=row],[role=listitem],[role=treeitem],[role=article],li,tr'
@@ -983,7 +1046,7 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
     const keyed = selector ? rows.filter((row) => row.matches(selector) || row.querySelector(selector)).length : 0
     return { key, keyed }
   }
-  const found: Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number; height: number }> = []
+  const found: Array<{ role: string; flat: string; name: string; rows: number; total: number; shown: number; atEnd: boolean; key: string; keyed: number; height: number; pitch: number }> = []
   for (const scroller of all) {
     if (scroller.clientHeight <= 40 || scroller.scrollHeight <= scroller.clientHeight * 1.5 || scroller === view.document.body) {
       continue
@@ -1046,12 +1109,18 @@ function findScrollingLists(root: any): Array<{ role: string; flat: string; name
       atEnd: scroller.scrollTop > (scroller.scrollHeight - scroller.clientHeight) / 2,
       ...rowKey(rowElements),
       height: scroller.scrollHeight,
+      // Rows the same distance apart: row n of a long list is at (n - 1) times that from the top.
+      pitch: (() => {
+        const tops = rowElements.slice(0, 30).map((row) => row.getBoundingClientRect().top).sort((a, b) => a - b)
+        const steps = tops.slice(1).map((top, index) => Math.round(top - tops[index]!))
+        return steps.length >= 3 && steps[0]! >= 10 && steps.every((step) => Math.abs(step - steps[0]!) <= 1) ? steps[0]! : 0
+      })(),
     })
   }
   return found
     .sort((a, b) => b.height - a.height)
     .slice(0, 3)
-    .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed }))
+    .map(({ role, flat, name, rows, total, shown, atEnd, key, keyed, pitch, height }) => ({ role, flat, name, rows, total, shown, atEnd, key, keyed, pitch, height }))
 }
 
 /**
@@ -1092,11 +1161,30 @@ function describeStyleChanges(before: Record<string, string>, after: Record<stri
     .join('; ')
 }
 
-type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string }
+type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string; styles?: Record<string, string> }
+
+/**
+ * Bars drawn with CSS (a progress fill, a meter) show their state only in an inline width or height: the
+ * accessibility tree has nothing, and agents clicked on blind or took screenshots. A few such changes, by percent.
+ */
+function describeBarChanges(before: Record<string, string>, after: Record<string, string>): string {
+  const percent = (style: string, property: string) => new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([\\d.]+%)`).exec(style)?.[1]
+  const changes: string[] = []
+  for (const key of Object.keys(after)) {
+    if (!(key in before) || before[key] === after[key]) continue
+    for (const property of ['width', 'height']) {
+      const from = percent(before[key]!, property)
+      const to = percent(after[key]!, property)
+      if (from && to && from !== to) changes.push(`${key} ${property} ${from} → ${to}`)
+    }
+  }
+  return changes.length && changes.length <= 3 ? changes.join(', ') : ''
+}
 
 /** What an action can change that the agent would check next: the address, dialogs, status lines, focus. */
 async function capturePageActionState(page: Page): Promise<PageActionState> {
-  return (await evaluateIsolated({
+  const styles = evaluateIsolated({ target: page, fn: readInlineStyles }).catch(() => undefined) as Promise<Record<string, string> | undefined>
+  const state = (await evaluateIsolated({
     target: page,
     fn: () => {
       const doc = (globalThis as any).document
@@ -1143,13 +1231,37 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         .slice(0, 6)
       // Anything the page adds, removes, rewrites, ticks or fills changes this.
       const fields = [...doc.querySelectorAll('input, textarea, select')] as any[]
-      // Class names too: a list that marks its rows right or wrong changes only those.
+      // Class names too: a list that marks its rows right or wrong changes only those. And the marks that show,
+      // hide, tick or fill a part without changing its text (hidden, inline style, aria state), in open shadow
+      // roots too: a wizard step shown by the hidden attribute, a bar drawn by its width, read as "nothing changed".
       let classes = 0
-      for (const element of doc.getElementsByTagName('*') as any) classes += typeof element.className === 'string' ? element.className.length : 0
-      const signature = `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}`
+      let marks = 0
+      let shadowText = 0
+      const visit = (root: any) => {
+        // The tool's own elements (the ghost cursor moves with every click) are not the page's change.
+        const own = [...root.querySelectorAll('[id^="__playwriter"]')]
+        for (const element of root.querySelectorAll('*') as any) {
+          if (own.some((node: any) => node.contains(element))) continue
+          if (typeof element.className === 'string') classes += element.className.length
+          let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (element.getAttribute('style')?.length ?? 0) * 4
+          for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) mark = mark * 3 + (element.getAttribute(name)?.length ?? 0)
+          marks = (marks * 31 + mark) % 2147483647
+          if (element.shadowRoot) {
+            shadowText += element.shadowRoot.textContent?.length ?? 0
+            visit(element.shadowRoot)
+          }
+        }
+      }
+      visit(doc)
+      // The text itself, not only its length: a table sorted by a click has the same text in another order.
+      let text = 0
+      const body = String(doc.body?.textContent ?? '').slice(0, 400000)
+      for (let index = 0; index < body.length; index++) text = (text * 31 + body.charCodeAt(index)) | 0
+      const signature = `${text}:${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}`
       return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature }
     },
   })) as PageActionState
+  return { ...state, styles: await styles }
 }
 
 /** A path segment that is an id, not a word: long, or made of letters, digits and code characters. */
@@ -1234,7 +1346,7 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
         : LOCATABLE_REGION_ROLES.has(list.role)
           ? `page.getByRole('${list.role}', { name: /^${start}/ }).first()`
           : `page.getByLabel(/^${start}/).first()`
-      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''}${list.key ? ` To collect rows: await collectRows({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 100 }).` : ' To collect rows: skill --ref snapshots --section "Collect a list".'}]`
+      return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.pitch && list.height / list.pitch > list.rows * 2 ? ` Its rows are ${list.pitch} px apart, about ${Math.round(list.height / list.pitch)} in all: row n starts (n - 1) × ${list.pitch} px from the top, so await scrollRegion({ locator: ${locator}, to: (n - 1) * ${list.pitch} }) brings it into view.` : ''}${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''}${list.key ? ` To collect rows: await collectRows({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 100 }).` : ' To collect rows: skill --ref snapshots --section "Collect a list".'}]`
     })
     .join('\n')
 }
@@ -1915,6 +2027,8 @@ export class PlaywrightExecutor {
         continue
       }
       const parts = describeStateChange(before, after)
+      const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
+      if (bars) parts.push(bars)
       // A submit or a button that did nothing at all: agents read on as if it had worked.
       if (!parts.length && this.clickedPages?.has(page) && before.signature && before.signature === after.signature) {
         parts.push('nothing on the page changed')
@@ -3434,7 +3548,7 @@ export class PlaywrightExecutor {
           options = { ...options, page: undefined, locator: given }
         }
         const usesLegacyView = options.interactiveOnly !== undefined || options.format === 'raw'
-        const {
+        let {
           page: targetPage,
           frame,
           locator,
@@ -3466,6 +3580,10 @@ export class PlaywrightExecutor {
         const navigatedAt = this.lastNavigationAt.get(resolvedPage)
         if (options.waitForLoad !== false && navigatedAt !== undefined && Date.now() - navigatedAt < SNAPSHOT_SETTLE_WINDOW_MS) {
           await this.settlePage(resolvedPage, SNAPSHOT_SETTLE_TIMEOUT_MS)
+        } else if (options.waitForLoad !== false && !frame && (await pageShowsBusy(resolvedPage))) {
+          // A submit that shows "Sending…" (aria-busy, a progress bar without a value): the snapshot taken then
+          // showed the busy state, and agents added a fixed wait and a second call for the result.
+          await this.settlePage(resolvedPage, SNAPSHOT_BUSY_WAIT_MS)
         }
         const frameNotes =
           !frame && mode !== undefined
@@ -3478,6 +3596,7 @@ export class PlaywrightExecutor {
                         describeHiddenRegions(resolvedPage).catch(() => ''),
                         describeDraggables(resolvedPage).catch(() => ''),
                         describeScrollingLists(resolvedPage).catch(() => ''),
+                        describeCssBars(resolvedPage).catch(() => ''),
                       ],
                 )
               )
@@ -3562,6 +3681,12 @@ export class PlaywrightExecutor {
             await this.settlePage(resolvedPage, SNAPSHOT_SETTLE_TIMEOUT_MS)
             captured = await capture().catch(() => captured)
           }
+        }
+        // A short page: its few lines of text (a code to type, a step title, a total) cost agents a second call
+        // in compact mode. Show them at once when they are few and no mode was asked for.
+        if (mode === 'interactive' && options.mode === undefined && !locator && captured.refs.length <= SMALL_PAGE_CONTROLS && (captured.hiddenText ?? 0) >= HIDDEN_TEXT_NOTE_MIN && (captured.hiddenText ?? 0) <= SMALL_PAGE_TEXT_LINES) {
+          mode = 'compact'
+          captured = await capture().catch(() => captured)
         }
         const { snapshot: rawSnapshot, refs, getSelectorForRef, hiddenText = 0 } = captured
         const snapshotStr = rawSnapshot.toWellFormed?.() ?? rawSnapshot
@@ -3669,9 +3794,11 @@ export class PlaywrightExecutor {
        * Scroll the region that holds an element. The scroller of a list is often a wrapper above it or a
        * child inside it, and setting scrollTop does not always load more rows: a wheel over it does.
        */
-      const scrollRegion = async (options: { locator?: Locator; ref?: string; page?: Page; by: number }) => {
-        if (typeof options?.by !== 'number' || !Number.isFinite(options.by)) {
-          throw new Error('scrollRegion requires by: a number of pixels, negative to scroll up.')
+      const scrollRegion = async (options: { locator?: Locator; ref?: string; page?: Page; by?: number; to?: number }) => {
+        // to: a position from the top, as for a row far down a long list whose row height is known.
+        const absolute = typeof options?.to === 'number' && Number.isFinite(options.to)
+        if (!absolute && (typeof options?.by !== 'number' || !Number.isFinite(options.by))) {
+          throw new Error('scrollRegion requires by: a number of pixels, negative to scroll up (or to: a position from the top).')
         }
         if (options.locator && !options.ref && (await options.locator.count()) === 0) {
           // A selector that matches nothing must not cost the whole timeout, but a list may still be rendering.
@@ -3719,6 +3846,9 @@ export class PlaywrightExecutor {
         if (!scroller) {
           throw new Error('scrollRegion: found no scrolling element at, above or inside the locator.')
         }
+        if (absolute) {
+          options = { ...options, by: options.to! - (await scroller.evaluate((element: any) => element.scrollTop)) }
+        }
         const read = () => {
           return scroller.evaluate((element: any) => {
             const view = (globalThis as any).window
@@ -3737,7 +3867,8 @@ export class PlaywrightExecutor {
         }
         const before = await read()
         await targetPage.mouse.move(before.x, before.y)
-        await targetPage.mouse.wheel(0, options.by)
+        const by = options.by ?? 0
+        await targetPage.mouse.wheel(0, by)
         let after = before
         for (let attempt = 0; attempt < 6; attempt++) {
           await sleep(100)
@@ -3746,9 +3877,15 @@ export class PlaywrightExecutor {
             break
           }
         }
-        if (after.top === before.top && after.height === before.height) {
+        const short = absolute && Math.abs(after.top - options.to!) > 2 && after.height - after.viewHeight >= options.to!
+        if (short) {
+          // A long jump the wheel did not finish: set the position itself.
+          await scroller.evaluate((element: any, to: number) => (element.scrollTop = to), options.to!)
+          await sleep(150)
+          after = await read()
+        } else if (after.top === before.top && after.height === before.height) {
           // The wheel went to something else, such as an overlay: scroll the element itself.
-          await scroller.evaluate((element: any, by: number) => element.scrollBy(0, by), options.by)
+          await scroller.evaluate((element: any, distance: number) => element.scrollBy(0, distance), by)
           await sleep(150)
           after = await read()
         }
@@ -4807,6 +4944,10 @@ export class PlaywrightExecutor {
             ? " One match is an <option> of a native <select>, which counts as visible even while it is closed: pick it with selectOption() on its select, and reach the custom list's option with page.locator('[role=option]', { hasText: ... }), which leaves native options out."
             : ''
           return `\n\n[HINT: Several elements match.${nativeOption} When only one of them is visible, add .filter({ visible: true }); otherwise narrow it to its container (a row, a dialog, a form) or take the ref from a snapshot. Add exact: true when one name only contains the other.]`
+        }
+        // A combobox that is a text field with a list of suggestions: selectOption has nothing to pick from.
+        if (/Element is not a <select> element/.test(message)) {
+          return "\n\n[HINT: This combobox is a text field that shows suggestions, not a <select>. Type into it with pressSequentially('…'), then click the suggestion: page.getByRole('option', { name: '…' }).click(). Enter often submits the form instead of picking.]"
         }
         if (/net::ERR_BLOCKED_BY_CLIENT/i.test(message)) {
           // Chrome's "Always use secure connections" warning page, or an extension that blocks the address.

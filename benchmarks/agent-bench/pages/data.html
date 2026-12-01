@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Data desk</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #f5f5f5 }
+section { max-width: 760px; margin: 20px auto; background: #fff; padding: 16px 24px; border-radius: 8px }
+#records { height: 360px; overflow: auto; position: relative; border: 1px solid #ccc }
+#records .row { position: absolute; left: 0; right: 0; height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-bottom: 1px solid #eee; box-sizing: border-box }
+#records .row button { margin-left: auto }
+table { border-collapse: collapse; width: 100% }
+th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left }
+th button { all: unset; cursor: pointer; font-weight: 700 }
+.icon { display: inline-block; width: 16px; height: 16px; background: #555; mask-size: cover; -webkit-mask-size: cover }
+.icon-pencil { -webkit-mask-image: linear-gradient(45deg, transparent 40%, #000 40%, #000 60%, transparent 60%) }
+.icon-trash { -webkit-mask-image: linear-gradient(#000 20%, transparent 20%, transparent 30%, #000 30%) }
+.files button { border: 1px solid #ccc; background: #fff; padding: 4px 6px; cursor: pointer }
+</style></head>
+<body data-app="data">
+<section>
+  <h2>Records</h2>
+  <p>5,000 customer records. Select one to open it.</p>
+  <div id="records" aria-label="Records"><div id="spacer"></div></div>
+  <p id="record-status" role="status"></p>
+</section>
+<section>
+  <h2>Cities</h2>
+  <table id="cities"><thead><tr><th aria-sort="none"><button data-key="city">City</button></th><th aria-sort="none"><button data-key="pop">Population</button></th><th>Action</th></tr></thead><tbody></tbody></table>
+  <p id="city-status" role="status"></p>
+</section>
+<section>
+  <h2>Reward</h2>
+  <reward-card></reward-card>
+  <p id="reward-status" role="status"></p>
+</section>
+<section>
+  <h2>Files</h2>
+  <table class="files"><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id="files"></tbody></table>
+  <p id="file-status" role="status"></p>
+</section>
+<script src="/common.js"></script>
+<script>
+const first = ['Ava', 'Ben', 'Chloe', 'Dan', 'Eve', 'Finn', 'Gia', 'Hugo', 'Ivy', 'Jon', 'Kai', 'Lena']
+const last = ['Stone', 'Rivers', 'Hale', 'Moss', 'Price', 'Lane', 'Frost', 'Wood']
+const nameOf = (n) => first[(n * 7) % first.length] + ' ' + last[(n * 3) % last.length]
+const ROW = 36, TOTAL = 5000
+const records = document.getElementById('records')
+document.getElementById('spacer').style.height = ROW * TOTAL + 'px'
+const draw = () => {
+  records.querySelectorAll('.row').forEach((r) => r.remove())
+  const start = Math.max(1, Math.floor(records.scrollTop / ROW) - 2)
+  for (let n = start; n < Math.min(TOTAL + 1, start + 16); n++) {
+    const row = document.createElement('div')
+    row.className = 'row'
+    row.style.top = (n - 1) * ROW + 'px'
+    row.innerHTML = '<span></span><button>Select</button>'
+    row.querySelector('span').textContent = 'Record ' + n + ' · ' + nameOf(n)
+    row.querySelector('button').setAttribute('aria-label', 'Select record ' + n)
+    row.querySelector('button').addEventListener('click', (e) => {
+      document.getElementById('record-status').textContent = 'Opened record ' + n + ' (' + nameOf(n) + ')'
+      report('record', n, e)
+    })
+    records.append(row)
+  }
+}
+records.addEventListener('scroll', draw)
+draw()
+
+const cities = [['Lisbon', 545000], ['Oslo', 709000], ['Vienna', 1982000], ['Prague', 1357000], ['Dublin', 592000], ['Warsaw', 1863000], ['Madrid', 3332000], ['Riga', 605000], ['Athens', 664000], ['Rome', 2761000], ['Berlin', 3755000], ['Sofia', 1236000]]
+let sortKey = null, dir = 1
+const tbody = document.querySelector('#cities tbody')
+const drawCities = () => {
+  const rows = [...cities]
+  if (sortKey) rows.sort((a, b) => (sortKey === 'city' ? a[0].localeCompare(b[0]) : a[1] - b[1]) * dir)
+  tbody.innerHTML = ''
+  for (const [city, pop] of rows) {
+    const tr = document.createElement('tr')
+    tr.innerHTML = '<td></td><td></td><td><button>Pick</button></td>'
+    tr.cells[0].textContent = city
+    tr.cells[1].textContent = pop.toLocaleString('en-US')
+    tr.querySelector('button').addEventListener('click', (e) => {
+      document.getElementById('city-status').textContent = 'Picked ' + city
+      report('city', city, e)
+    })
+    tbody.append(tr)
+  }
+  document.querySelectorAll('#cities th').forEach((th) => {
+    const key = th.querySelector('button')?.dataset.key
+    if (key) th.setAttribute('aria-sort', key === sortKey ? (dir === 1 ? 'ascending' : 'descending') : 'none')
+  })
+}
+document.querySelectorAll('#cities th button').forEach((b) => b.addEventListener('click', () => {
+  if (sortKey === b.dataset.key) dir = -dir
+  else { sortKey = b.dataset.key; dir = 1 }
+  drawCities()
+}))
+drawCities()
+
+customElements.define('reward-card', class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' })
+    root.innerHTML = '<style>.track{width:300px;height:14px;background:#ddd;border-radius:7px;overflow:hidden}.fill{height:100%;background:#2a9d8f;width:20%}</style><p>Fill the bar to unlock your reward.</p><div class="track"><div class="fill"></div></div><button id="boost">Boost</button> <button id="claim" disabled>Claim reward</button>'
+    let pct = 20
+    const fill = root.querySelector('.fill')
+    root.getElementById('boost').addEventListener('click', () => {
+      pct = Math.min(100, pct + 20)
+      fill.style.width = pct + '%'
+      root.getElementById('claim').disabled = pct < 100
+    })
+    root.getElementById('claim').addEventListener('click', (e) => {
+      document.getElementById('reward-status').textContent = 'Reward claimed'
+      report('claim', pct, e)
+    })
+  }
+})
+
+const files = [['budget-2026.xlsx', '48 KB'], ['report-final-v2.pdf', '1.3 MB'], ['report-final.pdf', '1.2 MB'], ['notes.txt', '3 KB'], ['logo.png', '220 KB']]
+const fileBody = document.getElementById('files')
+for (const [name, size] of files) {
+  const tr = document.createElement('tr')
+  tr.innerHTML = '<td></td><td></td><td><button class="edit"><i class="icon icon-pencil"></i></button> <button class="remove"><i class="icon icon-trash"></i></button></td>'
+  tr.cells[0].textContent = name
+  tr.cells[1].textContent = size
+  tr.querySelector('.edit').addEventListener('click', () => (document.getElementById('file-status').textContent = 'Editing ' + name))
+  tr.querySelector('.remove').addEventListener('click', (e) => {
+    tr.remove()
+    document.getElementById('file-status').textContent = 'Deleted ' + name
+    report('delete-file', name, e)
+  })
+  fileBody.append(tr)
+}
+</script>
+</body></html>

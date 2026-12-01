@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Contact hub</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #eef2f5 }
+section { max-width: 760px; margin: 20px auto; background: #fff; padding: 16px 24px; border-radius: 8px }
+iframe { width: 100%; height: 330px; border: 1px solid #ccc }
+.code input { width: 36px; height: 44px; font-size: 22px; text-align: center; margin-right: 6px }
+.addons { position: relative; display: inline-block }
+.addons ul { position: absolute; margin: 0; padding: 4px 0; background: #fff; border: 1px solid #999; min-width: 200px; z-index: 3 }
+.addons li { list-style: none; padding: 6px 10px; cursor: pointer }
+.addons li[aria-selected="true"]::before { content: "✓ " }
+button { font: inherit; padding: 6px 14px; margin-top: 10px }
+</style></head>
+<body data-app="frames">
+<section>
+  <h2>Contact us</h2>
+  <iframe src="/frame-contact" title="Contact form"></iframe>
+  <p id="contact-status" role="status"></p>
+</section>
+<section>
+  <h2>Verify your phone</h2>
+  <p>We sent a code to your phone. Your code is <b id="the-code"></b>.</p>
+  <div class="code" role="group" aria-label="Verification code"></div>
+  <button id="verify">Verify</button> <span id="verify-status" role="status"></span>
+</section>
+<section>
+  <h2>Plan</h2>
+  <label for="plan">Plan</label>
+  <select id="plan"><option>Free</option><option>Pro</option><option>Team</option></select>
+  <p>Add-ons:
+    <span class="addons"><button id="addons-btn" aria-haspopup="listbox" aria-expanded="false">Choose add-ons</button>
+    <ul id="addons-list" role="listbox" aria-multiselectable="true" aria-label="Add-ons" hidden><li role="option" aria-selected="false">Pro</li><li role="option" aria-selected="false">Backup</li><li role="option" aria-selected="false">Analytics</li><li role="option" aria-selected="false">Team</li></ul></span>
+  </p>
+  <p id="addons-chosen">No add-ons</p>
+  <button id="save-plan">Save plan</button> <span id="plan-status" role="status"></span>
+</section>
+<script src="/common.js"></script>
+<script>
+const code = String(Math.floor(100000 + Math.random() * 900000))
+document.getElementById('the-code').textContent = code
+const group = document.querySelector('.code')
+for (let i = 0; i < 6; i++) {
+  const input = document.createElement('input')
+  input.maxLength = 1
+  input.inputMode = 'numeric'
+  input.setAttribute('aria-label', 'Digit ' + (i + 1))
+  group.append(input)
+}
+const boxes = [...group.querySelectorAll('input')]
+boxes.forEach((box, i) => {
+  box.addEventListener('input', () => {
+    box.value = box.value.replace(/\D/g, '').slice(-1)
+    if (box.value && i < 5) boxes[i + 1].focus()
+  })
+  box.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !box.value && i > 0) boxes[i - 1].focus() })
+})
+document.getElementById('verify').addEventListener('click', (e) => {
+  const entered = boxes.map((b) => b.value).join('')
+  const ok = entered === code
+  document.getElementById('verify-status').textContent = ok ? 'Phone verified' : 'Wrong code'
+  report('code', { ok, entered }, e)
+})
+const btn = document.getElementById('addons-btn')
+const list = document.getElementById('addons-list')
+btn.addEventListener('click', () => { list.hidden = !list.hidden; btn.setAttribute('aria-expanded', String(!list.hidden)) })
+const chosen = () => [...list.querySelectorAll('[aria-selected=true]')].map((o) => o.textContent)
+list.querySelectorAll('li').forEach((li) => li.addEventListener('click', () => {
+  li.setAttribute('aria-selected', String(li.getAttribute('aria-selected') !== 'true'))
+  document.getElementById('addons-chosen').textContent = chosen().length ? 'Add-ons: ' + chosen().join(', ') : 'No add-ons'
+}))
+document.getElementById('save-plan').addEventListener('click', (e) => {
+  list.hidden = true
+  document.getElementById('plan-status').textContent = 'Plan saved'
+  report('plan', { plan: document.getElementById('plan').value, addons: chosen().sort() }, e)
+})
+window.addEventListener('message', (e) => {
+  if (e.data?.type !== 'contact') return
+  document.getElementById('contact-status').textContent = 'Thanks, ' + e.data.value.name + '! We will write to you.'
+})
+</script>
+</body></html>

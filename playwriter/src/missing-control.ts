@@ -506,7 +506,33 @@ function coveringElement(el: any): string {
     if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) overlay = node
   }
   const selectorOf = (node: any) => (node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`)
-  const removable = overlay ? `; if it has no close control, remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove())` : ''
+  // Its own close control first, in its frame too (ads draw theirs in an iframe): removing an overlay can
+  // leave the page marked aria-hidden or break what the overlay was for.
+  const CLOSE = /close|dismiss|no,? thanks|not now|skip|×|✕|✖/i
+  const label = (node: any) => String(node.getAttribute('aria-label') || node.textContent || node.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40)
+  const findClose = (root: any) => [...root.querySelectorAll('button, [role=button], a, [aria-label]')].find((node: any) => CLOSE.test(label(node)))
+  let closer = ''
+  if (overlay) {
+    const own = findClose(overlay)
+    const frame = own ? null : overlay.querySelector('iframe')
+    let inner: any
+    try {
+      inner = frame?.contentDocument && findClose(frame.contentDocument)
+    } catch {}
+    const frameLocator = frame ? `page.frameLocator(${JSON.stringify(selectorOf(overlay) + ' iframe')})` : ''
+    closer = own
+      ? `its button "${label(own)}"`
+      : inner
+        ? `its button "${label(inner)}", inside its frame: ${frameLocator}.getByRole('button', { name: ${JSON.stringify(label(inner))} })`
+        : frame
+          ? `its close button, likely inside its frame: ${frameLocator}.getByRole('button', { name: /close/i })`
+          : ''
+  }
+  const removable = closer
+    ? `; close it with ${closer}`
+    : overlay
+      ? `; if it has no close control, remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove())`
+      : ''
   const dialogs = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal'
   const box = hit.closest(dialogs)
   if (box) return describe(box) + removable
@@ -519,6 +545,28 @@ function coveringElement(el: any): string {
  * A full-page overlay (an ad between pages, a popup) that marked the rest of the page aria-hidden="true": role
  * queries then see only the overlay's controls, and the names an error lists are the overlay's. '' when none.
  */
+/**
+ * How to close a full-page overlay: a close control in it, or in its frame (ads draw theirs in an iframe, where
+ * a page locator does not reach). Runs in the page on the overlay element.
+ */
+function overlayCloser(overlay: any, selector: string): string {
+  const CLOSE = /close|dismiss|no,? thanks|not now|skip|continue to|×|✕|✖/i
+  const nameOf = (el: any) => String(el.getAttribute('aria-label') || el.textContent || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40)
+  const find = (root: any) => [...root.querySelectorAll('button, [role=button], a, [aria-label]')].find((el: any) => CLOSE.test(nameOf(el)))
+  const own = find(overlay)
+  if (own) return `its button "${nameOf(own)}": page.locator(${JSON.stringify(selector)}).getByRole('button', { name: ${JSON.stringify(nameOf(own))} })`
+  const frame = overlay.querySelector('iframe')
+  if (!frame) return ''
+  const frameSelector = JSON.stringify(`${selector} iframe`)
+  let inner: any
+  try {
+    inner = frame.contentDocument && find(frame.contentDocument)
+  } catch {}
+  return inner
+    ? `its button "${nameOf(inner)}", inside its frame: page.frameLocator(${frameSelector}).getByRole('button', { name: ${JSON.stringify(nameOf(inner))} })`
+    : `its close button, likely inside its frame: page.frameLocator(${frameSelector}).getByRole('button', { name: /close/i })`
+}
+
 async function pageVeil(locator: Locator): Promise<string> {
   const found = await lookupFrame(locator)
     .evaluate(() => {
@@ -543,7 +591,16 @@ async function pageVeil(locator: Locator): Promise<string> {
     })
     .catch(() => null)
   if (!found) return ''
-  return `Most of the page (${found.veiled.join(', ')}) is under aria-hidden="true", set by the overlay ${found.overlay} over it (an ad or popup between pages): role queries see only the overlay's controls. Close it (its close button, or keyboard.press('Escape')) or load the page again: await page.goto(page.url().split('#')[0]). `
+  const closer = await closerOf(locator, found.overlay)
+  return `Most of the page (${found.veiled.join(', ')}) is under aria-hidden="true", set by the overlay ${found.overlay} over it (an ad or popup between pages): role queries see only the overlay's controls. Close it with ${closer || "its close button, or keyboard.press('Escape')"}, or load the page again: await page.goto(page.url().split('#')[0]). `
+}
+
+async function closerOf(locator: Locator, selector: string): Promise<string> {
+  return (await lookupFrame(locator)
+    .locator(selector)
+    .first()
+    .evaluate(overlayCloser, selector, { timeout: 1500 })
+    .catch(() => '')) as string
 }
 
 /** Calls that type into a field: they wait for it to be editable. */
@@ -617,8 +674,9 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
         )
         .catch(() => null)
       if (veiled) {
+        const closer = veiled.overlay ? await closerOf(locator, veiled.overlay) : ''
         return veiled.overlay
-          ? `The page has ${asked.role} "${name}" on screen, but aria-hidden="true" on ${veiled.hidden} hides it from role queries: the overlay ${veiled.overlay} over the page set it (an ad or popup between pages). Close the overlay (its close button, or keyboard.press('Escape')) or load the page again: await page.goto(page.url().split('#')[0]). `
+          ? `The page has ${asked.role} "${name}" on screen, but aria-hidden="true" on ${veiled.hidden} hides it from role queries: the overlay ${veiled.overlay} over the page set it (an ad or popup between pages). Close the overlay with ${closer || "its close button, or keyboard.press('Escape')"}, or load the page again: await page.goto(page.url().split('#')[0]). `
           : `The page has ${asked.role} "${name}" on screen, but aria-hidden="true" on ${veiled.hidden} hides it from role queries: something open over the page may have set it; close it, or use a CSS or text locator. `
       }
       return `The page has ${asked.role} "${name}" but it is hidden: it may appear once a field above is valid or loses focus (press Tab), or after another step. `

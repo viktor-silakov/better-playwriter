@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sign-up wizard</title>
+<style>
+body { margin: 0; font: 16px system-ui, sans-serif; background: #f3f0fa }
+main { max-width: 560px; margin: 32px auto; background: #fff; padding: 24px; border-radius: 10px }
+label { display: block; margin-top: 12px; font-weight: 600 }
+input { font: inherit; padding: 6px 8px; width: 300px }
+.next { text-transform: uppercase; letter-spacing: .05em; margin-top: 16px; padding: 8px 18px; font: inherit; background: #5b3fd1; color: #fff; border: 0; border-radius: 6px }
+.cards { display: flex; gap: 12px; margin-top: 12px }
+.card { border: 2px solid #ccc; border-radius: 8px; padding: 12px 16px; cursor: pointer; width: 140px }
+.card[aria-checked="true"] { border-color: #5b3fd1; background: #efeafd }
+.err { color: #b00020; display: block; min-height: 1.2em }
+.busy { display: inline-block; width: 16px; height: 16px; border: 3px solid #ccc; border-top-color: #5b3fd1; border-radius: 50%; animation: spin 1s linear infinite }
+@keyframes spin { to { transform: rotate(360deg) } }
+</style></head>
+<body data-app="wizard">
+<main>
+  <p id="step-label">Step 1 of 3</p>
+  <section id="s1">
+    <h1>Create your account</h1>
+    <label for="email">Work email</label><input id="email" type="email" autocomplete="off">
+    <button class="next" id="next1" style="display:none">Continue</button>
+  </section>
+  <section id="s2" hidden>
+    <h1>Pick a plan</h1>
+    <div class="cards" role="radiogroup" aria-label="Plan">
+      <div class="card" role="radio" aria-checked="false" tabindex="0" data-plan="starter"><b>Starter</b><br>$0 / month</div>
+      <div class="card" role="radio" aria-checked="false" tabindex="-1" data-plan="growth"><b>Growth</b><br>$29 / month</div>
+    </div>
+    <span class="err" id="plan-err"></span>
+    <button class="next" id="next2">Continue</button>
+  </section>
+  <section id="s3" hidden>
+    <h1>Billing address</h1>
+    <label for="street">Street</label><input id="street">
+    <label for="city">City</label><input id="city">
+    <label for="zip">ZIP code</label><input id="zip" inputmode="numeric"><span class="err" id="zip-err"></span>
+    <button class="next" id="submit">Submit application</button>
+  </section>
+  <section id="done" hidden><h1>Application received</h1><p id="ref"></p></section>
+</main>
+<script src="/common.js"></script>
+<script>
+const email = document.getElementById('email')
+email.addEventListener('input', () => {
+  document.getElementById('next1').style.display = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email.value.trim()) ? '' : 'none'
+})
+const go = (from, to, n) => { document.getElementById(from).hidden = true; document.getElementById(to).hidden = false; document.getElementById('step-label').textContent = 'Step ' + n + ' of 3' }
+document.getElementById('next1').addEventListener('click', () => go('s1', 's2', 2))
+let plan = ''
+const cards = [...document.querySelectorAll('.card')]
+const pick = (card) => { cards.forEach((c) => { c.setAttribute('aria-checked', String(c === card)); c.tabIndex = c === card ? 0 : -1 }); plan = card.dataset.plan; document.getElementById('plan-err').textContent = '' }
+cards.forEach((card) => {
+  card.addEventListener('click', () => pick(card))
+  card.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); pick(card) } })
+})
+document.getElementById('next2').addEventListener('click', () => {
+  if (!plan) { document.getElementById('plan-err').textContent = 'Choose a plan'; return }
+  go('s2', 's3', 3)
+})
+document.getElementById('submit').addEventListener('click', async (e) => {
+  const zip = document.getElementById('zip')
+  const err = document.getElementById('zip-err')
+  if (!/^\d{5}$/.test(zip.value.trim())) { err.textContent = 'ZIP code must be 5 digits'; zip.setAttribute('aria-invalid', 'true'); return }
+  err.textContent = ''
+  zip.removeAttribute('aria-invalid')
+  const button = e.currentTarget
+  button.disabled = true
+  button.insertAdjacentHTML('afterend', ' <span class="busy" aria-busy="true" aria-label="Sending"></span>')
+  const trusted = e.isTrusted
+  await fetch('/api/slow?ms=3500')
+  document.querySelector('.busy')?.remove()
+  const value = { email: email.value.trim(), plan, street: document.getElementById('street').value.trim(), city: document.getElementById('city').value.trim(), zip: zip.value.trim() }
+  go('s3', 'done', 3)
+  document.getElementById('ref').textContent = 'Your reference is WZ-' + (1000 + Math.floor(Math.random() * 9000))
+  report('apply', value, { isTrusted: trusted })
+})
+</script>
+</body></html>

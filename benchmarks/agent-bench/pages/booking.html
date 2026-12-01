@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Clinic booking</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #eef4f1 }
+main { max-width: 640px; margin: 24px auto; background: #fff; padding: 20px 24px; border-radius: 8px }
+.picker { position: relative; display: inline-block }
+.cal { position: absolute; top: 110%; left: 0; background: #fff; border: 1px solid #999; padding: 8px; z-index: 4; width: 260px }
+.cal .head { display: flex; justify-content: space-between; align-items: center }
+.cal table { width: 100%; border-collapse: collapse; text-align: center }
+.cal td span { display: block; padding: 4px; cursor: pointer; border-radius: 4px }
+.cal td span:hover { background: #def }
+.cal td span.off { color: #bbb; cursor: default }
+.slots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
+.slot { padding: 6px 10px; border: 1px solid #2a7; border-radius: 16px; cursor: pointer; user-select: none }
+.slot.taken { border-color: #ccc; color: #aaa; text-decoration: line-through; cursor: not-allowed }
+.slot.chosen { background: #2a7; color: #fff }
+label { display: block; margin-top: 12px; font-weight: 600 }
+input, textarea { font: inherit; padding: 5px 8px }
+.drop { border: 2px dashed #999; padding: 16px; text-align: center; margin-top: 6px; position: relative }
+.drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer }
+button { font: inherit; padding: 6px 14px; margin-top: 14px }
+</style></head>
+<body data-app="booking">
+<main>
+  <h1>Book a visit</h1>
+  <label>Visit date</label>
+  <div class="picker"><input id="date" readonly placeholder="Pick a date" aria-label="Visit date"><div class="cal" hidden></div></div>
+  <div><b>Time</b><div class="slots" id="slots"><em>Pick a date first</em></div></div>
+  <label for="reason">Reason for visit</label><textarea id="reason" rows="3" cols="40"></textarea>
+  <label>Insurance card (photo or PDF)</label>
+  <div class="drop">Drop a file here or click to choose<input type="file" id="card" accept=".png,.jpg,.pdf"></div>
+  <p id="file-name"></p>
+  <button id="book">Book visit</button>
+  <p id="msg" role="status"></p>
+</main>
+<script src="/common.js"></script>
+<script>
+const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+const cal = document.querySelector('.cal')
+const input = document.getElementById('date')
+let view = new Date(2026, 11, 1)
+let picked = null
+let slot = ''
+const draw = () => {
+  const y = view.getFullYear(), m = view.getMonth()
+  const first = new Date(y, m, 1).getDay(), days = new Date(y, m + 1, 0).getDate()
+  let html = '<div class="head"><button type="button" class="prev" aria-label="Previous month">‹</button><b>' + months[m] + ' ' + y + '</b><button type="button" class="next" aria-label="Next month">›</button></div><table><tr><th>Su</th><th>Mo</th><th>Tu</th><th>We</th><th>Th</th><th>Fr</th><th>Sa</th></tr><tr>'
+  for (let i = 0; i < first; i++) html += '<td></td>'
+  for (let d = 1; d <= days; d++) {
+    const weekend = (first + d - 1) % 7 === 0 || (first + d - 1) % 7 === 6
+    html += '<td><span data-d="' + d + '"' + (weekend ? ' class="off"' : '') + '>' + d + '</span></td>'
+    if ((first + d) % 7 === 0) html += '</tr><tr>'
+  }
+  cal.innerHTML = html + '</tr></table>'
+  cal.querySelector('.prev').onclick = () => { view = new Date(y, m - 1, 1); draw() }
+  cal.querySelector('.next').onclick = () => { view = new Date(y, m + 1, 1); draw() }
+  cal.querySelectorAll('span[data-d]:not(.off)').forEach((s) => s.addEventListener('click', () => {
+    picked = new Date(y, m, Number(s.dataset.d))
+    input.value = String(picked.getDate()).padStart(2, '0') + '.' + String(picked.getMonth() + 1).padStart(2, '0') + '.' + picked.getFullYear()
+    cal.hidden = true
+    slots()
+  }))
+}
+input.addEventListener('click', () => { cal.hidden = !cal.hidden; if (!cal.hidden) draw() })
+const slots = () => {
+  const box = document.getElementById('slots')
+  box.innerHTML = ''
+  slot = ''
+  setTimeout(() => {
+    for (const [time, taken] of [['09:00', true], ['09:30', false], ['10:00', true], ['10:30', false], ['11:00', false], ['14:00', true], ['14:30', false]]) {
+      const s = document.createElement('div')
+      s.className = 'slot' + (taken ? ' taken' : '')
+      s.textContent = time
+      if (!taken) s.addEventListener('click', () => { box.querySelectorAll('.slot').forEach((x) => x.classList.remove('chosen')); s.classList.add('chosen'); slot = time })
+      box.append(s)
+    }
+  }, 900)
+}
+document.getElementById('card').addEventListener('change', (e) => (document.getElementById('file-name').textContent = e.target.files[0]?.name || ''))
+document.getElementById('book').addEventListener('click', (e) => {
+  const msg = document.getElementById('msg')
+  if (!picked || !slot) { msg.textContent = 'Choose a date and a time'; return }
+  const file = document.getElementById('card').files[0]
+  const value = { date: picked.getFullYear() + '-' + String(picked.getMonth() + 1).padStart(2, '0') + '-' + String(picked.getDate()).padStart(2, '0'), time: slot, reason: document.getElementById('reason').value.trim(), file: file ? file.name : '' }
+  msg.textContent = 'Booked for ' + input.value + ' at ' + slot
+  report('book', value, e)
+})
+</script>
+</body></html>

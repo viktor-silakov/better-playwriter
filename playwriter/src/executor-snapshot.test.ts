@@ -843,7 +843,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
   it('says what text an interactive snapshot leaves out and finds a split price', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
-      await p.setContent('<main>' + [1, 2, 3, 4].map((i) => '<article><h3>Item ' + i + '</h3><p>A long description of item number ' + i + ' that is not a control.</p><div class="price">$<!-- -->' + i + '9.99</div><button>Add to cart</button></article>').join('') + '<div draggable="true">Card A</div><div draggable="true">Card B</div></main>')
+      await p.setContent('<main>' + [1, 2, 3, 4, 5, 6, 7, 8].map((i) => '<article><h3>Item ' + i + '</h3><p>A long description of item number ' + i + ' that is not a control.</p><div class="price">$<!-- -->' + i + '9.99</div><button>Add to cart</button></article>').join('') + '<div draggable="true">Card A</div><div draggable="true">Card B</div></main>')
       const view = await snapshot({ page: p })
       const found = await snapshot({ page: p, search: /\\$\\d/ })
       await p.close()
@@ -977,7 +977,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
         window.scrollTo(0, document.querySelector('#src').offsetTop - 60)
       })
       const dragged = await p.locator('#src').dragTo(p.locator('#dst'), { timeout: 10000 }).then(() => p.locator('#dst').innerText(), (error) => error.message)
-      await p.setContent('<main aria-hidden="true"><h1>Sign in</h1><button>Login</button></main><ins id="ad" style="position:fixed;inset:0;background:#0006"><iframe style="width:100%;height:100%;border:0"></iframe></ins>')
+      await p.setContent('<main aria-hidden="true"><h1>Sign in</h1><button>Login</button></main><ins id="ad" style="position:fixed;inset:0;background:#0006"><iframe style="width:100%;height:100%;border:0" srcdoc="<button>Close ad</button>"></iframe></ins>')
       const started = Date.now()
       const veiled = await p.getByRole('button', { name: 'Login' }).click({ timeout: 20000 }).then(() => 'clicked', (error) => error.message)
       const veiledMs = Date.now() - started
@@ -990,9 +990,94 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(parsed.dragged).toBe('Dropped')
     expect(parsed.veiled).toContain('The page has button "Login" on screen, but aria-hidden="true" on main hides it from role queries: the overlay #ad over the page set it')
     expect(parsed.veiled).not.toContain('field above')
+    expect(parsed.veiled).toContain('Close the overlay with its button "Close ad", inside its frame: page.frameLocator("#ad iframe")')
     expect(parsed.veiledMs).toBeLessThan(12000)
     expect(parsed.unnamed).toContain('Most of the page (main) is under aria-hidden="true", set by the overlay #ad over it')
   }, 90000)
+
+  it('shows sort order, placeholders, icon classes and nested frames, and counts a hidden-attribute step as a change', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
+      await p.waitForTimeout(300)
+      console.log(await snapshot({ page: p }))
+      console.log(await p.getByRole('combobox', { name: 'Town' }).selectOption('Oslo', { timeout: 3000 }).then(() => 'picked', (error) => 'error ' + error.message.split('\\n')[0]))
+      state.wp = p
+    `, { timeout: 30000 })
+    expect(result.text).toContain('button "Size" [sort=descending]')
+    expect(result.text).toContain('class "edit bi-pencil"')
+    expect(result.text).toContain('class "remove bi-trash"')
+    expect(result.text).toContain('textbox "Due date" [placeholder="MM/DD/YYYY"]')
+    expect(result.text).toMatch(/it has button "Send", iframe "Inner" \(page\.frames\(\)\[\d\]\)/)
+    expect(result.text).toContain('combobox "Town" [text field: type, then click an option]')
+    expect(result.text).not.toContain('in section')
+    const step = await executor.execute(`await state.wp.getByRole('button', { name: 'Continue' }).click()`, { timeout: 30000 })
+    expect(step.text).not.toContain('nothing on the page changed')
+    await executor.execute(`await state.wp.setContent('<div class="track" style="width:200px"><div class="fill" style="width:20%;height:8px;background:#2a9"></div></div><button onclick="document.querySelector(\\'.fill\\').style.width = \\'40%\\'">Boost</button>')`, { timeout: 30000 })
+    const bar = await executor.execute(`await state.wp.getByRole('button', { name: 'Boost' }).click()`, { timeout: 30000 })
+    await executor.execute(`await state.wp.close()`, { timeout: 30000 })
+    expect(bar.text).toContain('div.fill width 20% → 40%')
+    const bars = await executor.execute(`const p = await context.newPage(); await p.setContent('<div class="track" style="width:200px"><div class="fill" style="width:60%;height:8px"></div></div><button>Go</button>'); const s = await snapshot({ page: p }); await p.close(); return s`, { timeout: 30000 })
+    expect(bars.text).toContain('[bars drawn with CSS, not in the accessibility tree: div.fill width 60%.')
+    const hint = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<input aria-label="Town" role="combobox">')
+        await p.getByRole('combobox', { name: 'Town' }).selectOption('Oslo', { timeout: 3000 })
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(hint.text).toContain('This combobox is a text field that shows suggestions')
+  }, 90000)
+
+  it('says how far apart the rows of a long virtual list are, and scrollRegion goes to a position', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent('<div id="box" aria-label="Records" style="height:300px;overflow:auto;position:relative"><div style="height:' + 36 * 3000 + 'px"></div></div>')
+      await p.evaluate(() => {
+        const box = document.getElementById('box')
+        const draw = () => {
+          box.querySelectorAll('.row').forEach((row) => row.remove())
+          const start = Math.floor(box.scrollTop / 36)
+          for (let n = start + 1; n < start + 12; n++) {
+            const row = document.createElement('div')
+            row.className = 'row'
+            row.style.cssText = 'position:absolute;left:0;right:0;height:36px;top:' + (n - 1) * 36 + 'px'
+            row.innerHTML = '<button>Open ' + n + '</button>'
+            box.append(row)
+          }
+        }
+        box.addEventListener('scroll', draw)
+        draw()
+      })
+      console.log(await snapshot({ page: p }))
+      await scrollRegion({ locator: p.getByLabel('Records'), to: (2500 - 1) * 36 })
+      console.log('found ' + await p.getByRole('button', { name: 'Open 2500', exact: true }).count())
+      await p.close()
+    `, { timeout: 30000 })
+    expect(result.text).toContain('Its rows are 36 px apart, about 3000 in all')
+    expect(result.text).toContain('found 1')
+  }, 60000)
+
+  it('shows a short page with its text at once, waits out a busy mark, and counts a sort as a change', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      state.sp = p
+      await p.setContent('<h1>Verify</h1><p>Your code is 4821.</p><p>It expires in 5 minutes.</p><p>Step 2 of 3</p><button>Verify</button>')
+      console.log(await snapshot({ page: p }))
+      await p.setContent('<button onclick="const s = document.createElement(\\'span\\'); s.setAttribute(\\'aria-busy\\', \\'true\\'); s.textContent = \\'Sending\\'; document.body.append(s); setTimeout(() => { s.remove(); const d = document.createElement(\\'p\\'); d.textContent = \\'Reference WZ-77\\'; document.body.append(d) }, 2500)">Submit</button>')
+      await p.getByRole('button', { name: 'Submit' }).click()
+      console.log(await snapshot({ page: p, mode: 'compact', showDiffSinceLastCall: false }))
+      await p.setContent('<table><tbody><tr><td>b</td></tr><tr><td>a</td></tr></tbody></table><button onclick="const t = document.querySelector(\\'tbody\\'); t.append(t.firstElementChild)">Sort</button>')
+    `, { timeout: 30000 })
+    expect(result.text).toContain('Your code is 4821.')
+    expect(result.text).not.toContain('lines of page text are not shown')
+    expect(result.text).toContain('Reference WZ-77')
+    const sorted = await executor.execute(`await state.sp.getByRole('button', { name: 'Sort' }).click()`, { timeout: 30000 })
+    await executor.execute(`await state.sp.close()`, { timeout: 30000 })
+    expect(sorted.text).not.toContain('nothing on the page changed')
+  }, 60000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`

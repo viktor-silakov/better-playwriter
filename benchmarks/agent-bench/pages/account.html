@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Account</title>
+<style>
+body { margin: 0; font: 16px system-ui, sans-serif; background: #f4f4f6 }
+header { background: #333; color: #fff; padding: 12px 24px }
+main { max-width: 640px; margin: 24px auto; background: #fff; padding: 24px; border-radius: 8px }
+label { display: block; margin-top: 12px; font-weight: 600 }
+input { font: inherit; padding: 6px 8px; width: 280px }
+button { font: inherit; margin-top: 12px; padding: 6px 14px }
+#promo-layer { position: fixed; inset: 0; background: #000a; z-index: 1000; display: flex; align-items: center; justify-content: center }
+#promo-layer iframe { width: 520px; height: 360px; border: 0; background: #fff; border-radius: 8px }
+.draft { display: flex; gap: 12px; align-items: center; border: 1px solid #ccc; padding: 8px 12px; border-radius: 6px; margin-top: 8px }
+.draft button { margin: 0 }
+</style></head>
+<body data-app="account">
+<header>Account center</header>
+<main id="main">
+  <section id="login">
+    <h1>Sign in</h1>
+    <form id="login-form">
+      <label for="user">Username</label><input id="user" autocomplete="off">
+      <label for="pass">Password</label><input id="pass" type="password">
+      <button type="submit">Sign in</button>
+      <p id="login-err" role="alert" style="color:#b00020"></p>
+    </form>
+  </section>
+  <section id="profile" hidden>
+    <h1>Your profile</h1>
+    <label for="display">Display name</label><input id="display" value="demo user">
+    <br><button id="save-profile">Save profile</button> <span id="profile-status" role="status"></span>
+    <h2>Drafts</h2>
+    <div id="drafts"></div>
+    <p><a href="#" id="signout">Sign out</a></p>
+  </section>
+</main>
+<script src="/common.js"></script>
+<script>
+const show = () => {
+  document.getElementById('login').hidden = true
+  document.getElementById('profile').hidden = false
+}
+window.closeVeil = () => {
+  document.getElementById('promo-layer')?.remove()
+  document.getElementById('main').removeAttribute('aria-hidden')
+  history.replaceState(null, '', location.pathname)
+}
+const veil = () => {
+  if (sessionStorage.getItem('promoShown')) return
+  sessionStorage.setItem('promoShown', '1')
+  const layer = document.createElement('div')
+  layer.id = 'promo-layer'
+  const frame = document.createElement('iframe')
+  frame.title = 'Advertisement'
+  frame.srcdoc = '<body style="font:16px system-ui;padding:24px"><h2>Upgrade to Premium</h2><p>Get unlimited drafts and priority support.</p><button onclick="parent.closeVeil()">Close offer</button></body>'
+  layer.append(frame)
+  document.getElementById('main').setAttribute('aria-hidden', 'true')
+  document.body.append(layer)
+  history.replaceState(null, '', location.pathname + '#promo')
+}
+if (sessionStorage.getItem('signedIn')) show()
+document.getElementById('login-form').addEventListener('submit', (e) => {
+  e.preventDefault()
+  if (document.getElementById('user').value === 'demo' && document.getElementById('pass').value === 'demo123') {
+    sessionStorage.setItem('signedIn', '1')
+    show()
+    setTimeout(veil, 1200)
+  } else {
+    document.getElementById('login-err').textContent = 'Wrong username or password'
+  }
+})
+document.getElementById('save-profile').addEventListener('click', (e) => {
+  const value = document.getElementById('display').value.trim()
+  document.getElementById('profile-status').textContent = 'Saved'
+  report('name', value, e)
+})
+let title = 'Q3 notes'
+const drafts = document.getElementById('drafts')
+const render = () => {
+  drafts.innerHTML = ''
+  if (!title) { drafts.textContent = 'No drafts'; return }
+  const row = document.createElement('div')
+  row.className = 'draft'
+  row.innerHTML = '<span class="title"></span><button>Rename</button><button>Delete</button>'
+  row.querySelector('.title').textContent = title
+  const [rename, del] = row.querySelectorAll('button')
+  rename.addEventListener('click', (e) => {
+    const next = prompt('New title for the draft', title)
+    if (next === null || !next.trim()) return
+    title = next.trim()
+    report('rename', title, e)
+    render()
+  })
+  del.addEventListener('click', (e) => {
+    if (!confirm('Delete the draft "' + title + '"? This cannot be undone.')) return
+    report('delete', title, e)
+    title = ''
+    render()
+  })
+  drafts.append(row)
+}
+render()
+document.getElementById('signout').addEventListener('click', (e) => {
+  e.preventDefault()
+  sessionStorage.clear()
+  location.reload()
+})
+</script>
+</body></html>

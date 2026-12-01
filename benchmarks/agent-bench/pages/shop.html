@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corner Shop</title>
+<style>
+body { margin: 0; font: 16px system-ui, sans-serif; padding-top: 104px; background: #f6f7f9 }
+.strip { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #ffe9a8; display: flex; align-items: center; justify-content: center; z-index: 20 }
+nav.top { position: fixed; top: 40px; left: 0; right: 0; height: 64px; background: #1d3557; display: flex; gap: 24px; align-items: center; padding: 0 24px; z-index: 20 }
+nav.top a { color: #fff }
+section { max-width: 760px; margin: 24px auto; padding: 16px 24px; background: #fff; border: 1px solid #ddd; border-radius: 8px }
+#priorities { padding: 0 }
+#priorities li { list-style: none; height: 64px; margin: 8px 0; border: 1px solid #bbb; border-radius: 6px; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: #fafafa }
+#priorities .item { cursor: grab; padding: 8px 14px; background: #e3e8ef; border-radius: 4px; flex: 1 }
+label { display: block; margin-top: 12px; font-weight: 600 }
+input { font: inherit; padding: 6px 8px; width: 280px }
+.combo { position: relative; width: 300px }
+.combo ul { position: absolute; top: 100%; left: 0; right: 0; margin: 0; padding: 0; background: #fff; border: 1px solid #999; z-index: 5 }
+.combo li { list-style: none; padding: 6px 8px; cursor: pointer }
+.combo li[aria-selected="true"] { background: #cde }
+.err { color: #b00020; display: block; min-height: 1.2em }
+button { font: inherit; margin-top: 12px; padding: 6px 14px }
+.modal { position: fixed; inset: 0; background: #0007; display: flex; align-items: center; justify-content: center; z-index: 50 }
+.modal > div { background: #fff; padding: 24px; border-radius: 8px; min-width: 320px }
+</style></head>
+<body data-app="shop">
+<div class="strip">Free delivery this week on orders over $30</div>
+<nav class="top"><a href="#priorities-title">Priorities</a><a href="#ship-title">Order</a><a href="#budget-title">Gift wrap</a></nav>
+<main>
+<h1 style="text-align:center">Corner Shop</h1>
+<section aria-labelledby="priorities-title">
+  <h2 id="priorities-title">Priority list</h2>
+  <p>Drag the items to change the order in which we restock them.</p>
+  <ul id="priorities"></ul>
+  <button id="save-order">Save order</button> <span id="order-status" role="status"></span>
+</section>
+<section aria-labelledby="ship-title">
+  <h2 id="ship-title">Place an order</h2>
+  <form id="ship" novalidate>
+    <label for="cust">Full name</label><input id="cust" name="name" autocomplete="off"><span class="err" id="cust-err"></span>
+    <label for="country">Country</label>
+    <div class="combo"><input id="country" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="country-list" autocomplete="off"><ul id="country-list" role="listbox" aria-label="Countries" hidden></ul></div>
+    <input type="hidden" id="country-code" name="country">
+    <span class="err" id="country-err"></span>
+    <label for="ddate">Delivery date</label><input id="ddate" name="date" placeholder="MM/DD/YYYY" autocomplete="off"><span class="err" id="ddate-err"></span>
+    <button type="submit">Place order</button>
+  </form>
+</section>
+<section aria-labelledby="budget-title">
+  <h2 id="budget-title">Gift wrap</h2>
+  <label for="budget">Gift wrap budget ($)</label>
+  <input type="range" id="budget" min="0" max="100" step="5" value="20"> <output id="budget-out" for="budget">20</output>
+  <br><button id="apply-budget">Apply budget</button> <span id="budget-status" role="status"></span>
+</section>
+<div style="height:400px"></div>
+</main>
+<script src="/common.js"></script>
+<script>
+const items = ['Pears', 'Apples', 'Mangoes', 'Dates', 'Lemons', 'Kiwis', 'Bananas', 'Figs', 'Grapes', 'Cherries']
+const list = document.getElementById('priorities')
+for (const name of items) {
+  const li = document.createElement('li')
+  li.innerHTML = '<span class="rank"></span><div class="item" draggable="true"></div>'
+  li.querySelector('.item').textContent = name
+  list.append(li)
+}
+const renumber = () => [...list.children].forEach((li, i) => (li.querySelector('.rank').textContent = i + 1))
+renumber()
+let dragged = null
+list.addEventListener('dragstart', (e) => { dragged = e.target.closest('li'); e.dataTransfer.setData('text/plain', 'x') })
+list.addEventListener('dragover', (e) => { if (e.target.closest('li')) e.preventDefault() })
+list.addEventListener('drop', (e) => {
+  e.preventDefault()
+  const target = e.target.closest('li')
+  if (!dragged || !target || target === dragged) return
+  const all = [...list.children]
+  if (all.indexOf(dragged) < all.indexOf(target)) target.after(dragged)
+  else target.before(dragged)
+  renumber()
+})
+document.getElementById('save-order').addEventListener('click', (e) => {
+  const order = [...list.querySelectorAll('.item')].map((el) => el.textContent)
+  document.getElementById('order-status').textContent = 'Order saved'
+  report('order', order, e)
+})
+
+const countries = [['NL', 'Netherlands'], ['NZ', 'New Zealand'], ['NG', 'Nigeria'], ['MK', 'North Macedonia'], ['NO', 'Norway'], ['PL', 'Poland'], ['PT', 'Portugal'], ['SE', 'Sweden'], ['CH', 'Switzerland'], ['NE', 'Niger']]
+const country = document.getElementById('country')
+const box = document.getElementById('country-list')
+const code = document.getElementById('country-code')
+let active = -1
+const options = () => [...box.querySelectorAll('[role=option]')]
+const setActive = (i) => {
+  active = i
+  options().forEach((o, j) => o.setAttribute('aria-selected', String(j === i)))
+  if (i >= 0) country.setAttribute('aria-activedescendant', options()[i].id)
+  else country.removeAttribute('aria-activedescendant')
+}
+const close = () => { box.hidden = true; country.setAttribute('aria-expanded', 'false'); setActive(-1) }
+const choose = (o) => { country.value = o.textContent; code.value = o.dataset.code; document.getElementById('country-err').textContent = ''; close() }
+country.addEventListener('input', () => {
+  code.value = ''
+  const q = country.value.trim().toLowerCase()
+  box.innerHTML = ''
+  if (!q) return close()
+  countries.filter(([, n]) => n.toLowerCase().includes(q)).slice(0, 6).forEach(([c, n], i) => {
+    const li = document.createElement('li')
+    li.setAttribute('role', 'option'); li.id = 'opt-' + c; li.dataset.code = c; li.textContent = n
+    li.addEventListener('mousedown', (e) => { e.preventDefault(); choose(li) })
+    box.append(li)
+  })
+  box.hidden = !box.children.length
+  country.setAttribute('aria-expanded', String(!box.hidden))
+  setActive(-1)
+})
+country.addEventListener('keydown', (e) => {
+  const n = options().length
+  if (e.key === 'ArrowDown' && n) { e.preventDefault(); setActive((active + 1) % n) }
+  else if (e.key === 'ArrowUp' && n) { e.preventDefault(); setActive((active - 1 + n) % n) }
+  else if (e.key === 'Enter' && active >= 0 && !box.hidden) { e.preventDefault(); choose(options()[active]) }
+  else if (e.key === 'Escape') close()
+})
+country.addEventListener('blur', () => setTimeout(close, 150))
+
+const date = document.getElementById('ddate')
+date.addEventListener('blur', () => {
+  const err = document.getElementById('ddate-err')
+  if (date.value && !/^\d{2}\/\d{2}\/\d{4}$/.test(date.value.trim())) { date.value = ''; err.textContent = 'Use the format MM/DD/YYYY'; date.setAttribute('aria-invalid', 'true') }
+  else { err.textContent = ''; date.removeAttribute('aria-invalid') }
+})
+
+const form = document.getElementById('ship')
+let submitter = null
+form.addEventListener('submit', (e) => {
+  e.preventDefault()
+  const name = document.getElementById('cust')
+  const errors = []
+  document.getElementById('cust-err').textContent = name.value.trim() ? '' : (errors.push(1), 'Enter your name')
+  document.getElementById('country-err').textContent = code.value ? '' : (errors.push(1), 'Choose a country from the list')
+  if (!date.value) { errors.push(1); document.getElementById('ddate-err').textContent = 'Enter a delivery date' }
+  country.setAttribute('aria-invalid', String(!code.value))
+  if (errors.length) return
+  const modal = document.createElement('div')
+  modal.className = 'modal'
+  modal.innerHTML = '<div role="dialog" aria-modal="true" aria-labelledby="placed"><h2 id="placed">Order placed</h2><p>Thank you! We will deliver on <b></b>.</p><button>OK</button></div>'
+  modal.querySelector('b').textContent = date.value
+  modal.querySelector('button').addEventListener('click', () => modal.remove())
+  document.body.append(modal)
+  report('ship', { name: name.value.trim(), country: code.value, date: date.value.trim() }, e)
+})
+
+const budget = document.getElementById('budget')
+budget.addEventListener('input', () => (document.getElementById('budget-out').textContent = budget.value))
+document.getElementById('apply-budget').addEventListener('click', (e) => {
+  document.getElementById('budget-status').textContent = 'Budget set to $' + budget.value
+  report('budget', Number(budget.value), e)
+})
+</script>
+</body></html>

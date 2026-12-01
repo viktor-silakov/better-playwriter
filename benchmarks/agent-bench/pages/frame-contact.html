@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Contact form</title>
+<style>body { font: 15px system-ui, sans-serif; margin: 12px } label { display: block; margin-top: 8px } input { font: inherit; padding: 4px 6px; width: 240px } iframe { width: 100%; height: 90px; border: 1px dashed #aaa; margin-top: 8px }</style></head>
+<body data-app="frames">
+<form id="f">
+  <label>Your name <input name="name"></label>
+  <label>Your email <input name="email" type="email"></label>
+  <iframe src="/frame-newsletter" title="Newsletter"></iframe>
+  <button type="submit">Send message</button>
+</form>
+<script src="/common.js"></script>
+<script>
+document.getElementById('f').addEventListener('submit', (e) => {
+  e.preventDefault()
+  const box = document.querySelector('iframe').contentDocument.querySelector('input[type=checkbox]')
+  const value = { name: e.target.name.value.trim(), email: e.target.email.value.trim(), subscribe: Boolean(box && box.checked) }
+  document.body.insertAdjacentHTML('beforeend', '<p role="status">Message sent</p>')
+  parent.postMessage({ type: 'contact', value }, '*')
+  report('contact', value, e)
+})
+</script>
+</body></html>

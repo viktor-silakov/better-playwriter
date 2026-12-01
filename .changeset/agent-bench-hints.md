@@ -1,0 +1,13 @@
+---
+'better-playwriter': patch
+---
+
+Fixes from a local agent benchmark (five small apps with the spots agents lost calls on):
+
+- Snapshots show a sortable header's direction on its button (`[sort=descending]`), a field's placeholder when it differs from its name (`[placeholder="MM/DD/YYYY"]`), a combobox that is a text field with suggestions (`[text field: type, then click an option]`), and the icon class of an unnamed button (`class "remove icon-trash"`), so two icon buttons in one row are told apart.
+- A frame's note lists the frames inside it with their page.frames() index; a draggable list of up to 12 items is listed in full, in page order; options of a listbox, menu or radio group are placed by that list, not by the section around it.
+- The after-actions line counts a step shown with the hidden attribute, a style or aria state change, and a change inside an open shadow root as a change (it said "nothing on the page changed" after a wizard's Continue), leaves the tool's own cursor out, and reports a bar drawn with CSS: `div.fill width 20% → 40%`.
+- A role query that misses a control under an overlay's aria-hidden, and a click an overlay covers, name the overlay's close button, inside its frame too, with a ready frameLocator; removing the overlay is offered only when it has no close control.
+- selectOption on a combobox that is a text field says to type and click the suggestion.
+- The note of a long virtual list gives its row pitch and row count, and scrollRegion({ to }) jumps to a position: row n of 5,000 in one call.
+- The skill says to set a dialog handler before a click that may open one, and that fill() sets a slider.
