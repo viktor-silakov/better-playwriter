@@ -855,7 +855,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     const { view, found } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect(view).toMatch(/\[\d+ lines of page text are not shown/)
     expect(view).toContain('button "Add to cart"')
-    expect(view).toContain('(in article "Item 1")')
+    expect(view).toContain('(in article with text "Item 1")')
     expect(view).toContain('2 draggable elements without a role are not in this snapshot ("Card A", "Card B")')
     expect(found).toContain('"$19.99"')
     expect(found).toContain('"$49.99"')
@@ -1184,6 +1184,20 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('.waitFor() returned at once: its text "Click Start and wait for the text \\"Liftoff!\\" to show." was on the page before the last action')
     expect(result.text.match(/returned at once/g)).toHaveLength(1)
     expect(framed.text).not.toContain('nothing on the page changed')
+  }, 60000)
+
+  it('a broad snapshot search skips list markers, a list item is told by its text not its name, and cut names end with an ellipsis', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage(); state.lm = p
+      await p.setContent('<main><ol>' + [1, 2, 3, 4, 5, 6, 7, 8].map((i) => '<li><h3>Row ' + i + '</h3><p>A long description of row number ' + i + ' that is not a control.</p><button>Select</button></li>').join('') + '</ol><button aria-label="Population (million) per region in the latest census: Activate to invert sorting">^</button></main>')
+      console.log('FOUND', await snapshot({ page: p, search: /./ }))
+      console.log('VIEW', await snapshot({ page: p }))
+      await p.getByRole('button', { name: 'Population (million) per region: Activate to sort' }).click({ timeout: 1500 })
+    `, { timeout: 30000 })
+    await executor.execute(`await state.lm.close()`, { timeout: 30000 })
+    expect(result.text.slice(result.text.indexOf('FOUND'), result.text.indexOf('VIEW'))).not.toContain('listmarker')
+    expect(result.text).toMatch(/button "Select" @e\d+ \(in listitem with text "Row 1"\)/)
+    expect(result.text).toContain('"Population (million) per region in the latest census: Activa…"')
   }, 60000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {

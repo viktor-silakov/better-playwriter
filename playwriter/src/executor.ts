@@ -1799,7 +1799,8 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
     search.lastIndex = 0
     return name !== undefined && search.test(name)
   }
-  const matchIndices = lines.flatMap((line, i) => (isMatch(line) ? [i] : []))
+  // A list marker ("•", "1.") is decoration: a broad search such as /./ filled its whole output with them.
+  const matchIndices = lines.flatMap((line, i) => (!/^\s*- listmarker\b/.test(line) && isMatch(line) ? [i] : []))
   if (matchIndices.length === 0) {
     // A guessed name usually shares a word with the real one: show controls that have one.
     const words = ((typeof search === 'string' ? search : search.source).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).slice(0, 8)
@@ -1822,7 +1823,8 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   const single = typeof search === 'string' ? undefined : new RegExp(search.source, search.flags.replace(/[gy]/g, ''))
   const isWholeName = (line: string) => {
     const name = line.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1]
-    if (name === undefined) {
+    // A name without a letter or a digit ("•", "|") is no control the search names.
+    if (name === undefined || !/[\p{L}\p{N}]/u.test(name)) {
       return false
     }
     return single ? single.exec(name)?.[0] === name : name.toLowerCase() === needle
@@ -2756,7 +2758,10 @@ export class PlaywrightExecutor {
           const names = await page.getByRole(role as Parameters<Page['getByRole']>[0]).evaluateAll((elements: any[]) => {
             return elements
               .filter((element) => (element.checkVisibility ? element.checkVisibility() : true))
-              .map((element) => (element.getAttribute('aria-label') || element.innerText || element.value || '').trim().replace(/\s+/g, ' ').slice(0, 30))
+              .map((element) => {
+                const whole = (element.getAttribute('aria-label') || element.innerText || element.value || '').trim().replace(/\s+/g, ' ')
+                return whole.length > 60 ? `${whole.slice(0, 60)}…` : whole
+              })
               .filter(Boolean)
           })
           const close = (name: string) => words.some((word) => name.toLowerCase().includes(word))

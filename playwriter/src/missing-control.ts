@@ -447,7 +447,9 @@ async function roleNames(locator: Locator, role: string): Promise<string[]> {
           const field = /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)
           // textContent, not innerText: CSS text-transform changes innerText ("BOOST") but not the name ("Boost").
           const name = element.getAttribute('aria-label') || byId || (field ? element.labels?.[0]?.textContent || element.placeholder : element.textContent) || element.title || ''
-          return String(name).trim().replace(/\s+/g, ' ').slice(0, 40)
+          // A cut name ends with "…": shown whole, its start read as the full name and getByRole missed.
+          const whole = String(name).trim().replace(/\s+/g, ' ')
+          return whole.length > 60 ? `${whole.slice(0, 60)}…` : whole
         })
         .filter(Boolean)
     })

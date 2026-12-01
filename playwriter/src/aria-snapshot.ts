@@ -985,7 +985,8 @@ function controlHints({
     names.set(key, (names.get(key) ?? 0) + 1)
   }
   function content(node: Protocol.Accessibility.AXNode, actionName: string, depth: number): string | undefined {
-    if (depth === 0 || INTERACTIVE_ROLES.has(getAxRole(node))) return
+    // A list marker ("1.", "•") comes first in an ordered list item and says nothing about the item.
+    if (depth === 0 || INTERACTIVE_ROLES.has(getAxRole(node)) || getAxRole(node) === 'ListMarker' || getAxRole(node) === 'listmarker') return
     const name = getAxValueString(node.name).trim()
     if (name && name !== actionName) return name
     for (const childId of node.childIds ?? []) {
@@ -1074,7 +1075,10 @@ function controlHints({
         // A calendar week or a pager row starts with a bare number: "in row \"02\"" told agents nothing.
         if (text && !/^[\p{N}\p{P}\s]{1,3}$/u.test(text)) {
           // Says where the control is, in words that cannot pass for its name.
-          hint = `in ${CONTROL_CONTEXT_ROLES.has(role) ? role : String(tag).toLowerCase()} ${clean(text)}`
+          // Only a row is named by its text: getByRole('listitem', { name }) with a list item's text finds nothing,
+          // so other containers say the text is text (filter({ hasText })), not a name.
+          const kind = CONTROL_CONTEXT_ROLES.has(role) ? role : String(tag).toLowerCase()
+          hint = `in ${kind} ${role !== 'row' && text !== own ? 'with text ' : ''}${clean(text)}`
           break
         }
       }
