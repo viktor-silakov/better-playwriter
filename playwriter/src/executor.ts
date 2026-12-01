@@ -641,7 +641,8 @@ async function describeCssBars(page: Page): Promise<string> {
         for (const el of root.querySelectorAll('[style]') as any) {
           if (out.length >= 4) return
           const size = /(?:^|;)\s*(width|height)\s*:\s*([\d.]+%)/.exec(el.getAttribute('style') || '')
-          if (!size || el.children.length || el.textContent.trim() || el.closest('[role=progressbar],[role=meter],[role=slider],progress,meter')) continue
+          // A plain box: an input with a percent width (a select's typing box) is a field, not a bar.
+          if (!size || !/^(DIV|SPAN|I|B|EM|LI)$/.test(el.tagName) || el.children.length || el.textContent.trim() || el.closest('[role=progressbar],[role=meter],[role=slider],progress,meter')) continue
           // A bar is thin across its length; an empty spacer or a full-page layer is not one.
           const box = el.getBoundingClientRect()
           if (!box.width || !box.height || (size[1] === 'width' ? box.height > 40 : box.width > 40)) continue
@@ -1214,7 +1215,8 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       // Modal libraries that set no role mark their box with a class.
       const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[role=form],form[aria-label],form[aria-labelledby],.modal.show,.modal.in,.sweet-alert.visible,.swal2-popup')]
         .filter(shown)
-        .map((element: any) => `${element.matches('[role=form],form') ? 'form' : 'dialog'}:${nameOf(element)}`)
+        // The role as getByRole takes it: an alertdialog is not found by getByRole('dialog').
+        .map((element: any) => `${element.matches('[role=form],form') ? 'form' : element.getAttribute('role') === 'alertdialog' ? 'alertdialog' : 'dialog'}:${nameOf(element)}`)
         .slice(0, 6)
       const statuses = [...doc.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')]
         .filter(shown)
@@ -1246,11 +1248,13 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       let classes = 0
       let marks = 0
       let shadowText = 0
+      let count = 0
       const visit = (root: any) => {
         // The tool's own elements (the ghost cursor moves with every click) are not the page's change.
         const own = [...root.querySelectorAll('[id^="__playwriter"]')]
         for (const element of root.querySelectorAll('*') as any) {
           if (own.some((node: any) => node.contains(element))) continue
+          count++
           if (typeof element.className === 'string') classes += element.className.length
           let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (element.getAttribute('style')?.length ?? 0) * 4
           for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) mark = mark * 3 + (element.getAttribute(name)?.length ?? 0)
@@ -1263,10 +1267,11 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       }
       visit(doc)
       // The text itself, not only its length: a table sorted by a click has the same text in another order.
+      // Digits count as one: a clock or a running timer changes them every second without any action.
       let text = 0
-      const body = String(doc.body?.textContent ?? '').slice(0, 400000)
+      const body = String(doc.body?.textContent ?? '').slice(0, 400000).replace(/\d/g, '0')
       for (let index = 0; index < body.length; index++) text = (text * 31 + body.charCodeAt(index)) | 0
-      const signature = `${text}:${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}`
+      const signature = `${text}:${count}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}`
       return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature }
     },
   })) as PageActionState

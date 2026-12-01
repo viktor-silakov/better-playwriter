@@ -351,7 +351,10 @@ describe('Patchright and verification pages', () => {
         isolated: await page.evaluate(() => typeof window.moves, undefined, undefined, true),
         humanized: await page.evaluate(() => moves.length > 10),
       };
-    `)).toMatchInlineSnapshot(`"[return value] { state: [], main: 'object', isolated: 'undefined', humanized: true }"`)
+    `)).toMatchInlineSnapshot(`
+      "[After your actions: nothing on the page changed]
+      [return value] { state: [], main: 'object', isolated: 'undefined', humanized: true }"
+    `)
 
     const off = await post('/cli/session/update', { sessionId: session.id, patchright: false })
     expect(off).toMatchInlineSnapshot(`

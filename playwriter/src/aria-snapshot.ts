@@ -465,7 +465,7 @@ function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined, na
   const low = isRange ? dom!.attributes.get('min') ?? '0' : dom?.attributes.get('aria-valuemin')
   const high = isRange ? dom!.attributes.get('max') ?? '100' : dom?.attributes.get('aria-valuemax')
   const step = isRange ? dom!.attributes.get('step') : undefined
-  const range = low !== undefined && high !== undefined && (isRange || dom?.attributes.get('role') === 'slider') ? `[range=${low}–${high}${step && step !== '1' ? ` step ${step}` : ''}]` : ''
+  const range = low !== undefined && high !== undefined && (isRange || dom?.attributes.get('role') === 'slider') ? `[range=${low}–${high}${step && step !== '1' ? ` step ${step}` : ''}${isRange ? ", fill('n') sets it" : ''}]` : ''
   // A combobox that is a text field with suggestions, not a <select>: selectOption fails on it.
   const typed = dom?.nodeName === 'INPUT' && (dom.attributes.get('role') === 'combobox' || dom.attributes.has('list')) ? '[text field: type, then click an option]' : ''
   const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed, range].filter(Boolean).join(' ')

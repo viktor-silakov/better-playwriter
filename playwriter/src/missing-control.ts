@@ -158,8 +158,35 @@ export function installPageActionNotice(page: Page): void {
   // address had long matched. The address and a parsed document are what an agent waits for.
   const waitForURL = proto.waitForURL
   if (typeof waitForURL === 'function') {
-    proto.waitForURL = function (this: Page, url: unknown, options?: { waitUntil?: string; timeout?: number }) {
-      return waitForURL.call(this, url, options?.waitUntil ? options : { ...options, waitUntil: 'domcontentloaded' })
+    proto.waitForURL = async function (this: Page, url: unknown, options?: { waitUntil?: string; timeout?: number }) {
+      const result = await waitForURL.call(this, url, options?.waitUntil ? options : { ...options, waitUntil: 'domcontentloaded' })
+      // A single-page app changes its address before it draws the new view: a read right after the wait got the
+      // old view's rows. Wait until the page stops changing for a moment, 1.5 s at most.
+      await scriptActions
+        .exit(() =>
+          this.evaluate(
+            () =>
+              new Promise<void>((resolve) => {
+                const doc = (globalThis as any).document
+                let quiet: ReturnType<typeof setTimeout>
+                const done = () => {
+                  observer.disconnect()
+                  clearTimeout(quiet)
+                  clearTimeout(limit)
+                  resolve()
+                }
+                const observer = new (globalThis as any).MutationObserver(() => {
+                  clearTimeout(quiet)
+                  quiet = setTimeout(done, 300)
+                })
+                observer.observe(doc, { subtree: true, childList: true, characterData: true })
+                quiet = setTimeout(done, 300)
+                const limit = setTimeout(done, 1500)
+              }),
+          ),
+        )
+        .catch(() => {})
+      return result
     }
   }
   // A page restored from the back-forward cache sends no load event: goBack() waited out its timeout
@@ -533,7 +560,7 @@ function coveringElement(el: any): string {
       : inner
         ? `its button "${label(inner)}", inside its frame: ${frameLocator}.getByRole('button', { name: ${JSON.stringify(label(inner))} })`
         : frame
-          ? `its close button, likely inside its frame: ${frameLocator}.getByRole('button', { name: /close/i })`
+          ? `its close button, if its frame has one: ${frameLocator}.getByRole('button', { name: /close/i }) (a frame from another site may have none: then remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove()))`
           : ''
   }
   const removable = closer
@@ -572,7 +599,7 @@ function overlayCloser(overlay: any, selector: string): string {
   } catch {}
   return inner
     ? `its button "${nameOf(inner)}", inside its frame: page.frameLocator(${frameSelector}).getByRole('button', { name: ${JSON.stringify(nameOf(inner))} })`
-    : `its close button, likely inside its frame: page.frameLocator(${frameSelector}).getByRole('button', { name: /close/i })`
+    : `its close button, if its frame has one: page.frameLocator(${frameSelector}).getByRole('button', { name: /close/i }) (a frame from another site may have none: then remove it with page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()))`
 }
 
 async function pageVeil(locator: Locator): Promise<string> {

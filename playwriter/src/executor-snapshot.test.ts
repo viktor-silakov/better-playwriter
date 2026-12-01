@@ -1013,7 +1013,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('textbox "Due date" [placeholder="MM/DD/YYYY"]')
     expect(result.text).toMatch(/it has button "Send", iframe "Inner" \(page\.frames\(\)\[\d\]\)/)
     expect(result.text).toContain('combobox "Town" [text field: type, then click an option]')
-    expect(result.text).toMatch(/slider "Budget" \[value="20"\] \[range=0–100 step 5\]/)
+    expect(result.text).toContain(`slider "Budget" [value="20"] [range=0–100 step 5, fill('n') sets it]`)
     expect(result.text).toMatch(/listbox "States" \[multiple\] @e\d+/)
     expect(result.text).not.toContain('in section')
     const step = await executor.execute(`await state.wp.getByRole('button', { name: 'Continue' }).click()`, { timeout: 30000 })
@@ -1113,6 +1113,21 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     `, { timeout: 30000 })
     expect(result.text).toContain('Loaded later')
     expect(result.text).toContain('missing evaluate took under 9 s')
+  }, 60000)
+
+  it('reports nothing changed beside a ticking clock, names an alertdialog, and reads the new view after waitForURL', async () => {
+    await executor.execute(`
+      state.cp = await context.newPage()
+      await state.cp.setContent('<p>Time <span id="clock">100</span></p><button>Noop</button><button id="ask" onclick="const d = document.createElement(\\'div\\'); d.setAttribute(\\'role\\', \\'alertdialog\\'); d.setAttribute(\\'aria-label\\', \\'Confirm delete\\'); d.textContent = \\'Sure?\\'; document.body.append(d)">Delete</button><ul id="items"><li>Old one</li><li>Old two</li></ul><button id="go" onclick="history.pushState(null, \\'\\', \\'#cart\\'); setTimeout(() => { document.getElementById(\\'items\\').innerHTML = \\'<li>Cart item</li>\\' }, 400)">Cart</button>')
+      await state.cp.evaluate(() => { let n = 100; setInterval(() => { document.getElementById('clock').textContent = String(n++) }, 150) })
+    `, { timeout: 30000 })
+    const quiet = await executor.execute(`await state.cp.getByRole('button', { name: 'Noop' }).click(); return 'done'`, { timeout: 30000 })
+    const asked = await executor.execute(`await state.cp.getByRole('button', { name: 'Delete' }).click(); return 'done'`, { timeout: 30000 })
+    const read = await executor.execute(`await state.cp.getByRole('button', { name: 'Cart' }).click(); await state.cp.waitForURL(/#cart/); return await state.cp.locator('#items li').allInnerTexts()`, { timeout: 30000 })
+    await executor.execute(`await state.cp.close()`, { timeout: 30000 })
+    expect(quiet.text).toContain('nothing on the page changed')
+    expect(asked.text).toContain('alertdialog "Confirm delete" opened')
+    expect(read.text).toContain('Cart item')
   }, 60000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
