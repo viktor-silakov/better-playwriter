@@ -965,6 +965,32 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(parsed.missingMs).toBeLessThan(9000)
   }, 90000)
 
+  it('scrolls a drag end out from under a sticky header, and names an overlay that hides the page from role queries', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setViewportSize({ width: 800, height: 600 })
+      await p.setContent('<header style="position:sticky;top:0;height:150px;background:#eee;z-index:5">Header</header><div style="height:900px"></div><div id="src" draggable="true" style="height:60px;background:#9cf">Card</div><div style="height:200px"></div><div id="dst" style="height:60px;background:#fc9">Box</div><div style="height:1500px"></div>')
+      await p.evaluate(() => {
+        const dst = document.querySelector('#dst')
+        dst.addEventListener('dragover', (event) => event.preventDefault())
+        dst.addEventListener('drop', (event) => { event.preventDefault(); dst.textContent = 'Dropped' })
+        window.scrollTo(0, document.querySelector('#src').offsetTop - 60)
+      })
+      const dragged = await p.locator('#src').dragTo(p.locator('#dst'), { timeout: 10000 }).then(() => p.locator('#dst').innerText(), (error) => error.message)
+      await p.setContent('<main aria-hidden="true"><h1>Sign in</h1><button>Login</button></main><ins id="ad" style="position:fixed;inset:0;background:#0006"><iframe style="width:100%;height:100%;border:0"></iframe></ins>')
+      const started = Date.now()
+      const veiled = await p.getByRole('button', { name: 'Login' }).click({ timeout: 20000 }).then(() => 'clicked', (error) => error.message)
+      const veiledMs = Date.now() - started
+      await p.close()
+      return JSON.stringify({ dragged, veiled, veiledMs })
+    `, { timeout: 60000 })
+    const parsed = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(parsed.dragged).toBe('Dropped')
+    expect(parsed.veiled).toContain('The page has button "Login" on screen, but aria-hidden="true" on main hides it from role queries: the overlay #ad over the page set it')
+    expect(parsed.veiled).not.toContain('field above')
+    expect(parsed.veiledMs).toBeLessThan(12000)
+  }, 90000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

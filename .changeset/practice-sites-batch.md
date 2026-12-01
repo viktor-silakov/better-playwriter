@@ -35,3 +35,5 @@ Fixes from end-to-end runs of agents on public UI practice sites through the ext
 - The relay no longer tells a client about the same frame or worker session twice (the extension's event and the setAutoAttach replay could both reach it under load); Playwright then answered calls on the wrong session object and threw "Assertion error".
 - Text typed next to the old text is reported only after a select-all, so an append on purpose is quiet; it is also found in a rich text editor inside a frame.
 - Two or more dialog handlers on a page (one left from an earlier call) are reported when a dialog opens; the frame hint also covers page.frame() that returned null.
+- dragTo scrolls an end that sits under a fixed or sticky header or footer into the free part of the window, instead of stopping with "covered by header".
+- A control that is on screen but under aria-hidden="true" set by a full-page overlay (an ad or popup between pages) is named with the overlay and how to get past it, instead of a hint about the field above.

@@ -63,17 +63,34 @@ async function bringIntoOneView(source: Locator, target: Locator): Promise<'nati
         const b = dst.getBoundingClientRect()
         const top = Math.min(a.top, b.top)
         const bottom = Math.max(a.bottom, b.bottom)
-        if (top >= 0 && bottom <= view.innerHeight) return 'native'
+        // A fixed or sticky bar along the top or bottom of the window (a header) takes the mouse over an end
+        // under it: the part of the window between such bars is what a drag can use.
+        const doc = src.ownerDocument
+        const barAt = (y: number) => {
+          let bar: any = null
+          for (let node = doc.elementFromPoint(view.innerWidth / 2, y); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+            if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) bar = node
+          }
+          if (!bar || bar.contains(src) || bar.contains(dst)) return null
+          const rect = bar.getBoundingClientRect()
+          return rect.width >= view.innerWidth / 2 && rect.height < view.innerHeight * 0.4 ? rect : null
+        }
+        const topBar = barAt(1)
+        const bottomBar = barAt(view.innerHeight - 2)
+        const safeTop = topBar && topBar.top <= 1 ? topBar.bottom : 0
+        const safeBottom = bottomBar && bottomBar.bottom >= view.innerHeight - 1 ? bottomBar.top : view.innerHeight
+        if (top >= safeTop && bottom <= safeBottom) return 'native'
         // The nearest box that scrolls and holds both, else the page.
         let box: any = src.parentElement
         while (box && !(box.scrollHeight > box.clientHeight + 1 && /(auto|scroll)/.test(view.getComputedStyle(box).overflowY) && box.contains(dst))) box = box.parentElement
         box = box ?? src.ownerDocument.scrollingElement
-        const height = box === src.ownerDocument.scrollingElement ? view.innerHeight : box.clientHeight
+        const page = box === src.ownerDocument.scrollingElement
+        const height = page ? safeBottom - safeTop : box.clientHeight
         if (bottom - top > height - 20) {
           const draggable = src.closest('[draggable="true"]')
           return draggable ? 'events' : 'native'
         }
-        box.scrollBy(0, (top + bottom) / 2 - (box === src.ownerDocument.scrollingElement ? view.innerHeight / 2 : box.getBoundingClientRect().top + height / 2))
+        box.scrollBy(0, (top + bottom) / 2 - (page ? (safeTop + safeBottom) / 2 : box.getBoundingClientRect().top + height / 2))
         return 'native'
       },
       targetHandle,
@@ -520,6 +537,39 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
         .catch(() => null)
       if (modal !== null) {
         return `The page has ${asked.role} "${name}", but an open dialog${modal ? ` "${modal}"` : ''} hides the rest of the page from role queries: close it first (its close button, or keyboard.press('Escape')). `
+      }
+      // On screen, but under aria-hidden="true": a full-page overlay (an ad between pages, a popup) marks the rest
+      // of the page so while it is open. Role queries skip it; a hint about the field above sent agents astray.
+      const veiled = await frame
+        .getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true })
+        .first()
+        .evaluate(
+          (el: any) => {
+            const doc = el.ownerDocument
+            const view = doc.defaultView
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return null
+            let hidden: any = null
+            for (let node = el; node && node !== doc.documentElement; node = node.parentElement) {
+              if (node.getAttribute('aria-hidden') === 'true') hidden = node
+            }
+            if (!hidden) return null
+            const selectorOf = (node: any) =>
+              node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
+            let overlay: any = null
+            for (let node = doc.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+              if (/^(fixed|absolute)$/.test(view.getComputedStyle(node).position)) overlay = node
+            }
+            if (overlay && hidden.contains(overlay)) overlay = null
+            return { hidden: selectorOf(hidden), overlay: overlay ? selectorOf(overlay) : '' }
+          },
+          undefined,
+          { timeout: 2000 },
+        )
+        .catch(() => null)
+      if (veiled) {
+        return veiled.overlay
+          ? `The page has ${asked.role} "${name}" on screen, but aria-hidden="true" on ${veiled.hidden} hides it from role queries: the overlay ${veiled.overlay} over the page set it (an ad or popup between pages). Close the overlay (its close button, or keyboard.press('Escape')) or load the page again: await page.goto(page.url().split('#')[0]). `
+          : `The page has ${asked.role} "${name}" on screen, but aria-hidden="true" on ${veiled.hidden} hides it from role queries: something open over the page may have set it; close it, or use a CSS or text locator. `
       }
       return `The page has ${asked.role} "${name}" but it is hidden: it may appear once a field above is valid or loses focus (press Tab), or after another step. `
     }
