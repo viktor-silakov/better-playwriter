@@ -27,7 +27,28 @@ alternating rounds (old, new, old, new), never one round each.
 
 ## Tasks
 
-- [x] Bench pages, events, scoring, a reference solution (`solve.mjs` scores 14 of 14).
-- [ ] Baseline and A/B rounds of the build before this plan against the current one.
-- [ ] Fix what the rounds show, as general rules (a property of the page, never a site).
-- [ ] Load-proof full test runs.
+- [x] Bench pages, events, scoring, a reference solution (`solve.mjs` scores 21 of 21).
+- [x] A/B rounds, old build (before this plan) and new builds alternating, 2026-12-01 (see Results).
+- [x] Held-out apps (settings, booking, notes) that no change was made for: measured only.
+- [ ] Gains that carry over to the held-out apps and to live sites (not shown yet, see Results).
+- [ ] Load-proof full test runs: relay-navigation timeouts raised to the 60 s default; green runs at load 18–25
+  (2026-12-01); one of five runs that day failed on load-sensitive tests that pass alone. Three in a row under
+  load 30 not shown yet.
+
+## Results (2026-12-01, Sonnet agents, five Chrome slots through the extension)
+
+| Set | Build | Rounds | execute calls per round | failed calls per round | tasks passed |
+| --- | --- | --- | --- | --- | --- |
+| Main (14 tasks) | old | 5 | 44.0 | 2.0 | 69 of 70 |
+| Main (14 tasks) | new | 5 | 35.4 | 1.6 | 70 of 70 |
+| Held out (7 tasks) | old | 3 | 27.0 | 0.3 | 21 of 21 |
+| Held out (7 tasks) | new | 3 | 32.0 | 0.7 | 21 of 21 |
+
+The main set improved by about a fifth in calls; its friction lists went from four or five items per app to
+mostly none. The held-out apps show no gain: what was fixed is what the main set exercised. Live sites
+(17, one round each) gave 225 calls in e2 (before), 262 in e3 and 219 in e4 (after): within noise. Their slow calls
+(over 15 s) were mostly locator.evaluate on an absent overlay waiting 15 s, now stopped early.
+
+Open on the held-out apps (left untuned on purpose): a tag field that adds a tag only by a click on its
+suggestion (Enter does nothing), time slots whose taken state is only a CSS class, a feed that loads on window
+scroll with no note that more is coming, contenteditable select-all.

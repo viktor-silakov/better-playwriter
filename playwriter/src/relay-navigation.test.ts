@@ -452,7 +452,7 @@ describe('Relay Navigation Tests', () => {
     }
 
     await page.close()
-  }, 30000)
+  }, 60000)
 
   it('should expose CDP discovery endpoints /json/version and /json/list', async () => {
     const browserContext = getBrowserContext()
@@ -746,7 +746,7 @@ describe('Relay Navigation Tests', () => {
       await page.close()
       await server.close()
     }
-  }, 30000)
+  }, 60000)
 
   it('should not crash when page has chrome-extension:// iframe from another extension', async () => {
     // Reproduces https://github.com/remorses/playwriter/issues/18
@@ -844,7 +844,7 @@ describe('Relay Navigation Tests', () => {
       await page.close()
       await server.close()
     }
-  }, 30000)
+  }, 60000)
 
   it('refuses to open our own extension pages', async () => {
     // Extension pages run with the extension's privileges: a CDP client there could debug
@@ -882,7 +882,7 @@ describe('Relay Navigation Tests', () => {
     } finally {
       await browser.close()
     }
-  }, 30000)
+  }, 60000)
 
   it('lets the user attach our extension pages with an icon click', async () => {
     // Agents cannot open these pages, but a user icon click on one still attaches it
@@ -917,7 +917,7 @@ describe('Relay Navigation Tests', () => {
         .catch(() => {})
       await userPage.close()
     }
-  }, 30000)
+  }, 60000)
 
   it('clears extension pages from tab history before clients see the tab', async () => {
     // A welcome tab the user kept browsing in still has the extension page in its history.
@@ -966,7 +966,7 @@ describe('Relay Navigation Tests', () => {
         .catch(() => {})
       await userPage.close()
     }
-  }, 30000)
+  }, 60000)
 
   it('should keep the page when another extension injects a chrome-extension:// iframe after attach', async () => {
     // Reproduces https://github.com/remorses/playwriter/issues/127
@@ -1084,5 +1084,5 @@ describe('Relay Navigation Tests', () => {
       await page.close()
       await server.close()
     }
-  }, 30000)
+  }, 60000)
 })

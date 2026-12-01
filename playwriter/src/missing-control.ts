@@ -334,6 +334,9 @@ const STOPPED_METHODS = [
   'textContent',
   'innerHTML',
   'inputValue',
+  // locator(sel).evaluate((el) => el.remove()).catch(() => {}) on an overlay that is not there waited out the
+  // whole action timeout, 15 s a call, on pages that show it only sometimes.
+  'evaluate',
 ] as const
 
 export function editDistance(a: string, b: string): number {
@@ -628,6 +631,14 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     if (found.length) {
       return `The page has ${found.map((role) => `${role} "${name}"`).join(' and ')}: use getByRole('${found[0]}', { name: ${JSON.stringify(name)} }). `
     }
+    // The same words under another role and in other letter case ("edit" asked as a link, the page has button
+    // "Edit"): the exact check above misses both at once, and the wait ran its whole course.
+    const sameWords = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`, 'i')
+    const caseCounts = await Promise.all(roles.map((role) => count(frame.getByRole(role as Parameters<Page['getByRole']>[0], { name: sameWords }))))
+    const caseFound = roles.filter((_, index) => caseCounts[index]! > 0)
+    if (caseFound.length) {
+      return `The page has ${caseFound[0]} named ${sameWords} (other letter case): use getByRole('${caseFound[0]}', { name: ${sameWords} }). `
+    }
     // Shown in capitals by CSS (text-transform) while the name itself is not: a case-sensitive pattern misses it.
     const anyCase = new RegExp(name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), 'i')
     if (await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name: anyCase }))) {
@@ -713,6 +724,11 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
 
 /** Reads of an element's content: what they wait for may be a result the page draws later. */
 const READ_METHODS = new Set(['textContent', 'innerText', 'innerHTML', 'getAttribute', 'inputValue'])
+/** A read with a timeout of its own at least this long waits it out, without an early stop... */
+const READ_OWN_TIMEOUT_MS = 10000
+/** ...when an action on its page came at most this long before: a result after a click or a timer. */
+const READ_AFTER_ACTION_MS = 30000
+const lastPageAction = new WeakMap<object, number>()
 
 /** Requests of each page that are still loading, with when they started. */
 const pendingRequests = new WeakMap<Page, Map<unknown, number>>()
@@ -941,6 +957,13 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       if (!asked && method === 'waitFor') {
         return original.apply(this, args)
       }
+      // A read given a long timeout of its own is a wait for content that comes later (a result after a timer):
+      // the agent asked to wait, so do not cut it short.
+      // Only right after an action on the page: a guessed selector on a page that holds still still stops early.
+      const readOptions = method === 'getAttribute' ? args[1] : args[0]
+      if (READ_METHODS.has(method) && typeof readOptions?.timeout === 'number' && readOptions.timeout >= READ_OWN_TIMEOUT_MS && Date.now() - (lastPageAction.get(this.page()) ?? 0) < READ_AFTER_ACTION_MS) {
+        return original.apply(this, args)
+      }
       const run = () => {
         if ((method === 'pressSequentially' || method === 'type') && typeof args[0] === 'string' && args[0]) {
           // Typing into a field that keeps its value (a date picker, a masked input): say so. Text next to the old
@@ -976,7 +999,12 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         const signal = outer ? AbortSignal.any([outer, own.signal]) : own.signal
         const call = runWithSignal(signal, () => original.apply(this, args)) as Promise<unknown>
         const forced = args.some((arg) => arg && typeof arg === 'object' && arg.force === true)
-        return stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced, method === 'selectOption' ? args[0] : undefined)
+        const stopped = stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced, method === 'selectOption' ? args[0] : undefined)
+        // An action that went through: a read with a long timeout right after it waits for its result.
+        if (/^(click|dblclick|press|check|uncheck|setChecked|selectOption|fill)$/.test(method)) {
+          stopped.then(() => lastPageAction.set(this.page(), Date.now()), () => {})
+        }
+        return stopped
       }
       return ACTION_METHODS.has(method) ? notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(run(), after)) : run()
     }

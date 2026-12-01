@@ -805,11 +805,14 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const readonly = await run(() => p.getByLabel('Email').fill('a@example.com', { timeout: 20000 }))
       const covered = await run(() => p.locator('#under').click({ timeout: 20000 }))
       const role = await run(() => p.getByRole('link', { name: 'Logout' }).click({ timeout: 20000 }))
+      const lower = await run(() => p.getByRole('link', { name: 'logout', exact: true }).click({ timeout: 20000 }))
       const label = await run(() => p.getByLabel('First Name', { exact: true }).fill('Alex', { timeout: 20000 }))
       await p.close()
-      return JSON.stringify({ readonly, covered, role, label })
+      return JSON.stringify({ readonly, covered, role, label, lower })
     `, { timeout: 90000 })
-    const { readonly, covered, role, label } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    const { readonly, covered, role, label, lower } = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
+    expect(lower.message).toContain("use getByRole('button', { name: /^logout$/i })")
+    expect(lower.ms).toBeLessThan(9000)
     expect(readonly.message).toContain('is read-only and stayed so')
     expect(readonly.ms).toBeLessThan(9000)
     expect(covered.message).toContain('is covered by dialog "Thanks')
@@ -998,7 +1001,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
   it('shows sort order, placeholders, icon classes and nested frames, and counts a hidden-attribute step as a change', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
-      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
+      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><label>States <select multiple><option>Ohio</option><option>Utah</option></select></label><input type="range" aria-label="Budget" min="0" max="100" step="5" value="20"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
       await p.waitForTimeout(300)
       console.log(await snapshot({ page: p }))
       console.log(await p.getByRole('combobox', { name: 'Town' }).selectOption('Oslo', { timeout: 3000 }).then(() => 'picked', (error) => 'error ' + error.message.split('\\n')[0]))
@@ -1010,6 +1013,8 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('textbox "Due date" [placeholder="MM/DD/YYYY"]')
     expect(result.text).toMatch(/it has button "Send", iframe "Inner" \(page\.frames\(\)\[\d\]\)/)
     expect(result.text).toContain('combobox "Town" [text field: type, then click an option]')
+    expect(result.text).toMatch(/slider "Budget" \[value="20"\] \[range=0–100 step 5\]/)
+    expect(result.text).toMatch(/listbox "States" \[multiple\] @e\d+/)
     expect(result.text).not.toContain('in section')
     const step = await executor.execute(`await state.wp.getByRole('button', { name: 'Continue' }).click()`, { timeout: 30000 })
     expect(step.text).not.toContain('nothing on the page changed')
@@ -1092,6 +1097,24 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('error "Phone number is required"')
   }, 60000)
 
+  it('lets a read with a long timeout of its own wait for content that comes later', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        await p.setContent('<button onclick="setTimeout(() => { const d = document.createElement(\\'p\\'); d.className = \\'done\\'; d.textContent = \\'Loaded later\\'; document.body.append(d) }, 7000)">Load</button>')
+        await p.getByRole('button', { name: 'Load' }).click()
+        const started = Date.now()
+        await p.locator('#nothing-here').evaluate((el) => el.remove()).catch(() => {})
+        console.log('missing evaluate took ' + (Date.now() - started < 9000 ? 'under 9 s' : 'too long'))
+        return await p.locator('.done').innerText({ timeout: 15000 })
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(result.text).toContain('Loaded later')
+    expect(result.text).toContain('missing evaluate took under 9 s')
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
@@ -1169,7 +1192,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toMatch(/Enter \(line 12\) in field "Topic" submitted its form/)
     expect(result.text).not.toContain('field "Tag"')
     expect(result.text).toContain('"Old" became "OldNew"')
-    expect(result.text).toContain('use ControlOrMeta+a')
+    expect(result.text).toContain('Use fill() with the whole value')
     // The tool's own scripts run in an isolated world: nothing of theirs in window.
     expect(result.text).toContain('[return value] []')
   }, 90000)

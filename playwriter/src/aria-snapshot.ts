@@ -252,6 +252,8 @@ const INTERACTIVE_ROLES = new Set([
   'menuitemcheckbox',
   'menuitemradio',
   'option',
+  // A list box (a select with multiple) is the control selectOption takes, not only its options.
+  'listbox',
   'tab',
   'treeitem',
   'img',
@@ -458,9 +460,15 @@ function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined, na
   // The format a field expects ("MM/DD/YYYY") is often only its placeholder; a page clears a value it cannot read.
   const placeholder = dom && /^(INPUT|TEXTAREA)$/.test(dom.nodeName) && !/\[value=/.test(state ?? '') ? dom.attributes.get('placeholder')?.trim() : undefined
   const hint = placeholder && placeholder !== name && placeholder.length <= 40 ? `[placeholder=${JSON.stringify(placeholder)}]` : ''
+  // A slider's range and step: agents read them with an extra call before setting a value.
+  const isRange = dom?.nodeName === 'INPUT' && dom.attributes.get('type') === 'range'
+  const low = isRange ? dom!.attributes.get('min') ?? '0' : dom?.attributes.get('aria-valuemin')
+  const high = isRange ? dom!.attributes.get('max') ?? '100' : dom?.attributes.get('aria-valuemax')
+  const step = isRange ? dom!.attributes.get('step') : undefined
+  const range = low !== undefined && high !== undefined && (isRange || dom?.attributes.get('role') === 'slider') ? `[range=${low}–${high}${step && step !== '1' ? ` step ${step}` : ''}]` : ''
   // A combobox that is a text field with suggestions, not a <select>: selectOption fails on it.
   const typed = dom?.nodeName === 'INPUT' && (dom.attributes.get('role') === 'combobox' || dom.attributes.has('list')) ? '[text field: type, then click an option]' : ''
-  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed].filter(Boolean).join(' ')
+  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed, range].filter(Boolean).join(' ')
   if (!marks) return state
   return state ? `${state} ${marks}` : marks
 }

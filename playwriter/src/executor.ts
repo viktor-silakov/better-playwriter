@@ -662,7 +662,14 @@ async function pageShowsBusy(page: Page): Promise<boolean> {
     await evaluateIsolated({
       target: page,
       fn: () =>
-        [...(globalThis as any).document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].some((element: any) => element.getClientRects().length > 0),
+        [...(globalThis as any).document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), [class*="busy" i], [class*="loading" i], [class*="spinner" i]')].some((element: any) => {
+          if (!element.getClientRects().length) return false
+          if (element.matches('[aria-busy="true"], [role="progressbar"]')) return true
+          // A class alone counts only for a layer over a large part of the window ("busy covers all").
+          const box = element.getBoundingClientRect()
+          const view = (globalThis as any).window
+          return box.width * box.height >= 0.25 * view.innerWidth * view.innerHeight && (globalThis as any).getComputedStyle(element).visibility !== 'hidden'
+        }),
     }).catch(() => false),
   )
 }
@@ -1907,7 +1914,7 @@ export class PlaywrightExecutor {
       return
     }
     if (method === 'typedAppended') {
-      this.enqueueWarning(`The typed text went next to the field's old text ("${args?.[0]}" became "${args?.[1]}"): select-all did not reach this input (on macOS Control+a moves to the line start: use ControlOrMeta+a). Clear it first with locator.fill(''), or use fill() with the whole value.`)
+      this.enqueueWarning(`The typed text went next to the field's old text ("${args?.[0]}" became "${args?.[1]}"): select-all did not reach this input. Use fill() with the whole value, or clear it first with locator.fill(''): a widget can block select-all whatever the key (on macOS Control+a only moves to the line start).`)
       return
     }
     if (method === 'typingLost') {
@@ -3592,6 +3599,10 @@ export class PlaywrightExecutor {
         }
         if (maxChars !== undefined && (!Number.isSafeInteger(maxChars) || maxChars < MIN_SNAPSHOT_MAX_CHARS)) {
           throw new Error(`snapshot maxChars must be an integer of at least ${MIN_SNAPSHOT_MAX_CHARS}`)
+        }
+        // A CSS selector given as a string ('main', '#cart'): scope to it on the page instead of failing.
+        if (typeof (locator as unknown) === 'string' && targetPage) {
+          locator = targetPage.locator(locator as unknown as string)
         }
         const resolvedPage = resolveSandboxPage({ helper: 'snapshot', page: targetPage, locator, frame })
         if (locator && (await locator.count()) === 0) {
