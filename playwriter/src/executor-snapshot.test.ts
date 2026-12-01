@@ -1001,7 +1001,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
   it('shows sort order, placeholders, icon classes and nested frames, and counts a hidden-attribute step as a change', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
-      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><label>States <select multiple><option>Ohio</option><option>Utah</option></select></label><input type="range" aria-label="Budget" min="0" max="100" step="5" value="20"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
+      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><button aria-haspopup="listbox" aria-expanded="false">Pick add-ons</button><label>States <select multiple><option>Ohio</option><option>Utah</option></select></label><input type="range" aria-label="Budget" min="0" max="100" step="5" value="20"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
       await p.waitForTimeout(300)
       console.log(await snapshot({ page: p }))
       console.log(await p.getByRole('combobox', { name: 'Town' }).selectOption('Oslo', { timeout: 3000 }).then(() => 'picked', (error) => 'error ' + error.message.split('\\n')[0]))
@@ -1015,6 +1015,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('combobox "Town" [text field: type, then click an option]')
     expect(result.text).toContain(`slider "Budget" [value="20"] [range=0–100 step 5, fill('n') sets it]`)
     expect(result.text).toMatch(/listbox "States" \[multiple\] @e\d+/)
+    expect(result.text).toContain('button "Pick add-ons" [opens listbox]')
     expect(result.text).not.toContain('in section')
     const step = await executor.execute(`await state.wp.getByRole('button', { name: 'Continue' }).click()`, { timeout: 30000 })
     expect(step.text).not.toContain('nothing on the page changed')

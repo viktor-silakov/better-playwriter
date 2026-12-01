@@ -39,15 +39,19 @@ alternating rounds (old, new, old, new), never one round each.
 
 | Set | Build | Rounds | execute calls per round | failed calls per round | tasks passed |
 | --- | --- | --- | --- | --- | --- |
-| Main (14 tasks) | old | 5 | 44.0 | 2.0 | 69 of 70 |
-| Main (14 tasks) | new | 5 | 35.4 | 1.6 | 70 of 70 |
-| Held out (7 tasks) | old | 3 | 27.0 | 0.3 | 21 of 21 |
-| Held out (7 tasks) | new | 3 | 32.0 | 0.7 | 21 of 21 |
+| Main (14 tasks) | old | 6 | 44.7 | 2.0 | 83 of 84 |
+| Main (14 tasks) | new, all builds of the day | 7 | 34.7 | 1.4 | 98 of 98 |
+| Main (14 tasks) | new, final build | 2 | 33.0 | 1.0 | 28 of 28 |
+| Held out (7 tasks) | old | 5 | 28.0 | 0.6 | 35 of 35 |
+| Held out (7 tasks) | new, all builds of the day | 5 | 30.4 | 0.4 | 35 of 35 |
+| Held out (7 tasks) | new, final build | 2 | 28.0 | 0 | 14 of 14 |
 
-The main set improved by about a fifth in calls; its friction lists went from four or five items per app to
-mostly none. The held-out apps show no gain: what was fixed is what the main set exercised. Live sites
-(17, one round each) gave 225 calls in e2 (before), 262 in e3 and 219 in e4 (after): within noise. Their slow calls
-(over 15 s) were mostly locator.evaluate on an absent overlay waiting 15 s, now stopped early.
+The main set improved by about a quarter in calls; its friction lists went from four or five items per app to
+mostly none. The held-out apps show no gain in calls (28.0 both), slightly fewer failed calls: what was fixed
+is what the main set exercised. Live sites, 17 per round (calls / failed / tool s / calls over 15 s / agent s):
+e2 before 225 / 29 / 696 / 4 / 1877; after: e3 262 / 31 / 812 / 12 / 1757, e4 219 / 27 / 690 / 11 / 1656,
+e5 232 / 21 / 574 / 2 / 1417. e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting
+15 s; e5 ran after that stopped early.
 
 Open on the held-out apps (left untuned on purpose): a tag field that adds a tag only by a click on its
 suggestion (Enter does nothing), time slots whose taken state is only a CSS class, a feed that loads on window

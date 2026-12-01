@@ -466,9 +466,12 @@ function withCurrent(state: string | undefined, dom: DomNodeInfo | undefined, na
   const high = isRange ? dom!.attributes.get('max') ?? '100' : dom?.attributes.get('aria-valuemax')
   const step = isRange ? dom!.attributes.get('step') : undefined
   const range = low !== undefined && high !== undefined && (isRange || dom?.attributes.get('role') === 'slider') ? `[range=${low}–${high}${step && step !== '1' ? ` step ${step}` : ''}${isRange ? ", fill('n') sets it" : ''}]` : ''
+  // A button that opens a list or menu: its options are not in the snapshot until it is open.
+  const popup = dom?.attributes.get('aria-haspopup')
+  const opens = popup && popup !== 'false' && dom?.attributes.get('aria-expanded') !== 'true' ? `[opens ${popup === 'true' ? 'menu' : popup}]` : ''
   // A combobox that is a text field with suggestions, not a <select>: selectOption fails on it.
   const typed = dom?.nodeName === 'INPUT' && (dom.attributes.get('role') === 'combobox' || dom.attributes.has('list')) ? '[text field: type, then click an option]' : ''
-  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed, range].filter(Boolean).join(' ')
+  const marks = [current && current !== 'false' ? '[current]' : '', invalid, sorted, hint, typed, range, opens].filter(Boolean).join(' ')
   if (!marks) return state
   return state ? `${state} ${marks}` : marks
 }
