@@ -1245,6 +1245,17 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).not.toContain('letter case')
   }, 60000)
 
+  it('names what covers a click target when no dialog is open', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage(); state.cv = p
+      await p.setContent('<button>Go</button><div class="notice-root"><div class="veil" style="position:fixed;inset:0;background:#0003"></div></div>')
+      await p.getByRole('button', { name: 'Go' }).click({ timeout: 1500 })
+    `, { timeout: 30000 })
+    await executor.execute(`await state.cv.close()`, { timeout: 30000 })
+    expect(result.text).toContain('div.notice-root covers the target')
+    expect(result.text).toContain('await page.locator("div.notice-root").evaluate((el) => el.remove())')
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

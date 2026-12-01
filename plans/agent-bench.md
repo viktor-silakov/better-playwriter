@@ -62,6 +62,9 @@ e8 216 / 23 / 495 / 3 / 1283 with the stale-text-wait warning, frame changes in 
 e9 253 / 31 / 734 / 7 / 1753 at load 10–34, with the shadow-root note: worse than e8. Its failures were guessed selectors,
 strict-mode matches, ad layers and Chrome input loss; one site (a multiselect) alone took 24 calls and 5 failures. Two were a
 control that appeared while the tool explained its absence, fixed after the round. Agents vary a lot between rounds.
+e10 216 / 25 / 663 / 8 / 1566 at load 11–43, 5 partial tasks (e8 10, e9 8): the first round after every site, vendor, library,
+class-word and one-language rule was replaced by page properties. Calls equal e8's, failures near it, at a higher load: the
+removed guesses had not been carrying the gains.
 e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting 15 s; e5 ran after that stopped
 early.
 

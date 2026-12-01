@@ -5075,6 +5075,17 @@ export class PlaywrightExecutor {
         }
         if (/intercepts pointer events/.test(message)) {
           if (coveringDialog === undefined) {
+            // The error names what covers the target: the root of the subtree that takes the click, as the page wrote
+            // it. A layer laid over the page (a notice, a panel) is closed or removed; a part of the same row is clicked.
+            const cover = /<(\w+)([^>]*)>(?:(?!<\/?\w).)*(?:<\/\w+>)? from <(\w+)([^>]*)>.*? subtree intercepts pointer events/.exec(message) ?? /<(\w+)([^>]*)>.*? intercepts pointer events/.exec(message)
+            const tag = cover ? (cover[3] ?? cover[1]) : undefined
+            const attributes = cover ? (cover[4] ?? cover[2] ?? '') : ''
+            const id = /\bid="([^"]+)"/.exec(attributes)?.[1]
+            const firstClass = /\bclass="([^"]+)"/.exec(attributes)?.[1]?.trim().split(/\s+/)[0]
+            const selector = tag ? (id ? `#${id}` : `${tag}${firstClass && !firstClass.includes('…') ? `.${firstClass}` : ''}`) : undefined
+            if (selector && selector !== tag) {
+              return `\n\n[HINT: ${selector} covers the target. If it is a layer over the page, close it with its own control, or remove it: await page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()). If it is part of the same row or label, click it instead. A control that shows only on hover can be used from the keyboard: await element.focus(); await page.keyboard.press('Enter').]`
+            }
             // No dialog: often a control that only shows on hover, such as a message's menu button.
             return '\n\n[HINT: Another element covers the target and no dialog is open. If the covering element is part of the same row or label, click that element. A control that shows only on hover can be used from the keyboard: await element.focus(); await page.keyboard.press(\'Enter\'). Then take a snapshot to see what opened.]'
           }
