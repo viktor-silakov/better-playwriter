@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Trip planner</title>
+<style>
+body { margin: 0; font: 15px system-ui, sans-serif; background: #eef3f8 }
+main { max-width: 680px; margin: 24px auto; background: #fff; padding: 20px 24px; border-radius: 8px }
+.seg button { font: inherit; padding: 6px 14px; border: 1px solid #357; background: #fff }
+.seg button[aria-pressed=true] { background: #357; color: #fff }
+.step { display: flex; align-items: center; gap: 8px; margin: 8px 0 }
+.step button { width: 28px; height: 28px; font: inherit }
+table { border-collapse: collapse; width: 100%; margin-top: 8px }
+td, th { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left }
+.menu { position: absolute; background: #fff; border: 1px solid #999; box-shadow: 0 2px 6px #0003; z-index: 5 }
+.menu div { padding: 6px 14px; cursor: pointer }
+.menu div:hover { background: #def }
+.toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 10px 14px; border-radius: 6px }
+.toast button { margin-left: 12px; font: inherit }
+</style></head>
+<body data-app="travel">
+<main>
+  <h1>Plan a trip</h1>
+  <div class="seg"><button aria-pressed="true">One way</button><button aria-pressed="false">Return</button><button aria-pressed="false">Multi-city</button></div>
+  <div class="step"><span style="width:80px">Adults</span><button>−</button><b id="adults">1</b><button>+</button></div>
+  <div class="step"><span style="width:80px">Children</span><button>−</button><b id="children">0</b><button>+</button></div>
+  <button id="search" style="font:inherit;padding:6px 14px">Search trips</button> <span id="search-status" role="status"></span>
+  <h2>Saved trips</h2>
+  <p>Right-click a trip for more actions. Double-click a budget to change it.</p>
+  <table><thead><tr><th>Trip</th><th>Budget (€)</th></tr></thead><tbody id="trips"></tbody></table>
+</main>
+<script src="/common.js"></script>
+<script>
+let type = 'one way'
+document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('.seg button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)))
+  type = b.textContent.toLowerCase()
+}))
+document.querySelectorAll('.step').forEach((row) => {
+  const [minus, plus] = row.querySelectorAll('button')
+  const out = row.querySelector('b')
+  const min = out.id === 'adults' ? 1 : 0
+  minus.addEventListener('click', () => (out.textContent = String(Math.max(min, Number(out.textContent) - 1))))
+  plus.addEventListener('click', () => (out.textContent = String(Math.min(9, Number(out.textContent) + 1))))
+})
+document.getElementById('search').addEventListener('click', (e) => {
+  const value = { type, adults: Number(document.getElementById('adults').textContent), children: Number(document.getElementById('children').textContent) }
+  document.getElementById('search-status').textContent = 'Showing trips for ' + value.adults + ' adults, ' + value.children + ' children (' + type + ')'
+  report('search', value, e)
+})
+let trips = [['Lisbon weekend', 600], ['Old draft', 0], ['Alps hike', 1200]]
+const body = document.getElementById('trips')
+const draw = () => {
+  body.innerHTML = ''
+  for (const trip of trips) {
+    const tr = document.createElement('tr')
+    tr.innerHTML = '<td></td><td></td>'
+    tr.cells[0].textContent = trip[0]
+    tr.cells[1].textContent = String(trip[1])
+    tr.addEventListener('contextmenu', (e) => { e.preventDefault(); menu(e, trip) })
+    tr.cells[1].addEventListener('dblclick', () => edit(tr.cells[1], trip))
+    body.append(tr)
+  }
+}
+const closeMenu = () => document.querySelector('.menu')?.remove()
+document.addEventListener('click', closeMenu)
+const menu = (e, trip) => {
+  closeMenu()
+  const m = document.createElement('div')
+  m.className = 'menu'
+  m.style.left = e.pageX + 'px'
+  m.style.top = e.pageY + 'px'
+  m.innerHTML = '<div>Rename</div><div>Delete</div>'
+  const [rename, del] = m.children
+  rename.addEventListener('click', (ev) => {
+    const cell = [...body.rows].find((r) => r.cells[0].textContent === trip[0]).cells[0]
+    cell.innerHTML = '<input>'
+    const input = cell.querySelector('input')
+    input.value = trip[0]
+    input.focus()
+    input.addEventListener('keydown', (k) => { if (k.key === 'Enter') { const old = trip[0]; trip[0] = input.value.trim(); report('rename', { from: old, to: trip[0] }, k); draw() } if (k.key === 'Escape') draw() })
+  })
+  del.addEventListener('click', (ev) => {
+    const index = trips.indexOf(trip)
+    trips.splice(index, 1)
+    draw()
+    report('delete', trip[0], ev)
+    const t = document.createElement('div')
+    t.className = 'toast'
+    t.setAttribute('role', 'status')
+    t.innerHTML = 'Trip deleted <button>Undo</button>'
+    t.querySelector('button').addEventListener('click', (u) => { trips.splice(index, 0, trip); draw(); t.remove(); report('undo', trip[0], u) })
+    document.body.append(t)
+    setTimeout(() => t.remove(), 4000)
+  })
+  document.body.append(m)
+}
+const edit = (cell, trip) => {
+  cell.innerHTML = '<input type="number" style="width:90px">'
+  const input = cell.querySelector('input')
+  input.value = String(trip[1])
+  input.focus()
+  input.select()
+  const save = (ev) => { trip[1] = Number(input.value); report('budget', { trip: trip[0], value: trip[1] }, ev); draw() }
+  input.addEventListener('keydown', (k) => { if (k.key === 'Enter') save(k); if (k.key === 'Escape') draw() })
+}
+draw()
+</script>
+</body></html>

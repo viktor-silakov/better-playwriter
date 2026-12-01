@@ -1131,6 +1131,39 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(read.text).toContain('Cart item')
   }, 60000)
 
+  it('lists clickable items without a role with their state classes, and suggestions that open under a field', async () => {
+    const result = await executor.execute(`
+      state.sg = await context.newPage()
+      await state.sg.setContent('<style>.slot{cursor:pointer;display:inline-block;padding:4px}.taken{cursor:not-allowed}</style><div class="slot taken">09:00</div><div class="slot">09:30</div><div class="slot taken">10:00</div><div class="slot">10:30</div><div style="position:relative"><input aria-label="Add tag" oninput="const l = document.getElementById(\\'sug\\'); l.innerHTML = this.value ? \\'<li>research</li><li>release</li>\\' : \\'\\'; l.hidden = !this.value"><ul id="sug" hidden style="position:absolute;top:100%;left:0;margin:0;background:#fff"></ul></div>')
+      const view = await snapshot({ page: state.sg })
+      await state.sg.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<div style="height:2000px"></div><div id="more">Loading…</div>') })
+      return view + await snapshot({ page: state.sg, showDiffSinceLastCall: false })
+    `, { timeout: 30000 })
+    const typed = await executor.execute(`await state.sg.getByLabel('Add tag').click(); await state.sg.keyboard.type('re')`, { timeout: 30000 })
+    await executor.execute(`await state.sg.close()`, { timeout: 30000 })
+    expect(result.text).toContain('4 clickable items without a role are not in this snapshot: "09:00" (taken), "09:30", "10:00" (taken), "10:30"')
+    expect(result.text).toContain('[the page ends with "Loading…": it loads more as the window scrolls.')
+    expect(typed.text).toContain('suggestions under the field: "research", "release"; click one, Enter may not pick it')
+  }, 60000)
+
+  it('keeps what a failed script read, reads after a click once the page settles, and points to a titled frame by frameLocator', async () => {
+    const failed = await executor.execute(`
+      const p = await context.newPage()
+      state.rv = p
+      await p.setContent('<h1>Total 42</h1><ul id="rows"><li>b</li><li>a</li></ul><button onclick="setTimeout(() => { const u = document.getElementById(\\'rows\\'); u.append(u.firstElementChild) }, 100)">Sort</button><iframe title="Billing form" style="width:400px;height:150px" srcdoc="<button>Pay</button>"></iframe>')
+      const total = await p.locator('h1').innerText()
+      await p.getByRole('button', { name: 'Sort' }).click()
+      const first = await p.locator('#rows li').first().innerText()
+      console.log('first after sort ' + first)
+      await p.locator('#missing').click({ timeout: 2000 })
+      return total
+    `, { timeout: 30000 })
+    const view = await executor.execute(`const s = await snapshot({ page: state.rv }); await state.rv.close(); return s`, { timeout: 30000 })
+    expect(failed.text).toContain('first after sort a')
+    expect(failed.text).toContain('[Read before the error: locator(\'h1\').innerText() → "Total 42"')
+    expect(view.text).toContain('page.frameLocator("iframe[title=\\"Billing form\\"]")')
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

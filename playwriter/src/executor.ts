@@ -809,6 +809,63 @@ const AD_FRAME_HOST = /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|google
  * Elements a page made draggable without a role have no line in a snapshot: drag-and-drop pages showed only
  * their buttons, and agents read the DOM to find the items.
  */
+/**
+ * Items a person clicks that have no role (time slots, chips, calendar cells drawn as divs): a snapshot shows
+ * them as bare text, and a state kept only in a class (taken, selected) did not show at all.
+ */
+export async function describeClickables(page: Page): Promise<string> {
+  const found = (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const doc = (globalThis as any).document
+      const view = (globalThis as any).window
+      const STATE = /^(?:is-)?(taken|booked|sold|disabled|unavailable|selected|chosen|active|current|checked|full)$/i
+      const out: string[] = []
+      let count = 0
+      for (const el of doc.querySelectorAll('div, span, li, td') as any) {
+        if (el.children.length > 1 || el.getAttribute('role') || el.closest('a[href], button, [role], label, select, input, textarea')) continue
+        const text = String(el.textContent || '').trim().replace(/\s+/g, ' ')
+        if (!text || text.length > 24) continue
+        const style = view.getComputedStyle(el)
+        if (style.cursor !== 'pointer' && style.cursor !== 'not-allowed') continue
+        // A wrapper and its one child with the same text count once: keep the outer one.
+        if (el.parentElement && view.getComputedStyle(el.parentElement).cursor === style.cursor && el.parentElement.textContent.trim().replace(/\s+/g, ' ') === text) continue
+        const box = el.getBoundingClientRect()
+        if (!box.width || !box.height) continue
+        count++
+        const states = String(el.className || '').split(/\s+/).filter((word) => STATE.test(word))
+        if (style.cursor === 'not-allowed' && !states.length) states.push('not-allowed')
+        if (out.length < 12) out.push(states.length ? `"${text}" (${states.join(' ')})` : `"${text}"`)
+      }
+      return { count, out }
+    },
+  })) as { count: number; out: string[] }
+  if (found.count < 3) return ''
+  return `[${found.count} clickable items without a role are not in this snapshot: ${found.out.join(', ')}${found.count > found.out.length ? ', …' : ''}. Click one with page.getByText('…', { exact: true }).]`
+}
+
+/** A page that loads more as the window scrolls ("Loading…" at its end): a search found nothing yet to come. */
+export async function describeLoadMore(page: Page): Promise<string> {
+  const found = (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const doc = (globalThis as any).document
+      const view = (globalThis as any).window
+      const end = doc.scrollingElement.scrollHeight
+      if (end < view.innerHeight * 1.2) return ''
+      for (const el of doc.querySelectorAll('div, p, span, li, button') as any) {
+        const text = String(el.textContent || '').trim()
+        if (text.length > 30 || !/^(loading|load(ing)? more|show more|more posts|more results)\b/i.test(text) || el.children.length > 1) continue
+        const box = el.getBoundingClientRect()
+        if (!box.height || box.bottom + view.scrollY < end - 600) continue
+        return text
+      }
+      return ''
+    },
+  })) as string
+  return found ? `[the page ends with "${found.slice(0, 30)}": it loads more as the window scrolls. Scroll with await page.mouse.wheel(0, 3000), wait a moment, and look again for what is not here yet.]` : ''
+}
+
 export async function describeDraggables(page: Page): Promise<string> {
   const found = (await evaluateIsolated({
     target: page,
@@ -937,7 +994,10 @@ export async function describeChildFrames(page: Page): Promise<string> {
         if (at >= 0) controls[at] = `${controls[at]} (page.frames()[${frames.indexOf(child)}])`
       }
       const has = controls.length && controls.length <= 8 ? `, it has ${controls.join(', ')}` : ''
-      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: page.frames()[${index}] })]`
+      // A frameLocator by title waits for the frame: page.frames()[n] right after goto can be undefined.
+      const titled = await frame.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '')
+      const reach = titled && depth === 1 ? `page.frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : `page.frames()[${index}]`
+      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: ${reach} }); act in it with ${reach}.getByRole(…)]`
     }),
   )
   return notes.filter(Boolean).slice(0, 6).join('\n')
@@ -1171,7 +1231,7 @@ function describeStyleChanges(before: Record<string, string>, after: Record<stri
     .join('; ')
 }
 
-type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string; styles?: Record<string, string> }
+type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string; styles?: Record<string, string>; suggestions?: string }
 
 /**
  * Bars drawn with CSS (a progress fill, a meter) show their state only in an inline width or height: the
@@ -1272,7 +1332,23 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       const body = String(doc.body?.textContent ?? '').slice(0, 400000).replace(/\d/g, '0')
       for (let index = 0; index < body.length; index++) text = (text * 31 + body.charCodeAt(index)) | 0
       const signature = `${text}:${count}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}`
-      return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature }
+      // A list that opened right under the focused field (suggestions as you type): Enter often does not pick
+      // from it, and agents pressed Enter and got their text run together.
+      let suggestions = ''
+      if (editable && !active.matches('select')) {
+        const field = active.getBoundingClientRect()
+        const view = doc.defaultView
+        for (const list of doc.querySelectorAll('ul, ol, [role=listbox], [role=menu]') as any) {
+          if (!shown(list) || list.contains(active) || !list.children.length) continue
+          const box = list.getBoundingClientRect()
+          if (box.top < field.bottom - 4 || box.top > field.bottom + 60 || box.left > field.right || box.right < field.left) continue
+          if (!/^(absolute|fixed)$/.test(view.getComputedStyle(list).position) && list.getAttribute('role') !== 'listbox') continue
+          const items = [...list.children].map((item: any) => clean(item.textContent, 30)).filter(Boolean).slice(0, 5)
+          if (items.length) suggestions = `suggestions under the field: ${items.map((item: string) => JSON.stringify(item)).join(', ')}; click one, Enter may not pick it`
+          break
+        }
+      }
+      return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature, suggestions }
     },
   })) as PageActionState
   return { ...state, styles: await styles }
@@ -1322,6 +1398,9 @@ export function describeStateChange(before: PageActionState, after: PageActionSt
   const newlyInvalid = (after.invalid ?? []).filter((name) => !(before.invalid ?? []).includes(name))
   if (newlyInvalid.length) {
     parts.push(`invalid: ${newlyInvalid.slice(0, 3).map((name) => JSON.stringify(name)).join(', ')}`)
+  }
+  if (after.suggestions && after.suggestions !== before.suggestions) {
+    parts.push(after.suggestions)
   }
   if (after.focus && after.focus !== before.focus) {
     parts.push(`focus in ${after.focus}`)
@@ -1895,6 +1974,8 @@ export class PlaywrightExecutor {
   private lastClickAt = new WeakMap<Page, number>()
   /** Pages this execute clicked in: a click that changed nothing is worth a line. */
   private clickedPages: Set<Page> | null = null
+  /** Values the agent's reads returned in this execute, shown if the script then fails. */
+  private readValues: string[] | null = null
   /** Dialogs the agent's own handler answered in this execute, per page, as "confirm \"…\" accepted". */
   private answeredDialogs: Map<Page, string[]> | null = null
 
@@ -1932,6 +2013,14 @@ export class PlaywrightExecutor {
     }
     if (method === 'rawMouse') {
       this.mousePages?.add(page)
+      return
+    }
+    if (method === 'readValue') {
+      const list = this.readValues
+      if (list && list.length < 8) {
+        const value = JSON.stringify(args?.[2]) ?? 'undefined'
+        list.push(`${String(args?.[0]).slice(0, 80)}.${args?.[1]}() → ${value.length > 100 ? value.slice(0, 100) + '…' : value}`)
+      }
       return
     }
     if (method === 'emptyRead') {
@@ -2132,6 +2221,12 @@ export class PlaywrightExecutor {
   private pageErrorOwnerShown = false
   private loadingErrorsShown = false
   private lostResultsShown = false
+
+  /** Values the script read before it failed: a late error used to throw them away with the return value. */
+  private readValuesNote(): string {
+    const values = this.readValues ?? []
+    return values.length ? `\n[Read before the error: ${values.join('; ')}]` : ''
+  }
 
   /** Once a session: agents batched steps, returned the results at the end, and lost them all to a late error. */
   private lostResultsNote(logged: number): string {
@@ -3642,6 +3737,8 @@ export class PlaywrightExecutor {
                         describeChildFrames(resolvedPage).catch(() => ''),
                         describeHiddenRegions(resolvedPage).catch(() => ''),
                         describeDraggables(resolvedPage).catch(() => ''),
+                        describeClickables(resolvedPage).catch(() => ''),
+                        describeLoadMore(resolvedPage).catch(() => ''),
                         describeScrollingLists(resolvedPage).catch(() => ''),
                         describeCssBars(resolvedPage).catch(() => ''),
                       ],
@@ -4793,6 +4890,7 @@ export class PlaywrightExecutor {
       this.actionStates = new Map()
       this.inputChecks = new Map()
       this.clickedPages = new Set()
+      this.readValues = []
       this.answeredDialogs = new Map()
       this.filledFields = []
       this.enterSubmits = []
@@ -5047,7 +5145,7 @@ export class PlaywrightExecutor {
       return {
         text: boundExecuteOutput({
           before: outputText + logsText,
-          after: `${lostInput ? `\n${lostInput}` : ''}${moved ? `\n${moved}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.lostResultsNote(consoleLogs.length)}`,
+          after: `${lostInput ? `\n${lostInput}` : ''}${moved ? `\n${moved}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.readValuesNote()}${this.lostResultsNote(consoleLogs.length)}`,
         }),
         images: [],
         screenshots: [],
@@ -5059,6 +5157,7 @@ export class PlaywrightExecutor {
       this.actionStates = null
       this.inputChecks = null
       this.clickedPages = null
+      this.readValues = null
       this.answeredDialogs = null
       this.filledFields = null
       this.enterSubmits = null

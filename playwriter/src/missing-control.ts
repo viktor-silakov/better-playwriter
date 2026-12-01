@@ -751,6 +751,31 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
 
 /** Reads of an element's content: what they wait for may be a result the page draws later. */
 const READ_METHODS = new Set(['textContent', 'innerText', 'innerHTML', 'getAttribute', 'inputValue'])
+/** A read this soon after an action on its page waits for the page to stop changing, at most READ_SETTLE_MAX_MS. */
+const READ_SETTLE_AFTER_ACTION_MS = 1500
+const READ_SETTLE_MAX_MS = 1000
+
+/** Resolves once the document has not changed for 250 ms, or after max ms. Runs in the page. */
+function waitForQuietDom(max: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const doc = (globalThis as any).document
+    let quiet: ReturnType<typeof setTimeout>
+    const done = () => {
+      observer.disconnect()
+      clearTimeout(quiet)
+      clearTimeout(limit)
+      resolve()
+    }
+    const observer = new (globalThis as any).MutationObserver(() => {
+      clearTimeout(quiet)
+      quiet = setTimeout(done, 250)
+    })
+    observer.observe(doc, { subtree: true, childList: true, characterData: true, attributes: true })
+    quiet = setTimeout(done, 250)
+    const limit = setTimeout(done, max)
+  })
+}
+
 /** A read with a timeout of its own at least this long waits it out, without an early stop... */
 const READ_OWN_TIMEOUT_MS = 10000
 /** ...when an action on its page came at most this long before: a result after a click or a timer. */
@@ -1016,6 +1041,16 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
             // Checked again when the call ends: a date picker often takes the value back on blur.
             await notifyAction(this.page(), value === '' ? 'fillHadNoEffect' : 'filled', [String(this), this])
             return result
+          })
+        }
+        if (READ_METHODS.has(method)) {
+          // A read right after a click got the page before it changed (a re-sorted table, a new view): let the
+          // page stop changing first, 1 s at most. Its value is kept for the error note if a later step fails.
+          const sinceAction = Date.now() - (lastPageAction.get(this.page()) ?? 0)
+          const settle = sinceAction < READ_SETTLE_AFTER_ACTION_MS ? scriptActions.exit(() => this.page().evaluate(waitForQuietDom, READ_SETTLE_MAX_MS)).catch(() => {}) : Promise.resolve()
+          return settle.then(() => runStopped()).then((value) => {
+            notifyAction(this.page(), 'readValue', [String(this), method, value]).catch(() => {})
+            return value
           })
         }
         return runStopped()

@@ -30,7 +30,9 @@ alternating rounds (old, new, old, new), never one round each.
 - [x] Bench pages, events, scoring, a reference solution (`solve.mjs` scores 21 of 21).
 - [x] A/B rounds, old build (before this plan) and new builds alternating, 2026-12-01 (see Results).
 - [x] Held-out apps (settings, booking, notes) that no change was made for: measured only.
-- [ ] Gains that carry over to the held-out apps and to live sites (not shown yet, see Results).
+- [ ] Gains that carry over to held-out apps (not shown: see Results).
+- [x] The first held-out apps (settings, booking, notes) moved to `formerHoldout` once the tool was changed for
+  what they showed; a new held-out app, travel, took their place (2026-12-01).
 - [x] Three full `pnpm test` runs in a row green (534 tests each) at load 16–25, 2026-12-01, after raising the
   relay-navigation timeouts to the 60 s default. Earlier that day single runs at load 25–40 failed on
   load-sensitive tests that pass alone, and one run failed on a network error in the extension build.
@@ -51,8 +53,13 @@ The main set improved by about a quarter in calls; its friction lists went from 
 mostly none. The held-out apps show no gain in calls (28.0 both), slightly fewer failed calls: what was fixed
 is what the main set exercised. Live sites, 17 per round (calls / failed / tool s / calls over 15 s / agent s):
 e2 before 225 / 29 / 696 / 4 / 1877; after: e3 262 / 31 / 812 / 12 / 1757, e4 219 / 27 / 690 / 11 / 1656,
-e5 232 / 21 / 574 / 2 / 1417. e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting
-15 s; e5 ran after that stopped early.
+e5 232 / 21 / 574 / 2 / 1417, e6 225 / 26 / 627 / 4 / 1484 (e6 ran beside three full test runs, load up to 88).
+e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting 15 s; e5 ran after that stopped
+early.
+
+After fixes for what the first held-out apps showed (suggestions under a field, class-only slot state, a feed
+that loads on scroll), two rounds each: former held-out apps 27.0 → 26.5 calls, new held-out app travel
+10.5 → 11.5. Agents still pressed Enter before the suggestion note reached them; no gain shown.
 
 Open on the held-out apps (left untuned on purpose): a tag field that adds a tag only by a click on its
 suggestion (Enter does nothing), time slots whose taken state is only a CSS class, a feed that loads on window

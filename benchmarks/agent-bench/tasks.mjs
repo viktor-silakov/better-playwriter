@@ -55,6 +55,20 @@ export const apps = {
  * them, or they stop telling how it does on pages it has not seen.
  */
 export const holdout = {
+  travel: {
+    path: '/travel',
+    title: 'Trip planner',
+    tasks: [
+      ['search', 'Search return trips for 2 adults and 1 child.', (ev) => same(last(ev, 'search'), { type: 'return', adults: 2, children: 1 })],
+      ['rename', 'Rename the saved trip "Lisbon weekend" to "Porto weekend".', (ev) => same(last(ev, 'rename'), { from: 'Lisbon weekend', to: 'Porto weekend' })],
+      ['budget', 'Set the budget of the "Alps hike" trip to 900.', (ev) => same(last(ev, 'budget'), { trip: 'Alps hike', value: 900 })],
+      ['undo', 'Delete the saved trip "Old draft", then undo the deletion.', (ev) => last(ev, 'delete') === 'Old draft' && last(ev, 'undo') === 'Old draft'],
+    ],
+  },
+}
+
+/** Moved from the held-out set on 2026-12-01, after the tool was changed for what they showed. */
+export const formerHoldout = {
   settings: {
     path: '/settings',
     title: 'Team settings',
@@ -88,5 +102,5 @@ export const holdout = {
 /** Pass or fail per task of one app, from the events of its run. */
 export function score(app, events) {
   const mine = events.filter((e) => e.app === app)
-  return Object.fromEntries((apps[app] ?? holdout[app]).tasks.map(([id, , check]) => [id, Boolean(check(mine))]))
+  return Object.fromEntries((apps[app] ?? holdout[app] ?? formerHoldout[app]).tasks.map(([id, , check]) => [id, Boolean(check(mine))]))
 }
