@@ -10,8 +10,11 @@
   - analytics hosts dropped from recordings: another site's replies that carry nothing (204, empty) are dropped;
   - busy and load-more detection from class words and "Loading…" text: only `aria-busy` and a progress bar without a value;
   - field errors from `error` / `invalid-feedback` classes: text tied by `aria-errormessage` / `aria-describedby`, else the browser's validation message;
-  - icon-library prefixes and English action words for icon buttons: the first class of the control and of its icon, as written;
+  - icon-library prefixes and English action words for icon buttons: up to two classes of the control and of its icon, as written;
   - state classes of role-less clickables: the drawn state (`not-allowed` cursor, dimmed, struck through);
   - the close control of an overlay found by English words: a control without letters or digits, else the one at the top right corner;
   - the `.modal` class among dialog selectors.
-- (agent) Still in the code, from the original project, waiting for the user's decision: vendor checks in `challenge-detection.ts` (bot-challenge pages) and the site list in `human-input.ts` (sites where input is humanized without Patchright).
+- (agent) Also replaced on 2026-12-01, by the user's choice, in code from the original project:
+  - bot-challenge pages told by vendor markers and English phrases (`challenge-detection.ts`): now by the document's status (403, 429, 503) on a short page, with a visible frame from another site (a person must answer), scripts and no fields of its own (a check that clears itself), or neither (a block). A page answered with 200 is never a challenge;
+  - the list of sites where input was humanized without Patchright (`human-input.ts`): input is humanized only when the session asks for it.
+- (agent) The bench apps keep pages as real sites build them, with no marks added for the tool: the notes feed ends with plain "Loading…" text and now gets no load-more note.

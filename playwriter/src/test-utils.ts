@@ -414,17 +414,18 @@ export type SimpleServer = {
 }
 
 /** Minimal local HTTP server for tests that need cross-origin iframes or custom routes */
-export async function createSimpleServer({ routes }: { routes: Record<string, string> }): Promise<SimpleServer> {
+export async function createSimpleServer({ routes }: { routes: Record<string, string | { status: number; body: string }> }): Promise<SimpleServer> {
   const openSockets: Set<net.Socket> = new Set()
   const server = http.createServer((req, res) => {
     const url = req.url || '/'
-    const body = routes[url]
-    if (!body) {
+    const route = routes[url]
+    if (!route) {
       res.writeHead(404, { 'Content-Type': 'text/plain' })
       res.end('not found')
       return
     }
-    res.writeHead(200, { 'Content-Type': 'text/html' })
+    const { status, body } = typeof route === 'string' ? { status: 200, body: route } : route
+    res.writeHead(status, { 'Content-Type': 'text/html' })
     res.end(body)
   })
 

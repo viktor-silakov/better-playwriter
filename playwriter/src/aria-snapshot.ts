@@ -1012,12 +1012,13 @@ function controlHints({
     }
     const words: string[] = []
     const take = (info: DomNodeInfo | undefined, depth: number) => {
-      if (!info || words.length >= 2) return
-      // One word of each element: its first class that has a letter.
-      const word = (info.attributes.get('class') ?? '').split(/\s+/).find((part) => /\p{L}/u.test(part) && part.length <= 40)
-      if (word && !words.includes(word)) words.push(word)
+      if (!info || words.length >= 3) return
+      // Two words of each element at most, three in all: a shared first word ("icon icon-trash", "icon
+      // icon-pencil") must not make two different controls look the same.
+      const own = (info.attributes.get('class') ?? '').split(/\s+/).filter((part) => /\p{L}/u.test(part) && part.length <= 40 && !words.includes(part))
+      for (const word of own.slice(0, 2)) if (words.length < 3) words.push(word)
       const use = info.attributes.get('href') ?? info.attributes.get('xlink:href')
-      if (info.nodeName.toLowerCase() === 'use' && use && words.length < 2) words.push(use.replace(/^.*#/, ''))
+      if (info.nodeName.toLowerCase() === 'use' && use && words.length < 3) words.push(use.replace(/^.*#/, ''))
       if (depth > 0) for (const child of childrenOf!.get(info.nodeId as number) ?? []) take(child, depth - 1)
     }
     take(domByBackendId.get(backendNodeId), 3)

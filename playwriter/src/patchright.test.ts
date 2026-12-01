@@ -50,18 +50,26 @@ describe('Patchright and verification pages', () => {
 
     server = await createSimpleServer({
       routes: {
-        '/turnstile': dedent`
-          <!doctype html>
-          <title>Just a moment...</title>
-          <p>Verify you are human by completing the action below.</p>
-          <div class="cf-turnstile" style="width:300px;height:65px"></div>
-        `,
-        '/clears': dedent`
-          <!doctype html>
-          <title>Just a moment...</title>
-          <div id="challenge-running">Checking your browser</div>
-          <script>setTimeout(() => location.replace('/ok'), 800)</script>
-        `,
+        // A refused page with a verification frame from another host, and one whose script passes the check itself.
+        '/turnstile': {
+          status: 403,
+          body: dedent`
+            <!doctype html>
+            <title>One moment</title>
+            <p>Please confirm.</p>
+            <script>document.write('<iframe src="http://localhost:' + location.port + '/widget" width="300" height="65"></iframe>')</script>
+          `,
+        },
+        '/widget': '<!doctype html><input type="checkbox">',
+        '/clears': {
+          status: 403,
+          body: dedent`
+            <!doctype html>
+            <title>One moment</title>
+            <div>Checking</div>
+            <script>setTimeout(() => location.replace('/ok'), 800)</script>
+          `,
+        },
         '/ok': '<!doctype html><title>Shop</title><h1>Welcome</h1>',
         // Records what page scripts can see: globals, hooked DOM calls from foreign scripts, DOM changes.
         // Adapted from anomalyco/browse stress/stealth/probe.html.
@@ -136,7 +144,7 @@ describe('Patchright and verification pages', () => {
         `,
       },
     })
-    expect((turnstile as any).content[0].text.replace(server!.baseUrl, 'BASE')).toMatchInlineSnapshot(`"[WARNING] Bot challenge on BASE: cloudflare captcha or verification (title: Just a moment...). Do not reload, retry or try to solve it yourself. Ask the user to solve it in the browser tab, then continue."`)
+    expect((turnstile as any).content[0].text.replace(server!.baseUrl, 'BASE')).toMatchInlineSnapshot(`"[WARNING] Bot challenge on BASE: a verification for a person (status 403, a frame from localhost). Do not reload, retry or try to solve it yourself. Ask the user to solve it in the browser tab, then continue."`)
 
     const cleared = await client.callTool({
       name: 'execute',

@@ -1,51 +1,9 @@
 import { describe, expect, it, test } from 'vitest'
-import { aimOffset, isHumanizedSite } from './human-input.js'
+import { aimOffset, shouldHumanizeInput } from './human-input.js'
 
-test('input is humanized on listed sites, their subdomains and country sites', () => {
-  const urls = [
-    'https://x.com/home',
-    'https://mobile.twitter.com/',
-    'https://www.amazon.com/dp/B0',
-    'https://www.amazon.co.uk/',
-    'https://www.amazon.com.au/',
-    'https://accounts.google.com/signin',
-    'https://www.google.de/search?q=1',
-    'https://it.pinterest.com/pin/1',
-    'https://www.pinterest.it/',
-    'https://www.ebay.de/itm/1',
-    'https://www.linkedin.com/feed',
-    'https://max.com/',
-    'https://amazonaws.com/',
-    'https://amazon.example.org/',
-    'https://google.github.io/',
-    'https://xcom.dev/',
-    'http://127.0.0.1:3000/',
-    'about:blank',
-    'not a url',
-  ]
-  expect(Object.fromEntries(urls.map((url) => [url, isHumanizedSite(url)]))).toMatchInlineSnapshot(`
-    {
-      "about:blank": false,
-      "http://127.0.0.1:3000/": false,
-      "https://accounts.google.com/signin": true,
-      "https://amazon.example.org/": false,
-      "https://amazonaws.com/": false,
-      "https://google.github.io/": false,
-      "https://it.pinterest.com/pin/1": true,
-      "https://max.com/": false,
-      "https://mobile.twitter.com/": true,
-      "https://www.amazon.co.uk/": true,
-      "https://www.amazon.com.au/": true,
-      "https://www.amazon.com/dp/B0": true,
-      "https://www.ebay.de/itm/1": true,
-      "https://www.google.de/search?q=1": true,
-      "https://www.linkedin.com/feed": true,
-      "https://www.pinterest.it/": true,
-      "https://x.com/home": true,
-      "https://xcom.dev/": false,
-      "not a url": false,
-    }
-  `)
+test('input is humanized only when the session asks for it, on any site', () => {
+  expect(shouldHumanizeInput({ patchright: false, url: 'https://shop.example/' })).toBe(false)
+  expect(shouldHumanizeInput({ patchright: true, url: 'https://shop.example/' })).toBe(true)
 })
 
 describe('aimOffset', () => {

@@ -5264,7 +5264,7 @@ export class PlaywrightExecutor {
       if (!outcome) {
         continue
       }
-      this.logger.log(`[Executor] Bot challenge ${outcome.status}: ${outcome.vendor} ${outcome.kind} after ${outcome.waitedMs}ms`)
+      this.logger.log(`[Executor] Bot challenge ${outcome.status}: ${outcome.kind} (${outcome.signal}) after ${outcome.waitedMs}ms`)
       const warning = challengeWarning(outcome)
       if (warning) {
         this.enqueueWarning(warning)

@@ -13,7 +13,7 @@
  * happens in wheel flicks instead of a one-frame jump.
  *
  * Every action gets slower, so it is on for Patchright connections (`session new --patchright`, the /cdp URL
- * has ?patchright=1) and for pages on the sites in isHumanizedSite. Old extensions work because only existing
+ * has ?patchright=1), the same on every site. Old extensions work because only existing
  * CDP commands are sent.
  */
 
@@ -48,44 +48,9 @@ export function isPacedInput(command: { method: string; params?: object }): comm
   return PACED_METHODS.has(command.method) && command.params !== undefined
 }
 
-/** Sites where input is always humanized, matched with their subdomains. */
-const HUMANIZED_DOMAINS = [
-  'x.com',
-  'twitter.com',
-  'instagram.com',
-  'facebook.com',
-  'threads.net',
-  'linkedin.com',
-  'tiktok.com',
-  'reddit.com',
-  'youtube.com',
-  'walmart.com',
-  'etsy.com',
-  'aliexpress.com',
-  'temu.com',
-  'ticketmaster.com',
-  'airbnb.com',
-  'booking.com',
-  'zillow.com',
-  'indeed.com',
-]
-/** Brands with one site per country: amazon.de, google.co.uk, ebay.com.au. */
-const HUMANIZED_BRANDS = ['amazon', 'google', 'ebay', 'pinterest']
-const COUNTRY_SUFFIX = /^(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/
-
-/** True for pages where input is humanized also without Patchright. */
-export function isHumanizedSite(url: string | undefined): boolean {
-  if (!url || !URL.canParse(url)) return false
-  const hostname = new URL(url).hostname.toLowerCase().replace(/\.$/, '')
-  if (HUMANIZED_DOMAINS.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))) return true
-  const labels = hostname.split('.')
-  return labels.some((label, index) => {
-    return HUMANIZED_BRANDS.includes(label) && COUNTRY_SUFFIX.test(labels.slice(index + 1).join('.'))
-  })
-}
-
-export function shouldHumanizeInput({ patchright, url }: { patchright: boolean; url: string | undefined }): boolean {
-  return patchright || isHumanizedSite(url)
+/** Input is humanized when the session asks for it (Patchright), the same on every site: never by a list of sites. */
+export function shouldHumanizeInput({ patchright }: { patchright: boolean; url?: string | undefined }): boolean {
+  return patchright
 }
 
 const sleep = (ms: number) => (ms > 0 ? new Promise<void>((resolve) => setTimeout(resolve, ms)) : Promise.resolve())
