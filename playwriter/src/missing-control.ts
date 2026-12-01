@@ -247,7 +247,9 @@ export function installPageActionNotice(page: Page): void {
         const result = await original.call(this, text, ...rest)
         if (before && (before.at >= 0 || before.at === -2) && owner) {
           const after = await read()
-          if (after && after.at === before.at && before.field && after.field === before.field) {
+          // A field that already held exactly what was typed (a retry, a one-character box) did not ignore it.
+          const held = before.field.split('|').slice(2).join('|')
+          if (after && after.at === before.at && before.field && after.field === before.field && held !== text && !held.endsWith(text)) {
             await notifyAction(owner, 'typingIgnored', [before.field.split('|')[1] || before.field.split('|')[0]])
           } else if (selected && after && after.at === before.at && before.field) {
             // Typed next to the old text after a select-all: Control+a moves to the line start on macOS.
@@ -1059,7 +1061,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
           return read().then((before) =>
             runStopped().then(async (result) => {
               const after = before !== null ? await read() : null
-              if (before !== null && after === before) await notifyAction(this.page(), 'typingIgnored', [String(this)])
+              if (before !== null && after === before && before !== args[0] && !before.endsWith(args[0])) await notifyAction(this.page(), 'typingIgnored', [String(this)])
               // Typed after the old text rather than over it: select-all does not reach some inputs.
               else if (selected && before && after && after.length === before.length + args[0].length && (after === before + args[0] || after === args[0] + before)) await notifyAction(this.page(), 'typedAppended', [before.slice(0, 40), after.slice(0, 60)])
               return result

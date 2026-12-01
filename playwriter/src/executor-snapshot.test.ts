@@ -1178,6 +1178,8 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       return 'done'
     `, { timeout: 30000 })
     const framed = await executor.execute(`await state.lf.frameLocator('iframe').getByRole('button', { name: 'Press' }).click(); return 'ok'`, { timeout: 30000 })
+    const retyped = await executor.execute(`await state.lf.setContent('<input aria-label="Digit" maxlength="1" value="9">'); await state.lf.getByLabel('Digit').click(); await state.lf.keyboard.press('End'); await state.lf.keyboard.type('9'); return 'ok'`, { timeout: 30000 })
+    expect(retyped.text).not.toContain('left its value unchanged')
     await executor.execute(`await state.lf.close()`, { timeout: 30000 })
     expect(result.text).toContain('.waitFor() returned at once: its text "Click Start and wait for the text \\"Liftoff!\\" to show." was on the page before the last action')
     expect(result.text.match(/returned at once/g)).toHaveLength(1)
