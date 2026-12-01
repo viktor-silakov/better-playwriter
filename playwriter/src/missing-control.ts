@@ -1079,6 +1079,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
     proto[method] = async function (this: Locator, ...args: any[]) {
       const result = await original.apply(this, args)
       if (Array.isArray(result) && result.length === 0) await notifyAction(this.page(), 'emptyRead', [String(this), method])
+      else notifyAction(this.page(), 'readValue', [String(this), method, result]).catch(() => {})
       return result
     }
   }

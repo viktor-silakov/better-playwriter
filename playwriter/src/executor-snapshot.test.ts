@@ -1001,7 +1001,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
   it('shows sort order, placeholders, icon classes and nested frames, and counts a hidden-attribute step as a change', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
-      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><button aria-haspopup="listbox" aria-expanded="false">Pick add-ons</button><label>States <select multiple><option>Ohio</option><option>Utah</option></select></label><input type="range" aria-label="Budget" min="0" max="100" step="5" value="20"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
+      await p.setContent('<table><thead><tr><th aria-sort="descending"><button>Size</button></th><th>Name</th></tr></thead><tbody><tr><td>a.pdf</td><td><button class="edit"><i class="bi-pencil"></i></button><button class="remove"><i class="bi-trash"></i></button><button><i class="bi-x">\uE5CD</i></button></td></tr></tbody></table><label for="d">Due date</label><input id="d" placeholder="MM/DD/YYYY"><input aria-label="Town" role="combobox"><button aria-haspopup="listbox" aria-expanded="false">Pick add-ons</button><label>States <select multiple><option>Ohio</option><option>Utah</option></select></label><input type="range" aria-label="Budget" min="0" max="100" step="5" value="20"><iframe title="Form" style="width:500px;height:200px" srcdoc="<button>Send</button><iframe title=Inner></iframe>"></iframe><section id="s1"><button onclick="document.getElementById(\\'s1\\').hidden = true; document.getElementById(\\'s2\\').hidden = false">Continue</button></section><section id="s2" hidden><p>Step two</p></section>')
       await p.waitForTimeout(300)
       console.log(await snapshot({ page: p }))
       console.log(await p.getByRole('combobox', { name: 'Town' }).selectOption('Oslo', { timeout: 3000 }).then(() => 'picked', (error) => 'error ' + error.message.split('\\n')[0]))
@@ -1010,6 +1010,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('button "Size" [sort=descending]')
     expect(result.text).toContain('class "edit bi-pencil"')
     expect(result.text).toContain('class "remove bi-trash"')
+    expect(result.text).toMatch(/button @e\d+ \(no name, in row "a\.pdf", class "bi-x"\)/)
     expect(result.text).toContain('textbox "Due date" [placeholder="MM/DD/YYYY"]')
     expect(result.text).toMatch(/it has button "Send", iframe "Inner" \(page\.frames\(\)\[\d\]\)/)
     expect(result.text).toContain('combobox "Town" [text field: type, then click an option]')
@@ -1152,6 +1153,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       state.rv = p
       await p.setContent('<h1>Total 42</h1><ul id="rows"><li>b</li><li>a</li></ul><button onclick="setTimeout(() => { const u = document.getElementById(\\'rows\\'); u.append(u.firstElementChild) }, 100)">Sort</button><iframe title="Billing form" style="width:400px;height:150px" srcdoc="<button>Pay</button>"></iframe>')
       const total = await p.locator('h1').innerText()
+      const all = await p.locator('#rows li').allInnerTexts()
       await p.getByRole('button', { name: 'Sort' }).click()
       const first = await p.locator('#rows li').first().innerText()
       console.log('first after sort ' + first)
@@ -1160,7 +1162,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     `, { timeout: 30000 })
     const view = await executor.execute(`const s = await snapshot({ page: state.rv }); await state.rv.close(); return s`, { timeout: 30000 })
     expect(failed.text).toContain('first after sort a')
-    expect(failed.text).toContain('[Read before the error: locator(\'h1\').innerText() → "Total 42"')
+    expect(failed.text).toContain('[Read before the error: locator(\'h1\').innerText() → "Total 42"; locator(\'#rows li\').allInnerTexts() → ["b","a"]')
     expect(view.text).toContain('page.frameLocator("iframe[title=\\"Billing form\\"]")')
   }, 60000)
 

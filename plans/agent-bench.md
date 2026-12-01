@@ -36,7 +36,8 @@ alternating rounds (old, new, old, new), never one round each.
 - [x] Three full `pnpm test` runs in a row green (534 tests each) at load 16–25, 2026-12-01, after raising the
   relay-navigation timeouts to the 60 s default. Earlier that day single runs at load 25–40 failed on
   load-sensitive tests that pass alone, and one run failed on a network error in the extension build.
-- [ ] The same at load 30 and above.
+- [ ] The same at load 30 and above. Three runs beside a live agent round (load 15–88 during it): one failed on
+  two tests that timed out under the agents' load and pass alone, two were green.
 
 ## Results (2026-12-01, Sonnet agents, five Chrome slots through the extension)
 
@@ -53,7 +54,9 @@ The main set improved by about a quarter in calls; its friction lists went from 
 mostly none. The held-out apps show no gain in calls (28.0 both), slightly fewer failed calls: what was fixed
 is what the main set exercised. Live sites, 17 per round (calls / failed / tool s / calls over 15 s / agent s):
 e2 before 225 / 29 / 696 / 4 / 1877; after: e3 262 / 31 / 812 / 12 / 1757, e4 219 / 27 / 690 / 11 / 1656,
-e5 232 / 21 / 574 / 2 / 1417, e6 225 / 26 / 627 / 4 / 1484 (e6 ran beside three full test runs, load up to 88).
+e5 232 / 21 / 574 / 2 / 1417, e6 225 / 26 / 627 / 4 / 1484 (e6 ran beside three full test runs, load up to 88),
+e7 232 / 28 / 608 / 5 / 1565 (final build of the day). After the changes, rounds e4–e7 average 227 calls, 25.5
+failed, 625 s in the tool, 5.5 calls over 15 s and 1530 s of agent time, against 225 / 29 / 696 / 4 / 1877 in e2.
 e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting 15 s; e5 ran after that stopped
 early.
 

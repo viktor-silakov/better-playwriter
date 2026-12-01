@@ -996,7 +996,9 @@ export async function describeChildFrames(page: Page): Promise<string> {
       const has = controls.length && controls.length <= 8 ? `, it has ${controls.join(', ')}` : ''
       // A frameLocator by title waits for the frame: page.frames()[n] right after goto can be undefined.
       const titled = await frame.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '')
-      const reach = titled && depth === 1 ? `page.frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : `page.frames()[${index}]`
+      // Two frames deep: chain the parent's frameLocator when both frames have a title or name.
+      const parentTitled = depth === 2 && titled ? await parent!.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '') : ''
+      const reach = titled && depth === 1 ? `page.frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : titled && parentTitled ? `page.frameLocator(${JSON.stringify(`iframe[${parentTitled}]`)}).frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : `page.frames()[${index}]`
       return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: ${reach} }); act in it with ${reach}.getByRole(…)]`
     }),
   )

@@ -518,6 +518,8 @@ function buildSnapshotLine({
 }): SnapshotLine {
   const prefix = '  '.repeat(indent)
   let text = `${prefix}- ${role}`
+  // An icon font's private-use glyph shows as an empty name: leave it out.
+  name = name.replace(/[\uE000-\uF8FF]/g, '').trim()
   if (name) {
     const escapedName = name.replace(/"/g, '\\"')
     text += ` "${escapedName}"`
@@ -1039,8 +1041,10 @@ function controlHints({
     }
     return undefined
   }
+  // An icon font's glyph (a private-use character) is all the name some icon buttons have: it reads as no name.
+  const blank = (name: string) => /^[\s\u200B-\u200D\uFEFF\uE000-\uF8FF]*$/.test(name)
   for (const ref of refs) {
-    if (ref.backendNodeId === undefined || (ref.name && names.get(identity(ref)) === 1)) continue
+    if (ref.backendNodeId === undefined || (ref.name && !blank(ref.name) && names.get(identity(ref)) === 1)) continue
     let ancestorId = axByBackendId.get(ref.backendNodeId)?.parentId
     let hint: string | undefined
     // A field without a name is told by the label text the page put before it.
@@ -1092,9 +1096,9 @@ function controlHints({
         : undefined
     }
     // Icon-only buttons in one row share their row hint: the icon's class (bi-trash, icon-pencil) tells them apart.
-    const icon = !ref.name && /^(button|link|menuitem)$/.test(ref.role) ? iconClass(ref.backendNodeId) : undefined
+    const icon = blank(ref.name) && /^(button|link|menuitem)$/.test(ref.role) ? iconClass(ref.backendNodeId) : undefined
     if (icon) hint = hint ? `${hint}, class ${clean(icon)}` : `class ${clean(icon)}`
-    if (hint) hints.set(ref.ref, ref.name ? hint : `no name, ${hint}`)
+    if (hint) hints.set(ref.ref, !blank(ref.name) ? hint : `no name, ${hint}`)
   }
   return hints
 }
