@@ -1311,6 +1311,7 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       let marks = 0
       let shadowText = 0
       let count = 0
+      let frameText = 0
       const visit = (root: any) => {
         // The tool's own elements (the ghost cursor moves with every click) are not the page's change.
         const own = [...root.querySelectorAll('[id^="__playwriter"]')]
@@ -1325,6 +1326,18 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
             shadowText += element.shadowRoot.textContent?.length ?? 0
             visit(element.shadowRoot)
           }
+          // A frame from the same site: a click inside it changes its document, not the page's.
+          if (element.tagName === 'IFRAME') {
+            let inner: any
+            try {
+              inner = element.contentDocument
+            } catch {}
+            if (inner?.body) {
+              const frameBody = String(inner.body.textContent ?? '').slice(0, 100000).replace(/\d/g, '0')
+              for (let index = 0; index < frameBody.length; index++) frameText = (frameText * 31 + frameBody.charCodeAt(index)) | 0
+              visit(inner)
+            }
+          }
         }
       }
       visit(doc)
@@ -1333,7 +1346,7 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       let text = 0
       const body = String(doc.body?.textContent ?? '').slice(0, 400000).replace(/\d/g, '0')
       for (let index = 0; index < body.length; index++) text = (text * 31 + body.charCodeAt(index)) | 0
-      const signature = `${text}:${count}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}`
+      const signature = `${text}:${count}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}:${frameText}`
       // A list that opened right under the focused field (suggestions as you type): Enter often does not pick
       // from it, and agents pressed Enter and got their text run together.
       let suggestions = ''
@@ -2015,6 +2028,10 @@ export class PlaywrightExecutor {
     }
     if (method === 'rawMouse') {
       this.mousePages?.add(page)
+      return
+    }
+    if (method === 'staleTextWait') {
+      this.enqueueWarning(`${String(args?.[0]).slice(0, 100)}.waitFor() returned at once: its text ${JSON.stringify(args?.[1])} was on the page before the last action, so it may be instructions or an old value, not the result. Wait for a change: a locator for the result's own element, or page.waitForFunction on its value.`)
       return
     }
     if (method === 'readValue') {

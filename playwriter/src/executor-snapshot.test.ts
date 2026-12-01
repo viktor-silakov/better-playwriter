@@ -1166,6 +1166,24 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(view.text).toContain('page.frameLocator("iframe[title=\\"Billing form\\"]")')
   }, 60000)
 
+  it('warns when a text wait right after a click matched text that was already there, and counts a change inside a frame', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      state.lf = p
+      await p.setContent('<p>Click Start and wait for the text "Liftoff!" to show.</p><button onclick="setTimeout(() => { document.getElementById(\\'out\\').textContent = \\'Liftoff!\\' }, 1500)">Start</button><div id="out">10</div><button onclick="document.getElementById(\\'out2\\').textContent = \\'Fresh result\\'">Go</button><div id="out2"></div><iframe srcdoc="<button onclick=&quot;this.textContent=\\'Clicked\\'&quot;>Press</button>"></iframe>')
+      await p.getByRole('button', { name: 'Start' }).click()
+      await p.getByText('Liftoff!').first().waitFor()
+      await p.getByRole('button', { name: 'Go' }).click()
+      await p.getByText('Fresh result').waitFor()
+      return 'done'
+    `, { timeout: 30000 })
+    const framed = await executor.execute(`await state.lf.frameLocator('iframe').getByRole('button', { name: 'Press' }).click(); return 'ok'`, { timeout: 30000 })
+    await executor.execute(`await state.lf.close()`, { timeout: 30000 })
+    expect(result.text).toContain('.waitFor() returned at once: its text "Click Start and wait for the text \\"Liftoff!\\" to show." was on the page before the last action')
+    expect(result.text.match(/returned at once/g)).toHaveLength(1)
+    expect(framed.text).not.toContain('nothing on the page changed')
+  }, 60000)
+
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()

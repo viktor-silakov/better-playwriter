@@ -776,6 +776,33 @@ function waitForQuietDom(max: number): Promise<void> {
   })
 }
 
+/** A text wait that ends faster than this right after an action is checked for text that was there before. */
+const STALE_TEXT_WAIT_MS = 400
+/** The page's text when an action began, to tell a new result from text that was already there. */
+const textBeforeAction = new WeakMap<object, { text: string; at: number }>()
+
+function rememberPageText(page: Page): void {
+  // Sent before the action's own commands, so it reads the page as it was.
+  scriptActions
+    .exit(() => page.evaluate(() => String((globalThis as any).document.body?.textContent ?? '')))
+    .then((text) => textBeforeAction.set(page, { text: String(text).slice(0, 300000), at: Date.now() }))
+    .catch(() => {})
+}
+
+async function checkStaleTextWait(locator: Locator): Promise<void> {
+  const page = locator.page()
+  const before = textBeforeAction.get(page)
+  if (!before || Date.now() - before.at > 10000) return
+  const [matched, now] = await scriptActions.exit(() =>
+    Promise.all([locator.first().textContent({ timeout: 1000 }), page.evaluate(() => String((globalThis as any).document.body?.textContent ?? ''))]),
+  )
+  const text = String(matched ?? '').trim().replace(/\s+/g, ' ')
+  if (text.length < 2 || text.length > 200) return
+  const occurrences = (haystack: string) => haystack.replace(/\s+/g, ' ').split(text).length - 1
+  const earlier = occurrences(before.text)
+  if (earlier > 0 && occurrences(now) <= earlier) await notifyAction(page, 'staleTextWait', [String(locator), text.slice(0, 80)])
+}
+
 /** A read with a timeout of its own at least this long waits it out, without an early stop... */
 const READ_OWN_TIMEOUT_MS = 10000
 /** ...when an action on its page came at most this long before: a result after a click or a timer. */
@@ -1007,7 +1034,14 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       // A wait may be for content that comes later while the page holds still, such as a new row: only a
       // control is not on its way then. An action or a read of anything missing from a still page cannot succeed.
       if (!asked && method === 'waitFor') {
-        return original.apply(this, args)
+        // A text wait right after an action that matched text already there (instructions that quote the result):
+        // it returned at once with nothing new. Say so.
+        const started = Date.now()
+        const textual = /getByText|hasText|text=|has-text/.test(String(this))
+        return original.apply(this, args).then(async (result: unknown) => {
+          if (textual && Date.now() - started < STALE_TEXT_WAIT_MS) await checkStaleTextWait(this).catch(() => {})
+          return result
+        })
       }
       // A read given a long timeout of its own is a wait for content that comes later (a result after a timer):
       // the agent asked to wait, so do not cut it short.
@@ -1068,6 +1102,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         }
         return stopped
       }
+      if (/^(click|dblclick|press|check|uncheck|setChecked|selectOption|fill)$/.test(method)) rememberPageText(this.page())
       return ACTION_METHODS.has(method) ? notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(run(), after)) : run()
     }
   }
