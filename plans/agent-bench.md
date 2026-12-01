@@ -59,6 +59,9 @@ e7 232 / 28 / 608 / 5 / 1565 (final build of the day). After the changes, rounds
 failed, 625 s in the tool, 5.5 calls over 15 s and 1530 s of agent time, against 225 / 29 / 696 / 4 / 1877 in e2.
 e8 216 / 23 / 495 / 3 / 1283 with the stale-text-wait warning, frame changes in "nothing changed" and the retyped-value fix
 (load 6–13, lower than e7's 12–40, so compare its calls and failures, not its times).
+e9 253 / 31 / 734 / 7 / 1753 at load 10–34, with the shadow-root note: worse than e8. Its failures were guessed selectors,
+strict-mode matches, ad layers and Chrome input loss; one site (a multiselect) alone took 24 calls and 5 failures. Two were a
+control that appeared while the tool explained its absence, fixed after the round. Agents vary a lot between rounds.
 e3 and e4 slow calls were mostly locator.evaluate on an absent overlay waiting 15 s; e5 ran after that stopped
 early.
 

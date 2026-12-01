@@ -11,7 +11,7 @@ import {
   collapseRepeatedNetwork,
   formatAmbiguousRecordingsError,
   isProblemEvent,
-  isTelemetryUrl,
+  carriesNoContent,
   MAX_ACTIVE_RECORDINGS,
   parseRecording,
   pickRecorderStartSession,
@@ -54,14 +54,12 @@ function wait(ms: number) {
   })
 }
 
-describe('isTelemetryUrl', () => {
-  test('drops analytics collectors and keeps site APIs', () => {
-    expect(isTelemetryUrl('https://www.google-analytics.com/j/collect?v=1')).toBe(true)
-    expect(isTelemetryUrl('https://region1.google-analytics.com/g/collect?v=2')).toBe(true)
-    expect(isTelemetryUrl('https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query')).toBe(false)
-    expect(isTelemetryUrl('https://news.ycombinator.com/x')).toBe(false)
-    expect(isTelemetryUrl('https://api.twitter.com/2/tweets')).toBe(false)
-    expect(isTelemetryUrl('https://example.com/api?next=https://analytics.example')).toBe(false)
+describe('carriesNoContent', () => {
+  test('drops replies that carry nothing back and keeps API replies', () => {
+    expect(carriesNoContent({ status: 204, contentType: undefined, bodySize: 0 })).toBe(true)
+    expect(carriesNoContent({ status: 200, contentType: undefined, bodySize: 0 })).toBe(true)
+    expect(carriesNoContent({ status: 200, contentType: 'application/json', bodySize: 120 })).toBe(false)
+    expect(carriesNoContent({ status: 201, contentType: 'application/json', bodySize: 0 })).toBe(false)
   })
 })
 

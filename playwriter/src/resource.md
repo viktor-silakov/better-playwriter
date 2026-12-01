@@ -73,7 +73,7 @@ await state.page.locator('//div[@class="content"]')
 
 ```javascript
 await state.page.goto('https://example.com')
-// Wait for page load (smart detection that ignores analytics/ads)
+// Wait for page load (ignores pixels, beacons and fonts of other sites)
 await state.page.goto('https://example.com', { waitUntil: 'domcontentloaded' })
 await waitForPageLoad({ page: state.page })
 ```
@@ -336,7 +336,7 @@ await state.page.waitForFunction((text) => document.body.textContent.includes(te
 // Wait for navigation
 await state.page.waitForURL('**/success')
 
-// Wait for page load (smart detection that ignores analytics/ads)
+// Wait for page load (ignores pixels, beacons and fonts of other sites)
 await waitForPageLoad({ page: state.page })
 
 // Wait for specific condition

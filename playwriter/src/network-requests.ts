@@ -21,60 +21,21 @@ export type RecentRequestsOptions = {
 
 const buffers = new WeakMap<Page, { entries: RecentRequest[]; cursor: number }>()
 
-/** Parts of analytics, ads and telemetry URLs: a page sends these on its own for as long as it is open. */
-export const TRACKER_URL_PARTS = [
-  'doubleclick',
-  'googlesyndication',
-  'googleadservices',
-  'google-analytics',
-  'googletagmanager',
-  'facebook.net',
-  'fbcdn.net',
-  'twitter.com',
-  'linkedin.com',
-  'hotjar',
-  'mixpanel',
-  'segment.io',
-  'segment.com',
-  'newrelic',
-  'datadoghq',
-  'sentry.io',
-  'fullstory',
-  'amplitude',
-  'intercom',
-  'crisp.chat',
-  'zdassets.com',
-  'zendesk',
-  'tawk.to',
-  'hubspot',
-  'marketo',
-  'pardot',
-  'optimizely',
-  'crazyegg',
-  'mouseflow',
-  'clarity.ms',
-  'bing.com/bat',
-  'ads.',
-  'analytics.',
-  'tracking.',
-  'pixel.',
-]
+/** The site of a host: its last two labels ("mail.example.com" → "example.com"). */
+function siteOf(hostname: string): string {
+  return hostname.toLowerCase().split('.').slice(-2).join('.')
+}
 
-/** A tracker of another site: the page itself is not on that tracker's domain. */
-export function isForeignTracker(pageUrl: string, url: string): boolean {
-  let host: string
-  let site: string
+/** Request types another site sends without the page waiting on them: pixels, fonts, beacons, the rest. */
+const CROSS_SITE_BACKGROUND_TYPES = new Set(['image', 'font', 'ping', 'other', 'media'])
+
+/**
+ * Traffic of another site the page does not wait for: pixels, beacons and fonts sent on their own for as long as
+ * the page is open. Told by the request itself, never by a list of known services.
+ */
+export function isCrossSiteBackground(pageUrl: string, url: string, resourceType: string): boolean {
   try {
-    const parsed = new URL(url)
-    host = parsed.hostname.toLowerCase()
-    site = new URL(pageUrl).hostname.toLowerCase().split('.').slice(-2).join('.')
-    // A part with a path ("bing.com/bat") is matched against host and path; "ads." only as a whole label,
-    // so "uploads." is not taken for one.
-    const where = host + parsed.pathname.toLowerCase()
-    const matches = TRACKER_URL_PARTS.some((part) =>
-      part.endsWith('.') ? host === part.slice(0, -1) || host.startsWith(part) || host.includes(`.${part}`) : where.includes(part),
-    )
-    return matches && !host.endsWith(site)
+    return CROSS_SITE_BACKGROUND_TYPES.has(resourceType) && siteOf(new URL(url).hostname) !== siteOf(new URL(pageUrl).hostname)
   } catch {
     return false
   }
@@ -135,7 +96,7 @@ export function observeRequests(page: Page): void {
   const state = { open: new Map<Request, number>(), lastAt: Date.now() }
   activity.set(page, state)
   page.on('request', (request: Request) => {
-    if (!BACKGROUND_RESOURCE_TYPES.has(request.resourceType()) && !isForeignTracker(page.url(), request.url())) {
+    if (!BACKGROUND_RESOURCE_TYPES.has(request.resourceType()) && !isCrossSiteBackground(page.url(), request.url(), request.resourceType())) {
       state.open.set(request, Date.now())
       state.lastAt = Date.now()
     }

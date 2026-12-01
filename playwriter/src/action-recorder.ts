@@ -216,35 +216,12 @@ const SENSITIVE_FIELD_NAMES = [
   'xamzsecuritytoken',
   'xamzsignature',
 ]
-const TELEMETRY_HOST_SUFFIXES = [
-  'google-analytics.com',
-  'googletagmanager.com',
-  'doubleclick.net',
-  'googlesyndication.com',
-  'googleadservices.com',
-  'hotjar.com',
-  'mixpanel.com',
-  'segment.io',
-  'segment.com',
-  'fullstory.com',
-  'amplitude.com',
-  'clarity.ms',
-]
-
-export function isTelemetryUrl(url: string): boolean {
-  const hostname = (() => {
-    try {
-      return new URL(url).hostname.toLowerCase()
-    } catch {
-      return ''
-    }
-  })()
-  if (!hostname) {
-    return false
-  }
-  return TELEMETRY_HOST_SUFFIXES.some((suffix) => {
-    return hostname === suffix || hostname.endsWith(`.${suffix}`)
-  })
+/**
+ * A reply that carries nothing back (204, or no content type and no body): what an analytics collector or a
+ * beacon of another site answers. Told by the reply, never by a list of known services.
+ */
+export function carriesNoContent({ status, contentType, bodySize }: { status: number | null; contentType: string | undefined; bodySize: number | null }): boolean {
+  return status === 204 || (!contentType && (bodySize === null || bodySize <= 0))
 }
 
 function truncate(value: string, max: number): string {
@@ -1287,7 +1264,7 @@ export class ActionRecorder {
     if (!MUTATING_METHODS.has(request.method().toUpperCase()) && !isSameOriginAsFrame(request)) {
       return
     }
-    if (url.startsWith('data:') || url.startsWith('chrome-extension:') || isTelemetryUrl(url)) {
+    if (url.startsWith('data:') || url.startsWith('chrome-extension:')) {
       return
     }
     // Timestamp is captured now (when the request finished), not when the
@@ -1297,6 +1274,11 @@ export class ActionRecorder {
     const afterAction = this.actionBefore(startTime > 0 ? startTime : observedAt)
     this.enqueueCapture(async () => {
       const response = failure ? null : await request.response().catch(() => null)
+      // Another site's collector: it answers with nothing, and its calls only fill the recording.
+      if (response && !isSameOriginAsFrame(request)) {
+        const bodySize = await request.sizes().then((sizes) => sizes.responseBodySize, () => null)
+        if (carriesNoContent({ status: response.status(), contentType: response.headers()['content-type'], bodySize })) return
+      }
       const postData = request.postData()
       const requestContentType = request.headers()['content-type'] || ''
       const sanitizedUrl = sanitizeRecordedUrl(url)

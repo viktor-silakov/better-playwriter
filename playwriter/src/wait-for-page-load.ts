@@ -1,7 +1,6 @@
 import type { Page } from '@xmorse/playwright-core'
 import { sleep } from './utils.js'
 import { evaluateIsolated } from './playwright-import.js'
-import { TRACKER_URL_PARTS as FILTERED_DOMAINS } from './network-requests.js'
 
 
 const FILTERED_EXTENSIONS = ['.gif', '.ico', '.cur', '.woff', '.woff2', '.ttf', '.otf', '.eot']
@@ -101,7 +100,6 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
     const result = await evaluateIsolated({
       target: page,
       fn: ({
-        filteredDomains,
         filteredExtensions,
         stuckThreshold,
         slowResourceThreshold,
@@ -128,15 +126,24 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
           initiatorType?: string
         }>
         const now = (performance as any).now() as number
+        // Another site's pixels, beacons and fonts: told by the request, never by a list of known services.
+        const site = (host: string) => host.toLowerCase().split('.').slice(-2).join('.')
+        const pageSite = site((globalThis as any).location.hostname)
+        const crossSiteBackground = (r: { name: string; initiatorType?: string }) => {
+          try {
+            return ['img', 'image', 'beacon', 'ping', 'other', 'css', 'link'].includes(String(r.initiatorType)) && site(new URL(r.name).hostname) !== pageSite
+          } catch {
+            return false
+          }
+        }
 
         // Time since the last request that matters finished. Beacons and trackers do not show content.
         const lastFinished = resources.reduce((latest, r) => {
-          const url = r.name.toLowerCase()
           const ignored =
             r.responseEnd <= 0 ||
             r.initiatorType === 'beacon' ||
             r.initiatorType === 'ping' ||
-            filteredDomains.some((domain) => url.includes(domain))
+            crossSiteBackground(r)
           return ignored ? latest : Math.max(latest, r.responseEnd)
         }, 0)
         // Chrome stops recording resources once its buffer is full (250 entries, less than a mail app loads),
@@ -171,7 +178,7 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
               return false
             }
 
-            if (filteredDomains.some((domain) => url.includes(domain))) {
+            if (crossSiteBackground(r)) {
               return false
             }
 
@@ -196,7 +203,6 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
         }
       },
       arg: {
-        filteredDomains: FILTERED_DOMAINS,
         filteredExtensions: FILTERED_EXTENSIONS,
         stuckThreshold: 10000,
         slowResourceThreshold: 3000,

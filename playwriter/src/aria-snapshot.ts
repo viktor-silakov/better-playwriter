@@ -997,8 +997,8 @@ function controlHints({
   }
   const hints = new Map<string, string>()
   const clean = (text: string) => JSON.stringify(text.replace(/\s+/g, ' ').slice(0, 72))
-  // Class words that say what an icon button does, from the button and the elements inside it.
-  const ICON_WORD = /^(?:fa|fas|far|bi|mdi|icon|glyphicon|ti|ri|la|lni|ion|material)-[\w-]+$|(?:trash|delete|remove|edit|pencil|close|plus|add|search|download|upload|copy|share|settings|gear|menu|more|eye|view|save|check|cancel|refresh|filter|sort|info|help|star|heart|cart|logout|login|user|home|arrow|chevron|caret|expand|collapse|print|mail|phone|calendar)/i
+  // The classes of an unnamed control and of the icon inside it, as the page wrote them: no list of icon libraries
+  // or English words, so a page in any language and naming is told apart the same way.
   let childrenOf: Map<number, DomNodeInfo[]> | undefined
   const iconClass = (backendNodeId: number): string | undefined => {
     if (!childrenOf) {
@@ -1013,9 +1013,9 @@ function controlHints({
     const words: string[] = []
     const take = (info: DomNodeInfo | undefined, depth: number) => {
       if (!info || words.length >= 2) return
-      for (const word of (info.attributes.get('class') ?? '').split(/\s+/)) {
-        if (word && ICON_WORD.test(word) && !words.includes(word) && words.length < 2) words.push(word)
-      }
+      // One word of each element: its first class that has a letter.
+      const word = (info.attributes.get('class') ?? '').split(/\s+/).find((part) => /\p{L}/u.test(part) && part.length <= 40)
+      if (word && !words.includes(word)) words.push(word)
       const use = info.attributes.get('href') ?? info.attributes.get('xlink:href')
       if (info.nodeName.toLowerCase() === 'use' && use && words.length < 2) words.push(use.replace(/^.*#/, ''))
       if (depth > 0) for (const child of childrenOf!.get(info.nodeId as number) ?? []) take(child, depth - 1)

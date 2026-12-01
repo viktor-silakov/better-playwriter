@@ -663,14 +663,8 @@ async function pageShowsBusy(page: Page): Promise<boolean> {
     await evaluateIsolated({
       target: page,
       fn: () =>
-        [...(globalThis as any).document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), [class*="busy" i], [class*="loading" i], [class*="spinner" i]')].some((element: any) => {
-          if (!element.getClientRects().length) return false
-          if (element.matches('[aria-busy="true"], [role="progressbar"]')) return true
-          // A class alone counts only for a layer over a large part of the window ("busy covers all").
-          const box = element.getBoundingClientRect()
-          const view = (globalThis as any).window
-          return box.width * box.height >= 0.25 * view.innerWidth * view.innerHeight && (globalThis as any).getComputedStyle(element).visibility !== 'hidden'
-        }),
+        // Only what the page itself declares: class names such as "loading" stay on many pages for good.
+        [...(globalThis as any).document.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].some((element: any) => element.getClientRects().length > 0),
     }).catch(() => false),
   )
 }
@@ -802,8 +796,6 @@ export function isSameContentSize(
  * A page snapshot stops at the border of an iframe, and embedded apps keep all their content in one
  * (a calendar inside a chat app). Name the visible ones so the agent knows where to look next.
  */
-/** Hosts of ad networks: their frames fill pages that carry ads and are never what a task is about. */
-const AD_FRAME_HOST = /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.[a-z.]+|amazon-adsystem\.com|adnxs\.com|taboola\.com|outbrain\.com|criteo\.(?:com|net)|pubmatic\.com|rubiconproject\.com|openx\.net|smartadserver\.com|media\.net|yieldmo\.com|adsrvr\.org|moatads\.com|3lift\.com|sharethrough\.com)$/i
 
 /**
  * Elements a page made draggable without a role have no line in a snapshot: drag-and-drop pages showed only
@@ -819,7 +811,6 @@ export async function describeClickables(page: Page): Promise<string> {
     fn: () => {
       const doc = (globalThis as any).document
       const view = (globalThis as any).window
-      const STATE = /^(?:is-)?(taken|booked|sold|disabled|unavailable|selected|chosen|active|current|checked|full)$/i
       const out: string[] = []
       let count = 0
       for (const el of doc.querySelectorAll('div, span, li, td') as any) {
@@ -833,8 +824,11 @@ export async function describeClickables(page: Page): Promise<string> {
         const box = el.getBoundingClientRect()
         if (!box.width || !box.height) continue
         count++
-        const states = String(el.className || '').split(/\s+/).filter((word) => STATE.test(word))
-        if (style.cursor === 'not-allowed' && !states.length) states.push('not-allowed')
+        // The state as drawn, in any language and class naming: blocked, dimmed or struck through.
+        const states: string[] = []
+        if (style.cursor === 'not-allowed') states.push('not-allowed')
+        if (Number(style.opacity) < 0.6) states.push('dimmed')
+        if (/line-through/.test(style.textDecorationLine)) states.push('struck through')
         if (out.length < 12) out.push(states.length ? `"${text}" (${states.join(' ')})` : `"${text}"`)
       }
       return { count, out }
@@ -844,7 +838,7 @@ export async function describeClickables(page: Page): Promise<string> {
   return `[${found.count} clickable items without a role are not in this snapshot: ${found.out.join(', ')}${found.count > found.out.length ? ', …' : ''}. Click one with page.getByText('…', { exact: true }).]`
 }
 
-/** A page that loads more as the window scrolls ("Loading…" at its end): a search found nothing yet to come. */
+/** A page that loads more as the window scrolls (a busy mark at its end): a search found nothing yet to come. */
 export async function describeLoadMore(page: Page): Promise<string> {
   const found = (await evaluateIsolated({
     target: page,
@@ -853,12 +847,11 @@ export async function describeLoadMore(page: Page): Promise<string> {
       const view = (globalThis as any).window
       const end = doc.scrollingElement.scrollHeight
       if (end < view.innerHeight * 1.2) return ''
-      for (const el of doc.querySelectorAll('div, p, span, li, button') as any) {
-        const text = String(el.textContent || '').trim()
-        if (text.length > 30 || !/^(loading|load(ing)? more|show more|more posts|more results)\b/i.test(text) || el.children.length > 1) continue
+      // What the page declares as loading, not words in one language: aria-busy or a progress bar without a value.
+      for (const el of doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])') as any) {
         const box = el.getBoundingClientRect()
         if (!box.height || box.bottom + view.scrollY < end - 600) continue
-        return text
+        return String(el.getAttribute('aria-label') || el.textContent || 'busy').trim().replace(/\s+/g, ' ') || 'busy'
       }
       return ''
     },
@@ -951,9 +944,6 @@ export async function describeChildFrames(page: Page): Promise<string> {
       try {
         host = new URL(frame.url()).host
       } catch {}
-      if (AD_FRAME_HOST.test(host)) {
-        return ''
-      }
       let timer: ReturnType<typeof setTimeout> | undefined
       const box = await Promise.race([
         frame.frameElement().then((element) => element.boundingBox()),
@@ -1292,9 +1282,18 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         ? `${active.getAttribute('role') || (active.tagName === 'SELECT' ? 'combobox' : inputRoles[String(active.type)] || 'textbox')} "${clean(active.getAttribute('aria-label') || active.labels?.[0]?.innerText || active.getAttribute('placeholder') || active.getAttribute('name'), 40)}"`
         : ''
       // Field errors a form shows without a live region: a save that did nothing said why only there.
-      const errors = [...doc.querySelectorAll('[class*="error" i], [class*="invalid-feedback" i], [id*="error" i]')]
-        .filter((element: any) => shown(element) && element.children.length <= 2 && !element.closest('[role=status],[role=alert],[aria-live]'))
-        .map((element: any) => clean(element.innerText, 100))
+      // What the page ties to a field it marks invalid (aria-errormessage, aria-describedby), else the browser's own
+      // validation message: not class names, which differ on every site.
+      const errors = [
+        ...new Set(
+          ([...doc.querySelectorAll('[aria-invalid="true"], :user-invalid')] as any[]).flatMap((field: any) => {
+            const ids = `${field.getAttribute('aria-errormessage') || ''} ${field.getAttribute('aria-describedby') || ''}`.trim().split(/\s+/).filter(Boolean)
+            const tied = ids.map((id) => doc.getElementById(id)).filter((element: any) => element && shown(element) && !element.closest('[role=status],[role=alert],[aria-live]')).map((element: any) => clean(element.innerText, 100))
+            if (tied.length) return tied
+            return field.validationMessage && (field.getAttribute('aria-invalid') === 'true' || String(field.value ?? '') !== '') ? [clean(field.validationMessage, 100)] : []
+          }),
+        ),
+      ]
         .filter((text: string) => text.length > 1)
         .slice(0, 6)
       // :user-invalid only with a value: a form that resets after a submit leaves required fields empty and "invalid".

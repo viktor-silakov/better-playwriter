@@ -420,7 +420,7 @@ export function nearName(asked: string, names: string[]): string | undefined {
   return undefined
 }
 
-type Look = { count: number; signature: string; names: string[]; roleCount: number }
+type Look = { count: number; signature: string; names: string[]; roleCount: number; loading?: boolean }
 
 /** The frame the lookup runs in: a locator inside an iframe waits there, not in the top document. */
 function lookupFrame(locator: Locator): any {
@@ -470,18 +470,23 @@ async function look(locator: Locator, role: string | undefined, wantNames: boole
     const frame = lookupFrame(locator)
     // Element count and text length change with anything the page adds, removes or rewrites. Text length,
     // not the text: building the whole text as one string costs a large page a lot on every look.
-    const signature = await frame.evaluate(() => {
+    const { signature, loading } = await frame.evaluate(() => {
       const doc = (globalThis as any).document
-      return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+      // A visible loading indicator ("Wait for it…" with a spinner) means the page is on its way, even while its
+      // elements and text hold still: a button renamed when the load ends was stopped as missing.
+      const shown = (element: any) => element.checkVisibility?.() !== false && element.getBoundingClientRect().width > 0
+      // Only what the page declares: class names such as "loading" stay on many pages for good.
+      const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].slice(0, 40)
+      return { signature: `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`, loading: busy.some(shown) }
     })
     if (!role) {
-      return { count, signature, names: [], roleCount: 0 }
+      return { count, signature, names: [], roleCount: 0, loading }
     }
     if (wantNames) {
       const names = await roleNames(locator, role)
-      return { count, signature, names, roleCount: names.length }
+      return { count, signature, names, roleCount: names.length, loading }
     }
-    return { count, signature, names: [], roleCount: await frame.getByRole(role).count() }
+    return { count, signature, names: [], roleCount: await frame.getByRole(role).count(), loading }
   })
 }
 
@@ -547,9 +552,28 @@ function coveringElement(el: any): string {
   const selectorOf = (node: any) => (node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`)
   // Its own close control first, in its frame too (ads draw theirs in an iframe): removing an overlay can
   // leave the page marked aria-hidden or break what the overlay was for.
-  const CLOSE = /close|dismiss|no,? thanks|not now|skip|×|✕|✖/i
   const label = (node: any) => String(node.getAttribute('aria-label') || node.textContent || node.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40)
-  const findClose = (root: any) => [...root.querySelectorAll('button, [role=button], a, [aria-label]')].find((node: any) => CLOSE.test(label(node)))
+  // A close control told apart in any language: one that shows no letters or digits (×, ✕, an icon), else the
+  // control nearest the box's top right corner, where pages put it.
+  const findClose = (root: any) => {
+    const controls = [...root.querySelectorAll('button, [role=button], a, [aria-label]')].filter((node: any) => node.getClientRects().length > 0)
+    const symbol = controls.find((node: any) => !/[\p{L}\p{N}]/u.test(String(node.textContent || '')))
+    if (symbol) return symbol
+    const win = root.defaultView ?? root.ownerDocument?.defaultView
+    const area = root.nodeType === 9 ? { top: 0, right: win.innerWidth, height: win.innerHeight } : root.getBoundingClientRect()
+    let best: any
+    let bestDistance = Infinity
+    for (const node of controls as any[]) {
+      const box = node.getBoundingClientRect()
+      if (box.top > area.top + area.height * 0.25) continue
+      const distance = Math.hypot(area.right - box.right, box.top - area.top)
+      if (distance < bestDistance) {
+        best = node
+        bestDistance = distance
+      }
+    }
+    return best
+  }
   let closer = ''
   if (overlay) {
     const own = findClose(overlay)
@@ -560,11 +584,11 @@ function coveringElement(el: any): string {
     } catch {}
     const frameLocator = frame ? `page.frameLocator(${JSON.stringify(selectorOf(overlay) + ' iframe')})` : ''
     closer = own
-      ? `its button "${label(own)}"`
-      : inner
+      ? label(own) ? `its button "${label(own)}"` : `its close control ${JSON.stringify(selectorOf(own))}`
+      : inner && label(inner)
         ? `its button "${label(inner)}", inside its frame: ${frameLocator}.getByRole('button', { name: ${JSON.stringify(label(inner))} })`
         : frame
-          ? `its close button, if its frame has one: ${frameLocator}.getByRole('button', { name: /close/i }) (a frame from another site may have none: then remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove()))`
+          ? `its close control inside its frame ${frameLocator}, if it has one (take a snapshot of that frame; a frame from another site may have none: then remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove()))`
           : ''
   }
   const removable = closer
@@ -572,7 +596,7 @@ function coveringElement(el: any): string {
     : overlay
       ? `; if it has no close control, remove it: await page.locator(${JSON.stringify(selectorOf(overlay))}).evaluate((el) => el.remove())`
       : ''
-  const dialogs = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal'
+  const dialogs = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
   const box = hit.closest(dialogs)
   if (box) return describe(box) + removable
   // The backdrop of a modal takes the click: name the modal the agent has to close.
@@ -589,11 +613,32 @@ function coveringElement(el: any): string {
  * a page locator does not reach). Runs in the page on the overlay element.
  */
 function overlayCloser(overlay: any, selector: string): string {
-  const CLOSE = /close|dismiss|no,? thanks|not now|skip|continue to|×|✕|✖/i
   const nameOf = (el: any) => String(el.getAttribute('aria-label') || el.textContent || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40)
-  const find = (root: any) => [...root.querySelectorAll('button, [role=button], a, [aria-label]')].find((el: any) => CLOSE.test(nameOf(el)))
+  // A close control told apart in any language: one that shows no letters or digits (×, ✕, an icon), else the
+  // control nearest the box's top right corner, where pages put it.
+  const findClose = (root: any) => {
+    const controls = [...root.querySelectorAll('button, [role=button], a, [aria-label]')].filter((node: any) => node.getClientRects().length > 0)
+    const symbol = controls.find((node: any) => !/[\p{L}\p{N}]/u.test(String(node.textContent || '')))
+    if (symbol) return symbol
+    const win = root.defaultView ?? root.ownerDocument?.defaultView
+    const area = root.nodeType === 9 ? { top: 0, right: win.innerWidth, height: win.innerHeight } : root.getBoundingClientRect()
+    let best: any
+    let bestDistance = Infinity
+    for (const node of controls as any[]) {
+      const box = node.getBoundingClientRect()
+      if (box.top > area.top + area.height * 0.25) continue
+      const distance = Math.hypot(area.right - box.right, box.top - area.top)
+      if (distance < bestDistance) {
+        best = node
+        bestDistance = distance
+      }
+    }
+    return best
+  }
+  const find = findClose
   const own = find(overlay)
-  if (own) return `its button "${nameOf(own)}": page.locator(${JSON.stringify(selector)}).getByRole('button', { name: ${JSON.stringify(nameOf(own))} })`
+  if (own && nameOf(own)) return `its button "${nameOf(own)}": page.locator(${JSON.stringify(selector)}).getByRole('button', { name: ${JSON.stringify(nameOf(own))} })`
+  if (own) return `its close control: page.locator(${JSON.stringify(selector)}).locator(${JSON.stringify(own.tagName.toLowerCase() + (own.id ? '#' + own.id : ''))}).first()`
   const frame = overlay.querySelector('iframe')
   if (!frame) return ''
   const frameSelector = JSON.stringify(`${selector} iframe`)
@@ -601,9 +646,9 @@ function overlayCloser(overlay: any, selector: string): string {
   try {
     inner = frame.contentDocument && find(frame.contentDocument)
   } catch {}
-  return inner
+  return inner && nameOf(inner)
     ? `its button "${nameOf(inner)}", inside its frame: page.frameLocator(${frameSelector}).getByRole('button', { name: ${JSON.stringify(nameOf(inner))} })`
-    : `its close button, if its frame has one: page.frameLocator(${frameSelector}).getByRole('button', { name: /close/i }) (a frame from another site may have none: then remove it with page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()))`
+    : `its close control inside its frame page.frameLocator(${frameSelector}), if it has one (take a snapshot of that frame; a frame from another site may have none: then remove it with page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()))`
 }
 
 async function pageVeil(locator: Locator): Promise<string> {
@@ -808,6 +853,8 @@ function waitForQuietDom(max: number): Promise<void> {
   })
 }
 
+/** A visible loading indicator keeps a missing element "on its way" for at most this long. */
+const MISSING_CONTROL_LOADING_MAX_MS = 15000
 /** A text wait that ends faster than this right after an action is checked for text that was there before. */
 const STALE_TEXT_WAIT_MS = 400
 /** The page's text when an action began, to tell a new result from text that was already there. */
@@ -910,6 +957,10 @@ function stopEarly(
           .catch(() => 0)
       : 0
     if (settled) {
+      return undefined
+    }
+    // It came while the explanation was gathered (a button renamed when a load ended): keep waiting.
+    if ((await scriptActions.exit(() => locator.count()).catch(() => 0)) > 0) {
       return undefined
     }
     call.catch(() => {})
@@ -1016,7 +1067,8 @@ function stopEarly(
           throw error
         }
         // A reply the page asked for and still waits for can bring the element.
-        const since = previous && previous.signature === seen.signature && !waitingForReply(page) ? previous.since : Date.now()
+        const loading = seen.loading && Date.now() - started < MISSING_CONTROL_LOADING_MAX_MS
+        const since = previous && previous.signature === seen.signature && !waitingForReply(page) && !loading ? previous.since : Date.now()
         // No element of the asked role at all: a page still loading may add it, so wait twice as long for that.
         if (asked && seen.roleCount === 0 && Date.now() - since >= 2 * MISSING_CONTROL_QUIET_MS) {
           const error = await stop(`The page has no ${asked.role} at all and has not changed for ${Math.round((2 * MISSING_CONTROL_QUIET_MS) / 1000)} s.`, seen.names)

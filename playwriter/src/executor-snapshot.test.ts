@@ -1090,7 +1090,7 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     const result = await executor.execute(`
       const p = await context.newPage()
       state.rp = p
-      await p.setContent('<form onsubmit="event.preventDefault(); const f = document.getElementById(\\'phone\\'); f.setAttribute(\\'aria-invalid\\', \\'true\\'); document.getElementById(\\'phone-error\\').textContent = \\'Phone number is required\\'"><label for="phone">Phone</label><input id="phone"><span id="phone-error" class="error"></span><button>Next</button></form>')
+      await p.setContent('<form onsubmit="event.preventDefault(); const f = document.getElementById(\\'phone\\'); f.setAttribute(\\'aria-invalid\\', \\'true\\'); document.getElementById(\\'phone-error\\').textContent = \\'Phone number is required\\'"><label for="phone">Phone</label><input id="phone" aria-describedby="phone-error"><span id="phone-error"></span><button>Next</button></form>')
       await p.getByRole('button', { name: 'Next' }).click()
       await p.waitForURL(/step=review/, { timeout: 2000 })
     `, { timeout: 30000 })
@@ -1132,17 +1132,17 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(read.text).toContain('Cart item')
   }, 60000)
 
-  it('lists clickable items without a role with their state classes, and suggestions that open under a field', async () => {
+  it('lists clickable items without a role with their drawn state, and suggestions that open under a field', async () => {
     const result = await executor.execute(`
       state.sg = await context.newPage()
       await state.sg.setContent('<style>.slot{cursor:pointer;display:inline-block;padding:4px}.taken{cursor:not-allowed}</style><div class="slot taken">09:00</div><div class="slot">09:30</div><div class="slot taken">10:00</div><div class="slot">10:30</div><div style="position:relative"><input aria-label="Add tag" oninput="const l = document.getElementById(\\'sug\\'); l.innerHTML = this.value ? \\'<li>research</li><li>release</li>\\' : \\'\\'; l.hidden = !this.value"><ul id="sug" hidden style="position:absolute;top:100%;left:0;margin:0;background:#fff"></ul></div>')
       const view = await snapshot({ page: state.sg })
-      await state.sg.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<div style="height:2000px"></div><div id="more">Loading…</div>') })
+      await state.sg.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<div style="height:2000px"></div><div id="more" aria-busy="true">Loading…</div>') })
       return view + await snapshot({ page: state.sg, showDiffSinceLastCall: false })
     `, { timeout: 30000 })
     const typed = await executor.execute(`await state.sg.getByLabel('Add tag').click(); await state.sg.keyboard.type('re')`, { timeout: 30000 })
     await executor.execute(`await state.sg.close()`, { timeout: 30000 })
-    expect(result.text).toContain('4 clickable items without a role are not in this snapshot: "09:00" (taken), "09:30", "10:00" (taken), "10:30"')
+    expect(result.text).toContain('4 clickable items without a role are not in this snapshot: "09:00" (not-allowed), "09:30", "10:00" (not-allowed), "10:30"')
     expect(result.text).toContain('[the page ends with "Loading…": it loads more as the window scrolls.')
     expect(typed.text).toContain('suggestions under the field: "research", "release"; click one, Enter may not pick it')
   }, 60000)
@@ -1230,6 +1230,19 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(result.text).toContain('leaves out text inside shadow roots: "greet-card: Hello, Alex Tester!", "count-box: Count: 3"')
     expect(result.text).not.toContain('color: red')
     expect(result.text.match(/leaves out text inside shadow roots/g)).toHaveLength(1)
+  }, 60000)
+
+  it('keeps waiting for a control while a loading indicator shows', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage(); state.ld = p
+      await p.setContent('<main><div id="wait" role="progressbar" aria-label="Loading" hidden>Wait for it...</div><button onclick="document.getElementById(\\'wait\\').hidden = false; setTimeout(() => { document.getElementById(\\'wait\\').hidden = true; this.textContent = \\'Disable\\' }, 5000)">Enable</button></main>')
+      await p.getByRole('button', { name: 'Enable' }).click()
+      await p.getByRole('button', { name: 'Disable' }).waitFor()
+      return 'renamed'
+    `, { timeout: 30000 })
+    await executor.execute(`await state.ld.close()`, { timeout: 30000 })
+    expect(result.text).toContain('renamed')
+    expect(result.text).not.toContain('letter case')
   }, 60000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
