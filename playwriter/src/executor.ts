@@ -1701,6 +1701,26 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
   return result.join('\n')
 }
 
+/** Answers to each watched dialog; a waitForEvent('dialog') listens without answering, so listeners alone overcount. */
+const DIALOG_ANSWERS_PATCHED = Symbol('dialogAnswersPatched')
+const dialogAnswers = new WeakMap<object, { count: number; onSecond: () => void }>()
+function watchDialogAnswers(dialog: object, onSecond: () => void): void {
+  const proto = Object.getPrototypeOf(dialog)
+  if (proto && !proto[DIALOG_ANSWERS_PATCHED]) {
+    proto[DIALOG_ANSWERS_PATCHED] = true
+    for (const method of ['accept', 'dismiss']) {
+      const original = proto[method]
+      if (typeof original !== 'function') continue
+      proto[method] = function (this: object, ...args: unknown[]) {
+        const watch = dialogAnswers.get(this)
+        if (watch && ++watch.count === 2) watch.onSecond()
+        return original.apply(this, args)
+      }
+    }
+  }
+  dialogAnswers.set(dialog, { count: 0, onSecond })
+}
+
 export class PlaywrightExecutor {
   private isConnected = false
   private browser: Browser | null = null
@@ -1974,7 +1994,7 @@ export class PlaywrightExecutor {
   private lostResultsNote(logged: number): string {
     if (logged > 0 || this.lostResultsShown) return ''
     this.lostResultsShown = true
-    return '\n[Nothing this script computed before the error is kept. In a script of several steps, log each result as you get it with console.log(): logged lines print even when a later step throws.]'
+    return '\n[The steps before the error did run: their clicks and typing stay on the page, only their return values are lost. In a script of several steps, log each result as you get it with console.log(): logged lines print even when a later step throws.]'
   }
   private nextOutputEventId = 0
   private lastDeliveredOutputEventId = 0
@@ -2345,7 +2365,9 @@ export class PlaywrightExecutor {
       const text = dialog.message().replace(/\s+/g, ' ').slice(0, 80)
       // A handler set in an earlier call stays on the page and answers this dialog too, often first.
       if (handlers > 1) {
-        this.enqueueWarning(`${handlers} dialog handlers ran for the ${dialog.type()} "${text}": handlers set in earlier calls stay on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`)
+        watchDialogAnswers(dialog, () =>
+          this.enqueueWarning(`Two dialog handlers answered the ${dialog.type()} "${text}": a handler set in an earlier call stays on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`),
+        )
         return
       }
       if (handlers > 0) return

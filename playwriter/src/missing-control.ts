@@ -66,19 +66,38 @@ async function bringIntoOneView(source: Locator, target: Locator): Promise<'nati
         // A fixed or sticky bar along the top or bottom of the window (a header) takes the mouse over an end
         // under it: the part of the window between such bars is what a drag can use.
         const doc = src.ownerDocument
-        const barAt = (y: number) => {
-          let bar: any = null
-          for (let node = doc.elementFromPoint(view.innerWidth / 2, y); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
-            if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) bar = node
+        // Several points across the window: a small fixed badge at one of them is not a bar.
+        const barAt = (y: number, lowest: boolean) => {
+          let best: any = null
+          for (const share of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+            let bar: any = null
+            for (let node = doc.elementFromPoint(view.innerWidth * share, y); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+              if (/^(fixed|sticky)$/.test(view.getComputedStyle(node).position)) bar = node
+            }
+            if (!bar || bar.contains(src) || bar.contains(dst)) continue
+            const rect = bar.getBoundingClientRect()
+            if (rect.width < view.innerWidth / 2 || rect.height >= view.innerHeight * 0.4) continue
+            if (!best || (lowest ? rect.bottom > best.bottom : rect.top < best.top)) best = rect
           }
-          if (!bar || bar.contains(src) || bar.contains(dst)) return null
-          const rect = bar.getBoundingClientRect()
-          return rect.width >= view.innerWidth / 2 && rect.height < view.innerHeight * 0.4 ? rect : null
+          return best
         }
-        const topBar = barAt(1)
-        const bottomBar = barAt(view.innerHeight - 2)
-        const safeTop = topBar && topBar.top <= 1 ? topBar.bottom : 0
-        const safeBottom = bottomBar && bottomBar.bottom >= view.innerHeight - 1 ? bottomBar.top : view.innerHeight
+        // Bars stack (an announcement strip over a nav bar): look again just past each one found.
+        let safeTop = 0
+        let safeBottom = view.innerHeight
+        for (let i = 0; i < 4; i++) {
+          const bar = barAt(safeTop + 1, true)
+          if (!bar || bar.top > safeTop + 1 || bar.bottom <= safeTop) break
+          safeTop = bar.bottom
+        }
+        for (let i = 0; i < 4; i++) {
+          const bar = barAt(safeBottom - 2, false)
+          if (!bar || bar.bottom < safeBottom - 1 || bar.top >= safeBottom) break
+          safeBottom = bar.top
+        }
+        if (safeBottom - safeTop < view.innerHeight * 0.3) {
+          safeTop = 0
+          safeBottom = view.innerHeight
+        }
         if (top >= safeTop && bottom <= safeBottom) return 'native'
         // The nearest box that scrolls and holds both, else the page.
         let box: any = src.parentElement
@@ -496,6 +515,37 @@ function coveringElement(el: any): string {
   return (modal ? `${describe(hit)}, the backdrop of ${describe(modal)}` : describe(hit)) + removable
 }
 
+/**
+ * A full-page overlay (an ad between pages, a popup) that marked the rest of the page aria-hidden="true": role
+ * queries then see only the overlay's controls, and the names an error lists are the overlay's. '' when none.
+ */
+async function pageVeil(locator: Locator): Promise<string> {
+  const found = await lookupFrame(locator)
+    .evaluate(() => {
+      const doc = (globalThis as any).document
+      const view = doc.defaultView
+      let overlay: any = null
+      for (let node = doc.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+        if (/^(fixed|absolute)$/.test(view.getComputedStyle(node).position)) overlay = node
+      }
+      if (!overlay) return null
+      const box = overlay.getBoundingClientRect()
+      if (box.width * box.height < 0.5 * view.innerWidth * view.innerHeight) return null
+      const veiled = [...doc.querySelectorAll('[aria-hidden="true"]')].filter((el: any) => {
+        if (el.contains(overlay) || el.parentElement?.closest('[aria-hidden="true"]')) return false
+        const rect = el.getBoundingClientRect()
+        return rect.width * rect.height >= 0.25 * view.innerWidth * view.innerHeight && el.querySelectorAll('a[href], button, input, select, textarea').length >= 3
+      })
+      if (!veiled.length) return null
+      const selectorOf = (node: any) =>
+        node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
+      return { overlay: selectorOf(overlay), veiled: veiled.slice(0, 3).map(selectorOf) }
+    })
+    .catch(() => null)
+  if (!found) return ''
+  return `Most of the page (${found.veiled.join(', ')}) is under aria-hidden="true", set by the overlay ${found.overlay} over it (an ad or popup between pages): role queries see only the overlay's controls. Close it (its close button, or keyboard.press('Escape')) or load the page again: await page.goto(page.url().split('#')[0]). `
+}
+
 /** Calls that type into a field: they wait for it to be editable. */
 const EDIT_METHODS = new Set(['fill', 'pressSequentially', 'type', 'clear'])
 const OTHER_ROLES = ['button', 'link', 'menuitem', 'tab', 'checkbox', 'radio', 'option', 'textbox', 'combobox', 'heading']
@@ -657,6 +707,7 @@ function stopEarly(
   const stop = async (reason: string, seenNames: string[]) => {
     const names = asked && seenNames.length === 0 ? await scriptActions.exit(() => roleNames(locator, asked.role)).catch(() => []) : seenNames
     const elsewhere = await scriptActions.exit(() => otherWaysToFind(locator, asked)).catch(() => '')
+    const veil = /aria-hidden/.test(elsewhere) ? '' : await scriptActions.exit(() => pageVeil(locator)).catch(() => '')
     // Nothing of the guessed role: name what is there instead.
     const present = !elsewhere && (!asked || names.length === 0) ? await scriptActions.exit(() => presentControls(locator)).catch(() => '') : ''
     // A field that getByRole cannot see (an editable div) is often found by its label.
@@ -676,11 +727,11 @@ function stopEarly(
     const seconds = Math.round((Date.now() - started) / 1000)
     if (!asked) {
       return new Error(
-        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} ${elsewhere}${present}${READ_METHODS.has(method) ? 'For content the page draws later (a result after a timer), wait for it first with locator.waitFor({ timeout }): that wait is not cut short. ' : ''}Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
+        `locator.${method}: Nothing matches ${String(locator)} after ${seconds} s. ${reason} ${veil}${elsewhere}${present}${READ_METHODS.has(method) ? 'For content the page draws later (a result after a timer), wait for it first with locator.waitFor({ timeout }): that wait is not cut short. ' : ''}Take a snapshot to find the element; a row of a list that scrolls inside the page comes back with scrollRegion({ locator, by }).`,
       )
     }
     return new Error(
-      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${elsewhere}${names.length ? listNames(asked.role, names, asked.name) : present} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
+      `locator.${method}: No ${asked.role} named ${asked.name} after ${seconds} s. ${reason} ${veil}${elsewhere}${names.length ? listNames(asked.role, names, asked.name) : present} ${byLabel ? `page.getByLabel(${asked.literal ? JSON.stringify(asked.literal) : asked.name}) finds ${byLabel === 1 ? 'one element' : `${byLabel} elements`}: use it, or its ref from a snapshot. ` : ''}Use one of these names, or take a snapshot. To wait for a ${asked.role} that comes later, use page.waitForSelector('role=${asked.role}[name="..."]'). Locator: ${String(locator)}`,
     )
   }
   const watch = (async () => {

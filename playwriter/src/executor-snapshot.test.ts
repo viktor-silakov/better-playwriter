@@ -965,11 +965,11 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(parsed.missingMs).toBeLessThan(9000)
   }, 90000)
 
-  it('scrolls a drag end out from under a sticky header, and names an overlay that hides the page from role queries', async () => {
+  it('scrolls a drag end out from under stacked sticky bars, and names an overlay that hides the page from role queries', async () => {
     const result = await executor.execute(`
       const p = await context.newPage()
       await p.setViewportSize({ width: 800, height: 600 })
-      await p.setContent('<header style="position:sticky;top:0;height:150px;background:#eee;z-index:5">Header</header><div style="height:900px"></div><div id="src" draggable="true" style="height:60px;background:#9cf">Card</div><div style="height:200px"></div><div id="dst" style="height:60px;background:#fc9">Box</div><div style="height:1500px"></div>')
+      await p.setContent('<div style="position:fixed;top:0;left:390px;width:24px;height:14px;z-index:7"></div><div style="position:fixed;top:0;left:0;right:0;height:40px;background:#fe9;z-index:6">News</div><header style="position:sticky;top:40px;height:110px;background:#eee;z-index:5">Header</header><div style="height:900px"></div><div id="src" draggable="true" style="height:60px;background:#9cf">Card</div><div style="height:200px"></div><div id="dst" style="height:60px;background:#fc9">Box</div><div style="height:1500px"></div>')
       await p.evaluate(() => {
         const dst = document.querySelector('#dst')
         dst.addEventListener('dragover', (event) => event.preventDefault())
@@ -981,14 +981,17 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const started = Date.now()
       const veiled = await p.getByRole('button', { name: 'Login' }).click({ timeout: 20000 }).then(() => 'clicked', (error) => error.message)
       const veiledMs = Date.now() - started
+      await p.setContent('<main aria-hidden="true" style="min-height:500px"><h1>Form</h1><a href="#a">A</a><a href="#b">B</a><input aria-label="Name"><label><input type="checkbox"> Agree</label></main><ins id="ad" style="position:fixed;inset:0;background:#0006"><button>Close ad</button></ins>')
+      const unnamed = await p.getByRole('checkbox').check({ timeout: 20000 }).then(() => 'checked', (error) => error.message)
       await p.close()
-      return JSON.stringify({ dragged, veiled, veiledMs })
+      return JSON.stringify({ dragged, veiled, veiledMs, unnamed })
     `, { timeout: 60000 })
     const parsed = JSON.parse(result.text.replace(/^[\s\S]*?\[return value\] /, ''))
     expect(parsed.dragged).toBe('Dropped')
     expect(parsed.veiled).toContain('The page has button "Login" on screen, but aria-hidden="true" on main hides it from role queries: the overlay #ad over the page set it')
     expect(parsed.veiled).not.toContain('field above')
     expect(parsed.veiledMs).toBeLessThan(12000)
+    expect(parsed.unnamed).toContain('Most of the page (main) is under aria-hidden="true", set by the overlay #ad over it')
   }, 90000)
 
   it('does not call a code input that moves focus deaf, and finds a name shown in capitals by CSS', async () => {
@@ -1135,6 +1138,10 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       const p = state.dp
       p.on('dialog', (dialog) => dialog.accept('second').catch(() => {}))
       await p.getByRole('button', { name: 'Ask' }).click()
+      p.removeAllListeners('dialog')
+      p.once('dialog', (dialog) => dialog.accept('third'))
+      await Promise.all([p.waitForEvent('dialog'), p.getByRole('button', { name: 'Ask' }).click()])
+      console.log('title ' + await p.title())
       await p.setContent('<iframe srcdoc="<body contenteditable>Old</body>"></iframe>')
       const editor = p.frameLocator('iframe').locator('body')
       await editor.evaluate((body) => body.addEventListener('keydown', (event) => { if (event.key === 'a' && (event.ctrlKey || event.metaKey)) event.preventDefault() }))
@@ -1143,7 +1150,9 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       await p.keyboard.type('New')
       await p.close()
     `, { timeout: 30000 })
-    expect(result.text).toContain('2 dialog handlers ran for the prompt "Name?"')
+    expect(result.text.match(/dialog handlers answered/g)).toHaveLength(1)
+    expect(result.text).toContain('Two dialog handlers answered the prompt "Name?"')
+    expect(result.text).toContain('title third')
     expect(result.text).toMatch(/"Old" became "(OldNew|NewOld)"/)
   }, 60000)
 
