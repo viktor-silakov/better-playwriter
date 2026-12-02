@@ -144,6 +144,12 @@
       .c-red {
         color: #ef4444;
       }
+      .c-purple {
+        color: #8b5cf6;
+      }
+      .c-pink {
+        color: #ec4899;
+      }
 
       .lead {
         font-size: 1.0625rem;
@@ -482,10 +488,13 @@ better-playwriter -s 1 -e "await state.page.getByRole('link').first().click()"</
           <h2>Icon States</h2>
 
           <ul>
-            <li><strong class="c-gray">Gray:</strong> Not connected to any tab</li>
-            <li><strong class="c-green">Green:</strong> Successfully connected and ready</li>
-            <li><strong class="c-orange">Orange badge (...):</strong> Connecting to relay server</li>
-            <li><strong class="c-red">Red badge (!):</strong> Error occurred</li>
+            <li><strong>Dark:</strong> Not connected to this tab</li>
+            <li><strong class="c-orange">Orange:</strong> Connecting to Better Playwriter</li>
+            <li><strong class="c-green">Green:</strong> Connected and ready</li>
+            <li><strong class="c-purple">Purple:</strong> An agent is working in this tab</li>
+            <li><strong class="c-pink">Pink with WAIT:</strong> The agent is waiting for you</li>
+            <li><strong class="c-red">Red with !:</strong> Error</li>
+            <li><strong class="c-gray">Light gray, crossed out:</strong> Chrome does not allow this page</li>
           </ul>
         </section>
 

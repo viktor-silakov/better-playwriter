@@ -2991,13 +2991,15 @@ function getBlockedNavigationError(url: string): string | null {
   return null
 }
 
+// Each state has its own icon color, so states differ without a badge (extension/scripts/generate-icons.mjs).
+// Badges are left for what needs attention: WAIT, errors and the connected tab count.
 const icons = {
   connected: {
     path: {
-      '16': '/icons/icon-green-16.png',
-      '32': '/icons/icon-green-32.png',
-      '48': '/icons/icon-green-48.png',
-      '128': '/icons/icon-green-128.png',
+      '16': '/icons/icon-connected-16.png',
+      '32': '/icons/icon-connected-32.png',
+      '48': '/icons/icon-connected-48.png',
+      '128': '/icons/icon-connected-128.png',
     },
     title: 'Connected - Click to disconnect',
     badgeText: '',
@@ -3005,21 +3007,21 @@ const icons = {
   },
   connecting: {
     path: {
-      '16': '/icons/icon-gray-16.png',
-      '32': '/icons/icon-gray-32.png',
-      '48': '/icons/icon-gray-48.png',
-      '128': '/icons/icon-gray-128.png',
+      '16': '/icons/icon-connecting-16.png',
+      '32': '/icons/icon-connecting-32.png',
+      '48': '/icons/icon-connecting-48.png',
+      '128': '/icons/icon-connecting-128.png',
     },
     title: 'Waiting for Better Playwriter…',
-    badgeText: '...',
+    badgeText: '',
     badgeColor: [64, 64, 64, 255] as [number, number, number, number],
   },
   idle: {
     path: {
-      '16': '/icons/icon-black-16.png',
-      '32': '/icons/icon-black-32.png',
-      '48': '/icons/icon-black-48.png',
-      '128': '/icons/icon-black-128.png',
+      '16': '/icons/icon-idle-16.png',
+      '32': '/icons/icon-idle-32.png',
+      '48': '/icons/icon-idle-48.png',
+      '128': '/icons/icon-idle-128.png',
     },
     title: 'Click to attach debugger',
     badgeText: '',
@@ -3027,10 +3029,10 @@ const icons = {
   },
   restricted: {
     path: {
-      '16': '/icons/icon-gray-16.png',
-      '32': '/icons/icon-gray-32.png',
-      '48': '/icons/icon-gray-48.png',
-      '128': '/icons/icon-gray-128.png',
+      '16': '/icons/icon-restricted-16.png',
+      '32': '/icons/icon-restricted-32.png',
+      '48': '/icons/icon-restricted-48.png',
+      '128': '/icons/icon-restricted-128.png',
     },
     title: 'Cannot attach to this page',
     badgeText: '',
@@ -3038,10 +3040,10 @@ const icons = {
   },
   extensionReplaced: {
     path: {
-      '16': '/icons/icon-gray-16.png',
-      '32': '/icons/icon-gray-32.png',
-      '48': '/icons/icon-gray-48.png',
-      '128': '/icons/icon-gray-128.png',
+      '16': '/icons/icon-replaced-16.png',
+      '32': '/icons/icon-replaced-32.png',
+      '48': '/icons/icon-replaced-48.png',
+      '128': '/icons/icon-replaced-128.png',
     },
     title: 'Another Better Playwriter extension connected - Click to retry',
     badgeText: '!',
@@ -3049,14 +3051,36 @@ const icons = {
   },
   tabError: {
     path: {
-      '16': '/icons/icon-gray-16.png',
-      '32': '/icons/icon-gray-32.png',
-      '48': '/icons/icon-gray-48.png',
-      '128': '/icons/icon-gray-128.png',
+      '16': '/icons/icon-error-16.png',
+      '32': '/icons/icon-error-32.png',
+      '48': '/icons/icon-error-48.png',
+      '128': '/icons/icon-error-128.png',
     },
     title: 'Error',
     badgeText: '!',
     badgeColor: [220, 38, 38, 255] as [number, number, number, number],
+  },
+  running: {
+    path: {
+      '16': '/icons/icon-running-16.png',
+      '32': '/icons/icon-running-32.png',
+      '48': '/icons/icon-running-48.png',
+      '128': '/icons/icon-running-128.png',
+    },
+    title: 'Better Playwriter is running',
+    badgeText: '',
+    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
+  },
+  waiting: {
+    path: {
+      '16': '/icons/icon-waiting-16.png',
+      '32': '/icons/icon-waiting-32.png',
+      '48': '/icons/icon-waiting-48.png',
+      '128': '/icons/icon-waiting-128.png',
+    },
+    title: 'Better Playwriter is waiting for you',
+    badgeText: 'WAIT',
+    badgeColor: [219, 39, 119, 255] as [number, number, number, number],
   },
 } as const
 
@@ -3121,12 +3145,12 @@ function updateTabIcon({ tabId, tabUrl }: { tabId: number; tabUrl: string | unde
   })()
 
   const activity = iconConfig === icons.connected ? getExecutionBadge(tabId) : undefined
-  const waiting = activity?.badge.state === 'waiting'
+  const activityIcon = activity ? (activity.badge.state === 'waiting' ? icons.waiting : icons.running) : undefined
   setActionIcon({
     tabId,
-    iconConfig,
-    title: activity ? (waiting ? 'Better Playwriter is waiting for you' : 'Better Playwriter is running') : title,
-    badgeText: activity ? (waiting ? 'WAIT' : 'RUN') : iconConfig.badgeText || undefined,
+    iconConfig: activityIcon ?? iconConfig,
+    title: activityIcon?.title ?? title,
+    badgeText: (activityIcon ?? iconConfig).badgeText || undefined,
   })
 }
 
