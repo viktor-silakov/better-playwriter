@@ -21,8 +21,10 @@ function forEachItem(array, visit) {
   }
 }
 
+// Chrome separates parts of a title with a hyphen or, in newer versions, an en dash
+// ("page - Google Chrome – Profile", "tab – Part of group x").
 function matchesMarker(label, marker) {
-  return typeof label === 'string' && (label === marker || label.startsWith(marker + ' - '))
+  return typeof label === 'string' && (label === marker || label.startsWith(marker + ' - ') || label.startsWith(marker + ' \u2013 '))
 }
 
 function hasMarkedTab(window, marker) {
@@ -46,13 +48,21 @@ function hasMarkedTab(window, marker) {
 }
 
 const chromeBundle = 'com.google.Chrome'
-const profileTitleSeparator = ' - Google Chrome - '
+const profileTitleSeparators = [' - Google Chrome - ', ' - Google Chrome \u2013 ', ' \u2013 Google Chrome \u2013 ']
 
 function parseWindowTitle(title) {
   if (typeof title !== 'string') return null
-  const separator = title.lastIndexOf(profileTitleSeparator)
+  let separator = -1
+  let length = 0
+  for (const candidate of profileTitleSeparators) {
+    const index = title.lastIndexOf(candidate)
+    if (index > separator) {
+      separator = index
+      length = candidate.length
+    }
+  }
   if (separator < 0) return null
-  const profile = title.slice(separator + profileTitleSeparator.length).trim()
+  const profile = title.slice(separator + length).trim()
   if (!profile || profile.length > 100) return null
   return { page: title.slice(0, separator), profile }
 }

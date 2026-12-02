@@ -82,6 +82,12 @@ describe('local Chrome profile identification', () => {
     expect(lookup([[window('A - Google Chrome - Page text - Google Chrome - One', [tab('marker')])]])).toBe('One')
   })
 
+  it('reads titles and tab labels that newer Chrome writes with an en dash', () => {
+    expect(lookup([[window('Extensions - Google Chrome \u2013 Work', [tab('marker \u2013 Part of group identify')])]])).toBe('Work')
+    expect(lookup([[window('marker - Google Chrome \u2013 Work')]])).toBe('Work')
+    expect(lookup([[window('A - Google Chrome \u2013 Work', [tab('markerless \u2013 Part of group identify')])]])).toBeNull()
+  })
+
   it('returns no label when Accessibility is unavailable', () => {
     expect(lookup([], false)).toBeNull()
   })
