@@ -14,7 +14,7 @@ const { chromium } = require('@xmorse/playwright-core')
 // Each state has its own gradient, so states differ in the 16 px toolbar icon, not only through the badge.
 const gradients = {
   brand: ['#3b82f6', '#1d4ed8'],
-  idle: ['#475569', '#1e293b'],
+  idle: ['#8b9bb8', '#56657f'],
   connecting: ['#fbbf24', '#ea580c'],
   connected: ['#22c55e', '#0d9488'],
   running: ['#8b5cf6', '#4f46e5'],
@@ -43,7 +43,8 @@ function svg(state) {
     '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">',
     `<stop offset="0" stop-color="${from}"/><stop offset="1" stop-color="${to}"/>`,
     '</linearGradient></defs>',
-    '<rect x="4" y="4" width="120" height="120" rx="30" fill="url(#g)"/>',
+    // The tile fills the whole square with small corners, so it reads larger than the round icons beside it.
+    '<rect x="0" y="0" width="128" height="128" rx="20" fill="url(#g)"/>',
     cursor,
     marks[state] || '',
     '</svg>',
