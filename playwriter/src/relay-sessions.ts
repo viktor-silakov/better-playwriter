@@ -57,8 +57,26 @@ export class ExtensionNotConnectedError extends Error {
   }
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+/**
+ * The relay runs on this machine: no host given, or a loopback host on the relay port
+ * (`--host 127.0.0.1`, `http://localhost:19989`). A loopback URL with another port may be a tunnel
+ * to another machine, so it counts as remote. Local relays are started on demand and get the local
+ * Chrome profile names.
+ */
 export function isLocalRelay(relay: RelayTarget): boolean {
-  return !relay.host && !readEnv('HOST')
+  const host = relay.host || readEnv('HOST')
+  if (!host) return true
+  if (host.startsWith('http://') || host.startsWith('https://')) {
+    try {
+      const url = new URL(host)
+      return LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) && (url.port === '' || Number(url.port) === RELAY_PORT)
+    } catch {
+      return false
+    }
+  }
+  return LOOPBACK_HOSTS.has(host.toLowerCase())
 }
 
 export function getServerUrl(host?: string): string {
