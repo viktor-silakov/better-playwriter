@@ -16,5 +16,5 @@
   - the `.modal` class among dialog selectors.
 - (agent) Also replaced on 2026-12-01, by the user's choice, in code from the original project:
   - bot-challenge pages told by vendor markers and English phrases (`challenge-detection.ts`): now by the document's status (403, 429, 503) on a short page, with a visible frame from another site (a person must answer), scripts and no fields of its own (a check that clears itself), or neither (a block). A page answered with 200 is never a challenge;
-  - the list of sites where input was humanized without Patchright (`human-input.ts`): input is humanized only when the session asks for it.
+  - the list of sites where input was humanized without Patchright (`human-input.ts`): input is humanized only when the session asks for it. Later (2026-12-02, user's choice) the default became a browser property, not a site one: humanized in a Chrome with a window (the user's own, signed-in browser) and with Patchright, fast in headless browsers, `--human-input` per session. Measured on a local page: a click +0.6 s, typing ~70 ms per character instead of ~7, `fill()` unchanged.
 - (agent) The bench apps keep pages as real sites build them, with no marks added for the tool: the notes feed ends with plain "Loading…" text and now gets no load-more note.

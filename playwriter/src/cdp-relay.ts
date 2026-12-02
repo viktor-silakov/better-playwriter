@@ -1282,7 +1282,11 @@ export async function startPlayWriterCDPRelayServer({
       sessionId &&
       resolvedExtensionId &&
       isPacedInput(input) &&
-      shouldHumanizeInput({ patchright: client?.patchright ?? false, url: connectedTargets.get(sessionId)?.targetInfo.url })
+      shouldHumanizeInput({
+        patchright: client?.patchright ?? false,
+        humanInput: client?.sessionId ? humanInputBySession.get(client.sessionId) : undefined,
+        headless: getExtensionConnection(resolvedExtensionId)?.info.headless,
+      })
     ) {
       await humanInput
         .beforeInput({
@@ -2088,7 +2092,9 @@ export async function startPlayWriterCDPRelayServer({
     const id = c.req.query('id')
     const installId = c.req.query('installId')
     const version = c.req.query('v')
+    const headless = c.req.query('headless')
     return {
+      headless: headless === '1' ? true : undefined,
       browser: browser || undefined,
       email: email || undefined,
       id: id || undefined,
@@ -2215,7 +2221,7 @@ export async function startPlayWriterCDPRelayServer({
           })
 
           startExtensionPing(connectionId)
-          logger?.log(`Extension connected (${connectionId})`)
+          logger?.log(`Extension connected (${connectionId})${initialInfo.headless ? ' (headless browser: fast input)' : ''}`)
           trackEvent('extension_connected', {
             browser: initialInfo.browser || 'unknown',
             extension_version: initialInfo.version || 'unknown',
@@ -2972,6 +2978,11 @@ export async function startPlayWriterCDPRelayServer({
 
   const savedSessionsFile = sessionCounterFile ? sessionCounterFile.replace(/(\.json)?$/, '.sessions.json') : undefined
   const savedSessions = readSavedSessions(savedSessionsFile)
+  /** --human-input of each session that set it; other sessions follow their browser (see shouldHumanizeInput) */
+  const humanInputBySession = new Map<string, boolean>()
+  for (const record of savedSessions.values()) {
+    if (record.humanInput !== undefined) humanInputBySession.set(record.id, record.humanInput)
+  }
   const restoredSessions = new Set(savedSessions.keys())
   const savedOwners = new Map([...savedSessions.values()].map((session) => [session.ownerKey, session.id]))
   const assignedTabs = new Map<string, string>()
@@ -3583,12 +3594,21 @@ export async function startPlayWriterCDPRelayServer({
       tabGroupColor?: string
       /** Connect with Patchright and humanize input on every page (extension or remote-control sessions) */
       patchright?: boolean
+      /** Humanize input (true) or keep it fast (false); absent: on in a browser with a window or with Patchright */
+      humanInput?: boolean
     }
     if ('cloud' in body && body.cloud) {
       return c.json({ error: 'Managed browsers are provisioned by your provider. Connect with a direct CDP URL.' }, 400)
     }
     const patchright = body.patchright === true
+    if (body.humanInput !== undefined && typeof body.humanInput !== 'boolean') {
+      return c.json({ error: 'humanInput must be a boolean' }, 400)
+    }
+    const humanInput = body.humanInput
     const sessionId = allocateSessionId()
+    if (humanInput !== undefined) {
+      humanInputBySession.set(sessionId, humanInput)
+    }
     if (body.client === 'sdk') {
       sharedTabSessionIds.add(sessionId)
     }
@@ -3728,6 +3748,7 @@ export async function startPlayWriterCDPRelayServer({
         tabGroup,
         tabGroupColor,
         patchright,
+        humanInput,
       })
     }
 
@@ -3778,6 +3799,7 @@ export async function startPlayWriterCDPRelayServer({
           tabGroup: executor.getTabGroup(),
           tabGroupColor: executor.getTabGroupColor(),
           patchright,
+          humanInput,
         })
       } catch (error) {
         logger?.error('Could not save session metadata:', error)
@@ -3798,6 +3820,7 @@ export async function startPlayWriterCDPRelayServer({
       tabGroup: executor.getTabGroup(),
       tabGroupColor: executor.getTabGroupColor(),
       patchright,
+      humanInput,
     })
   })
 
@@ -3807,8 +3830,13 @@ export async function startPlayWriterCDPRelayServer({
   // changes recolor the group (including the default 'playwriter' group).
   app.post('/cli/session/update', async (c) => {
     try {
-      const body: { sessionId: string | number; tabGroup?: string; tabGroupColor?: string; patchright?: boolean } =
-        await c.req.json()
+      const body: {
+        sessionId: string | number
+        tabGroup?: string
+        tabGroupColor?: string
+        patchright?: boolean
+        humanInput?: boolean
+      } = await c.req.json()
       const sessionId = normalizeSessionId(body.sessionId)
       if (!sessionId) {
         return c.json({ error: 'sessionId is required' }, 400)
@@ -3825,8 +3853,12 @@ export async function startPlayWriterCDPRelayServer({
         return c.json({ error: 'patchright must be a boolean' }, 400)
       }
       const patchright = body.patchright
-      if (!tabGroup && !tabGroupColor && patchright === undefined) {
-        return c.json({ error: 'Pass patchright, tabGroup and/or tabGroupColor' }, 400)
+      if (body.humanInput !== undefined && typeof body.humanInput !== 'boolean') {
+        return c.json({ error: 'humanInput must be a boolean' }, 400)
+      }
+      const humanInput = body.humanInput
+      if (!tabGroup && !tabGroupColor && patchright === undefined && humanInput === undefined) {
+        return c.json({ error: 'Pass patchright, humanInput, tabGroup and/or tabGroupColor' }, 400)
       }
 
       const manager = await getExecutorManager()
@@ -3836,17 +3868,24 @@ export async function startPlayWriterCDPRelayServer({
       }
       const extensionId = executor.getSessionMetadata().extensionId
       if (!extensionId) {
-        return c.json({ error: 'Patchright and tab groups only apply to extension and remote control sessions.' }, 400)
+        return c.json({ error: 'Patchright, human input and tab groups only apply to extension and remote control sessions.' }, 400)
+      }
+      // Takes effect on the next input: the relay reads it for every paced command
+      if (humanInput !== undefined) {
+        humanInputBySession.set(sessionId, humanInput)
       }
 
       // The new connection carries ?patchright=1, so the relay humanizes its input from then on
-      const patchrightResult =
-        patchright === undefined ? {} : { patchright, ...(await executor.setPatchright(patchright)) }
+      const patchrightResult = {
+        ...(patchright === undefined ? {} : { patchright, ...(await executor.setPatchright(patchright)) }),
+        ...(humanInput === undefined ? {} : { humanInput }),
+      }
       const saved = savedSessions.get(sessionId)
       if (saved) {
         saveSessionRecord({
           ...saved,
           patchright: patchright ?? saved.patchright,
+          humanInput: humanInput ?? saved.humanInput,
           tabGroup: tabGroup ?? saved.tabGroup,
           tabGroupColor: tabGroupColor ?? saved.tabGroupColor,
         })
@@ -3964,6 +4003,7 @@ export async function startPlayWriterCDPRelayServer({
         await manager.deleteExecutor(sessionId)
       } finally {
         forgetSavedSession(sessionId)
+        humanInputBySession.delete(sessionId)
         releaseRemoteDialForSession(sessionId)
         sharedTabSessionIds.delete(sessionId)
         executionRuns.deleteSession(sessionId)

@@ -1,9 +1,17 @@
 import { describe, expect, it, test } from 'vitest'
 import { aimOffset, shouldHumanizeInput } from './human-input.js'
 
-test('input is humanized only when the session asks for it, on any site', () => {
-  expect(shouldHumanizeInput({ patchright: false, url: 'https://shop.example/' })).toBe(false)
-  expect(shouldHumanizeInput({ patchright: true, url: 'https://shop.example/' })).toBe(true)
+test('input is humanized by the session and its browser, never by the site', () => {
+  // A browser with a window holds a person's sign-ins; an old extension does not say, and counts as one
+  expect(shouldHumanizeInput({ patchright: false, headless: false })).toBe(true)
+  expect(shouldHumanizeInput({ patchright: false })).toBe(true)
+  // A headless test browser stays fast unless the session asks for Patchright
+  expect(shouldHumanizeInput({ patchright: false, headless: true })).toBe(false)
+  expect(shouldHumanizeInput({ patchright: true, headless: true })).toBe(true)
+  // --human-input wins both ways
+  expect(shouldHumanizeInput({ patchright: false, headless: false, humanInput: false })).toBe(false)
+  expect(shouldHumanizeInput({ patchright: true, headless: false, humanInput: false })).toBe(false)
+  expect(shouldHumanizeInput({ patchright: false, headless: true, humanInput: true })).toBe(true)
 })
 
 describe('aimOffset', () => {

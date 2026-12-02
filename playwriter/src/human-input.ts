@@ -12,9 +12,9 @@
  * presses are spaced 30-110 ms apart. Wheel events glide in ~60 Hz bursts, and scrolling an element into view
  * happens in wheel flicks instead of a one-frame jump.
  *
- * Every action gets slower, so it is on for Patchright connections (`session new --patchright`, the /cdp URL
- * has ?patchright=1), the same on every site. Old extensions work because only existing
- * CDP commands are sent.
+ * Every action gets slower, so it is on where a person's accounts are at stake: in browsers with a window and
+ * in Patchright sessions, the same on every site. Headless browsers stay fast, and `--human-input true|false`
+ * sets it for one session. Old extensions work because only existing CDP commands are sent.
  */
 
 import type { Protocol } from './cdp-types.js'
@@ -48,9 +48,23 @@ export function isPacedInput(command: { method: string; params?: object }): comm
   return PACED_METHODS.has(command.method) && command.params !== undefined
 }
 
-/** Input is humanized when the session asks for it (Patchright), the same on every site: never by a list of sites. */
-export function shouldHumanizeInput({ patchright }: { patchright: boolean; url?: string | undefined }): boolean {
-  return patchright
+/**
+ * Whether the relay humanizes a session's input. Decided by the session and its browser, the same on every site,
+ * never by a list of sites: the session's own setting (--human-input) wins; otherwise Patchright sessions and
+ * browsers with a window (a person's Chrome with their sign-ins) are humanized, and headless test browsers are not.
+ * An old extension does not say whether its browser is headless, so it counts as a person's browser.
+ */
+export function shouldHumanizeInput({
+  patchright,
+  humanInput,
+  headless,
+}: {
+  patchright: boolean
+  humanInput?: boolean | undefined
+  headless?: boolean | undefined
+}): boolean {
+  if (humanInput !== undefined) return humanInput
+  return patchright || headless !== true
 }
 
 const sleep = (ms: number) => (ms > 0 ? new Promise<void>((resolve) => setTimeout(resolve, ms)) : Promise.resolve())

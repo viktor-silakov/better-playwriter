@@ -49,6 +49,8 @@ export type ExtensionInfo = {
   installId?: string
   /** playwriter package version the extension was built with (sent as ?v= query param) */
   version?: string
+  /** The browser runs without a window (?headless=1). Old extensions leave it out. */
+  headless?: boolean
 }
 
 export type ExtensionPendingRequest = {
@@ -383,6 +385,7 @@ export function updateExtensionInfo(
       id: info.id ?? ext.info.id,
       installId: info.installId ?? ext.info.installId,
       version: info.version ?? ext.info.version,
+      ...((info.headless ?? ext.info.headless) === undefined ? {} : { headless: info.headless ?? ext.info.headless }),
     },
   })
   return { ...state, extensions: newExtensions }

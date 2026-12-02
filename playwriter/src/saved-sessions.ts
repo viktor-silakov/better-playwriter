@@ -11,6 +11,8 @@ export type SavedSession = {
   tabGroup: string | null
   tabGroupColor: TabGroupColor | null
   patchright: boolean
+  /** --human-input chosen for the session; absent: decided by the browser */
+  humanInput?: boolean
   assignedTargets?: string[]
 }
 
@@ -35,6 +37,7 @@ export function readSavedSessions(filePath: string | undefined): Map<string, Sav
         tabGroup: normalizeTabGroupTitle(record.tabGroup),
         tabGroupColor: normalizeTabGroupColor(record.tabGroupColor),
         patchright: record.patchright === true,
+        humanInput: typeof record.humanInput === 'boolean' ? record.humanInput : undefined,
         assignedTargets: Array.isArray(record.assignedTargets)
           ? record.assignedTargets.filter((target: unknown) => typeof target === 'string' && /^[a-z0-9-]{1,128}$/i.test(target))
           : undefined,

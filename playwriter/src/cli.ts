@@ -51,6 +51,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const cli = goke(COMMAND_NAME)
 
+/** --human-input takes true or false; omitted leaves it to the browser. */
+function parseHumanInputOption(value: unknown): boolean | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  const text = String(value).trim().toLowerCase()
+  if (text !== 'true' && text !== 'false') {
+    console.error('Error: --human-input takes true or false')
+    process.exit(1)
+  }
+  return text === 'true'
+}
+
 cli
   .command('doctor', 'Check the local relay, browser profiles, tabs, and optional tools')
   .option('--browser <key>', 'Check a specific browser key or known Chrome profile name')
@@ -385,7 +398,9 @@ cli
   .option('--tab-group <name>', 'Tab group title for this session (default "playwriter", or "remote" with --remote)')
   .option('--tab-group-color <color>', 'Tab group color: grey, blue, red, yellow, green, pink, purple, cyan, orange (default derived from the group name)')
   .option('--patchright', 'Connect with Patchright (@playwriter/patchright-core) instead of Playwright, with human-like mouse, scroll and typing on every page')
+  .option('--human-input <enabled>', 'Human-like mouse, scroll and typing: true or false (default: on in a browser with a window and with --patchright, off in a headless one)')
   .action(async (options) => {
+    const humanInput = parseHumanInputOption(options.humanInput)
     const tabGroup = options.tabGroup ? String(options.tabGroup).trim() : undefined
     if (options.tabGroup && !tabGroup) {
       console.error('Error: --tab-group must be a non-empty name')
@@ -408,6 +423,7 @@ cli
         tabGroup,
         tabGroupColor: tabGroupColor || undefined,
         patchright: options.patchright || undefined,
+        humanInput,
         logger: console,
       })
       for (const warning of result.warnings) {
@@ -556,6 +572,7 @@ cli
 cli
   .command('session update <sessionId>', 'Switch a session to Patchright and back, or change its tab group (rename moves its tabs, and/or color)')
   .option('--patchright [enabled]', 'Reconnect with Patchright and human-like input; --patchright false switches back to Playwright. Tabs stay open, state is cleared')
+  .option('--human-input <enabled>', 'Human-like mouse, scroll and typing on (true) or off (false), from the next action')
   .option('--tab-group <name>', 'New tab group title for the session')
   .option('--tab-group-color <color>', 'New tab group color: grey, blue, red, yellow, green, pink, purple, cyan, orange')
   .option('--host <host>', 'Remote relay server host')
@@ -585,8 +602,9 @@ cli
       }
       return value !== 'false'
     })()
-    if (!tabGroup && !tabGroupColor && patchright === undefined) {
-      console.error('Error: pass --patchright [true|false], --tab-group <name> and/or --tab-group-color <color>')
+    const humanInput = parseHumanInputOption(options.humanInput)
+    if (!tabGroup && !tabGroupColor && patchright === undefined && humanInput === undefined) {
+      console.error('Error: pass --patchright [true|false], --human-input <true|false>, --tab-group <name> and/or --tab-group-color <color>')
       process.exit(1)
     }
 
@@ -601,6 +619,7 @@ cli
         tabGroup: tabGroup || undefined,
         tabGroupColor: tabGroupColor || undefined,
         patchright,
+        humanInput,
       })
       if (result.warning) {
         console.error(pc.yellow(`Warning: ${result.warning}`))
@@ -611,6 +630,9 @@ cli
           ? ' Reconnected: tabs stay open, state was cleared, get pages again from context.pages().'
           : ''
         console.log(`Session ${sessionId} now uses ${driver}.${reconnect}`)
+      }
+      if (result.humanInput !== undefined) {
+        console.log(`Session ${sessionId} now uses ${result.humanInput ? 'human-like' : 'direct'} input.`)
       }
       if (result.tabGroup) {
         const colorLabel = result.tabGroupColor ? `, color ${result.tabGroupColor}` : ''

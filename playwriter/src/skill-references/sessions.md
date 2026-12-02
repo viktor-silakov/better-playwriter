@@ -56,6 +56,10 @@ Colors: `grey, blue, red, yellow, green, pink, purple, cyan, orange`; otherwise 
 
 Choose the matching browser implementation when reproducing a test in a controlled environment. Start with `session new --patchright`, or switch with `session update <id> --patchright` (`--patchright false` switches back). Switching clears `state`. Tabs stay open, so look them up again by URL.
 
+## Human-like input
+
+In a Chrome with a window (the user's own browser) and in Patchright sessions, clicks and typing are paced like a person's: a click takes about 0.6 s longer and typing about 70 ms per character. Headless browsers stay fast. `fill()` is not slowed, so prefer it over `pressSequentially()` for plain fields. Set it per session with `session new --human-input false` (or `true`), or later with `session update <id> --human-input false`, effective from the next action.
+
 ## Node API
 
 Node programs and TypeScript SDKs use the `better-playwriter` package as a library. Use `connectViaExtension()` for SDK sessions.

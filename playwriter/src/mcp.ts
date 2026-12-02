@@ -446,6 +446,10 @@ server.tool(
       .describe('Connect over CDP without the extension: "auto" finds Chrome with debugging on, or a ws:// URL or host:port'),
     remote: z.string().optional().describe('Remote control id another user shared with the extension Remote control button'),
     patchright: z.boolean().optional().describe('Patchright with human-like mouse, scroll and typing. Extension and remote sessions only'),
+    humanInput: z
+      .boolean()
+      .optional()
+      .describe('Human-like mouse, scroll and typing. Default: on in a browser with a window and with Patchright, off in a headless one'),
     tabGroup: z.string().optional().describe('Chrome tab group title for this session tabs (default "playwriter")'),
     tabGroupColor: tabGroupColorParam,
   },
@@ -473,14 +477,15 @@ server.tool(
 
 server.tool(
   'session_update',
-  'Switch a session to Patchright and back, or change its tab group. Switching patchright reconnects: tabs stay open, state is cleared.',
+  'Switch a session to Patchright and back, turn human-like input on or off, or change its tab group. Switching patchright reconnects: tabs stay open, state is cleared.',
   {
     session: sessionParam,
     patchright: z.boolean().optional(),
+    humanInput: z.boolean().optional().describe('Human-like mouse, scroll and typing from the next action'),
     tabGroup: z.string().optional().describe('New tab group title. Moves the session tabs'),
     tabGroupColor: tabGroupColorParam,
   },
-  async ({ session, patchright, tabGroup, tabGroupColor }) => {
+  async ({ session, patchright, humanInput, tabGroup, tabGroupColor }) => {
     try {
       await ensureLocalRelay()
       const sessionId = await resolveSessionId(session)
@@ -488,6 +493,7 @@ server.tool(
         relay,
         sessionId,
         patchright,
+        humanInput,
         tabGroup: tabGroup?.trim() || undefined,
         tabGroupColor: parseTabGroupColor(tabGroupColor),
       })
@@ -495,6 +501,9 @@ server.tool(
       if (result.patchright !== undefined) {
         const reconnect = result.reconnected ? ' Reconnected: state was cleared, get pages again from context.pages().' : ''
         lines.push(`Session ${sessionId} now uses ${result.patchright ? 'Patchright' : 'Playwright'}.${reconnect}`)
+      }
+      if (result.humanInput !== undefined) {
+        lines.push(`Session ${sessionId} now uses ${result.humanInput ? 'human-like' : 'direct'} input.`)
       }
       if (result.tabGroup) {
         lines.push(`Session ${sessionId} now uses tab group "${result.tabGroup}" (${result.movedTabs ?? 0} tab(s) updated).`)

@@ -351,6 +351,8 @@ export type NewSessionOptions = {
   tabGroup?: string
   tabGroupColor?: TabGroupColor
   patchright?: boolean
+  /** Human-like input on (true) or off (false); absent: on in a browser with a window or with Patchright */
+  humanInput?: boolean
   logger?: { log: (...args: any[]) => void }
 }
 
@@ -367,7 +369,7 @@ type RelaySessionResponse = {
  * browser key or verified Chrome profile name, then the only connected extension.
  */
 export async function newSession(options: NewSessionOptions): Promise<NewSessionResult> {
-  const { relay, cwd, client, browser, direct, remote, tabGroup, tabGroupColor, patchright, logger } = options
+  const { relay, cwd, client, browser, direct, remote, tabGroup, tabGroupColor, patchright, humanInput, logger } = options
   const warnings: string[] = []
   const local = isLocalRelay(relay)
 
@@ -375,8 +377,8 @@ export async function newSession(options: NewSessionOptions): Promise<NewSession
   const clientField = client === 'mcp' ? { client } : {}
 
   const warnExtensionOnly = (mode: string) => {
-    if (tabGroup || tabGroupColor || patchright) {
-      warnings.push(`tab group and patchright options only apply to extension and remote sessions, ignored for ${mode}.`)
+    if (tabGroup || tabGroupColor || patchright || humanInput !== undefined) {
+      warnings.push(`tab group, patchright and human input options only apply to extension and remote sessions, ignored for ${mode}.`)
     }
   }
   const collect = (result: RelaySessionResponse, { tabGroupRequested }: { tabGroupRequested: boolean }) => {
@@ -405,7 +407,7 @@ export async function newSession(options: NewSessionOptions): Promise<NewSession
     const result = await postRelay<RelaySessionResponse>({
       relay,
       path: '/cli/session/new',
-      body: { extensionId, cwd, tabGroup, tabGroupColor, patchright: patchright || undefined, ...clientField },
+      body: { extensionId, cwd, tabGroup, tabGroupColor, patchright: patchright || undefined, humanInput, ...clientField },
     })
     collect(result, { tabGroupRequested: Boolean(tabGroup || tabGroupColor) })
     // The profile the session is bound to, so a caller can check it without a second command.
@@ -442,7 +444,7 @@ export async function newSession(options: NewSessionOptions): Promise<NewSession
     const result = await postRelay<RelaySessionResponse>({
       relay,
       path: '/cli/session/new',
-      body: { remoteControlUrl: remote, cwd, tabGroup, tabGroupColor, patchright: patchright || undefined, ...clientField },
+      body: { remoteControlUrl: remote, cwd, tabGroup, tabGroupColor, patchright: patchright || undefined, humanInput, ...clientField },
     })
     collect(result, { tabGroupRequested: Boolean(tabGroup || tabGroupColor) })
     return created({
@@ -605,6 +607,7 @@ export async function pruneSessions({
 
 export type UpdateSessionResult = {
   patchright?: boolean
+  humanInput?: boolean
   /** The driver changed, so the session reconnected and its state was cleared */
   reconnected?: boolean
   tabGroup?: string
@@ -619,17 +622,19 @@ export async function updateSession({
   tabGroup,
   tabGroupColor,
   patchright,
+  humanInput,
 }: {
   relay: RelayTarget
   sessionId: string
   tabGroup?: string
   tabGroupColor?: TabGroupColor
   patchright?: boolean
+  humanInput?: boolean
 }): Promise<UpdateSessionResult> {
   const response = await fetch(`${getServerUrl(relay.host)}/cli/session/update`, {
     method: 'POST',
     headers: buildAuthHeaders({ token: relay.token, json: true }),
-    body: JSON.stringify({ sessionId, tabGroup, tabGroupColor, patchright }),
+    body: JSON.stringify({ sessionId, tabGroup, tabGroupColor, patchright, humanInput }),
   })
   if (!response.ok) {
     const text = await response.text()
@@ -648,6 +653,9 @@ export async function updateSession({
   const result = (await response.json()) as UpdateSessionResult
   if (patchright !== undefined && result.patchright === undefined) {
     throw new Error('The running relay does not support switching patchright. Restart it after updating playwriter.')
+  }
+  if (humanInput !== undefined && result.humanInput === undefined) {
+    throw new Error('The running relay does not support --human-input. Restart it after updating playwriter.')
   }
   return result
 }

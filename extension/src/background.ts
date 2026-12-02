@@ -464,6 +464,10 @@ class ConnectionManager {
     if (identity.installId) {
       relayUrl.searchParams.set('installId', identity.installId)
     }
+    // A browser without a window is a test or server browser: the relay keeps its input fast
+    if (navigator.userAgent.includes('HeadlessChrome')) {
+      relayUrl.searchParams.set('headless', '1')
+    }
     if (typeof __PLAYWRITER_VERSION__ !== 'undefined') {
       relayUrl.searchParams.set('v', __PLAYWRITER_VERSION__)
     }
