@@ -57,7 +57,7 @@ describe('handoff', () => {
     await handoff({ page, message: 'Approve the sign-in on your phone.', manual: true })
     const card = page.locator(`${HOST} .card.corner`)
     expect(await card.textContent()).toMatchInlineSnapshot(
-      `"PlaywriterApprove the sign-in on your phone.Press Done once you've finished.Done"`,
+      `"Better PlaywriterApprove the sign-in on your phone.Press Done once you've finished.Done"`,
     )
 
     const wait = waitForHandoff({ page, timeout: 10_000 })

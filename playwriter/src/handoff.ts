@@ -1,7 +1,7 @@
 /**
  * Hands a tab to the user for a step only they can do (a sign-in, a 2FA code, a captcha, an approval).
  *
- * handoff() brings the tab to the front and shows a Playwriter card saying what to do: in the top-right
+ * handoff() brings the tab to the front and shows a Better Playwriter card saying what to do: in the top-right
  * corner, or beside a `target` element with a ring around it. waitForHandoff() then waits for the page to
  * show the step is done, so the user's own action is what resumes the agent.
  *
@@ -195,7 +195,7 @@ function renderCard(arg: RenderArg): void {
 
   const app = el('div', 'app')
   if (spot) app.append(svg(arg.icon, 'icon'))
-  app.append('Playwriter')
+  app.append('Better Playwriter')
   const body = [app]
   if (spec.done) {
     const got = el('div', 'ask got')
@@ -291,22 +291,19 @@ const CSS = `
   @media (prefers-reduced-motion: reduce) { .card { animation: none; } }
 `
 
-/** The extension icon (extension/icons), in the green the toolbar shows while a tab is attached. */
+/** The extension's toolbar icon while it waits for the user (extension/icons/icon-waiting-*): a white cursor on pink. */
 const ICON: SvgArt = {
-  viewBox: '0 0 424 424',
+  viewBox: '0 0 128 128',
   parts: [
+    ['rect', { width: '128', height: '128', rx: '20', fill: '#ec4899' }],
     [
       'path',
       {
-        fill: '#83c995',
-        d: 'M0 212C0 112.063 0 62.095 31.037 31.037 62.116 0 112.063 0 212 0s149.905 0 180.942 31.037C424 62.116 424 112.063 424 212s0 149.905-31.058 180.942C361.926 424 311.937 424 212 424s-149.905 0-180.963-31.058C0 361.926 0 311.937 0 212',
-      },
-    ],
-    [
-      'path',
-      {
-        fill: '#0a0a0a',
-        d: 'M225.732 260.521l52.173 52.152c5.406 5.427 8.098 8.12 11.109 9.37 4.028 1.675 8.543 1.675 12.571 0 3.011-1.25 5.724-3.943 11.109-9.349 5.406-5.406 8.099-8.098 9.349-11.109a16.4 16.4 0 0 0 0-12.571c-1.25-3.011-3.943-5.724-9.349-11.109l-52.173-52.173 15.921-15.943c16.324-16.324 24.465-24.464 22.557-33.241-1.929-8.756-12.762-12.763-34.408-20.734l-72.207-26.606c-43.184-15.9-64.766-23.85-75.896-12.72s-3.18 32.712 12.72 75.896l26.606 72.207c7.971 21.646 11.978 32.479 20.734 34.408 8.755 1.929 16.917-6.233 33.241-22.557z',
+        d: 'M36 26l58 30-25 8 16 30-13 7-16-30-20 19z',
+        fill: '#fff',
+        stroke: 'rgba(0,0,0,.25)',
+        'stroke-width': '3',
+        'stroke-linejoin': 'round',
       },
     ],
   ],
