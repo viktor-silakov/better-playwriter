@@ -2,6 +2,7 @@
   "name": "root",
   "private": true,
   "scripts": {
+    "bench:local": "node benchmarks/local/run.mjs",
     "test": "pnpm --filter better-playwriter test",
     "test:update": "pnpm --filter better-playwriter test:update",
     "watch": "pnpm -r watch",

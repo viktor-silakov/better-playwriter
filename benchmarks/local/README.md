@@ -1,0 +1,35 @@
+# Local performance baseline
+
+From a bootstrapped checkout, build the CLI at each revision, then run the suite. Install the project's test Chromium first, or set `PLAYWRITER_TEST_BROWSER` to an extension-capable Chrome for Testing executable with native recording support (Chrome 153+).
+
+```sh
+pnpm --filter better-playwriter build
+pnpm bench:local 7
+```
+
+The runner builds the extension from the checkout for a fresh loopback relay port. It launches headless Chrome with a temporary profile, a 1280 × 800 viewport, a local fixture server and a persistent MCP client. The relay and browser use temporary storage. The CLI, MCP and HTTP cases all drive the same extension-backed browser. One complete warm-up round precedes the measured rounds. Each round creates fresh sessions and tabs. Browser startup, extension build and MCP handshake are outside the measurements.
+
+The default driver is Playwright with human input off. To measure another configuration, run e.g. `pnpm bench:local 7 --patchright --human-input`. Capture a separate baseline for each configuration.
+
+| Workload | Measurement and success condition |
+| --- | --- |
+| Session and transport | Create a session, create a tab, execute a constant over relay HTTP, launch a CLI process to execute it, and execute it over a connected MCP client. Check the result. Session creation includes extension discovery. |
+| DOM size and frame count | Navigate to a local ledger with 10 rows, 1,000 rendered rows, or 10 rows plus 12 same-origin frames. Take a fresh interactive snapshot and verify its content. Click a counter and verify it changed. |
+| Click latency | Total HTTP execute duration, time from request initiation to the page's click handler, and time from handler to response. The latter two use the same machine's millisecond wall clock. They include transport and scheduling. |
+| Forms and lists | Fill and read a field, select an option, attach an in-memory file, open and inspect a popup, check a checkbox two frames deep, select a visible record, then scroll a 5,000-record virtual list and select a newly rendered record. Verify DOM outcomes. |
+| Capture | Capture a PNG and check its byte count. Start the action recorder, click and stop it, checking the saved action event. Start native AV1 recording, act, stop and verify nonempty output. Media stays in the temporary workspace. |
+| Network and logging | Fetch 24 loopback responses concurrently and validate all bodies. Separately run the production CDP logger through 1,200 synthetic messages, flush and rotate, and check the 500 retained entries. The logger timing covers one complete batch. |
+| Errors and concurrency | Execute concurrently in two sessions. Throw a fixture error and verify the original tab responds on the next execute. Check that another session cannot see the owned tab. |
+| Recovery and teardown | Stop the owned relay process, start a new one, wait for extension inventory, verify the original session sees its tab, its JS state cleared, and the other session still cannot see that tab. Delete sessions with tab cleanup. |
+
+## Compare revisions
+
+Each run prints its JSON path under the ignored `tmp/local-bench/` directory. Reports include raw millisecond samples, product revision, browser version, driver settings and completion status. Failures exit nonzero. The round and latest timed operation in a partial report help locate the failure.
+
+```sh
+node benchmarks/local/compare.mjs tmp/local-bench/BASE.json tmp/local-bench/CANDIDATE.json
+```
+
+Use the same machine, power settings, browser, sample count and background load. Keep the fixtures and runner identical across the two product revisions. The comparison checks recorded environment fields, workload hash and scenario names and prints the change in median and both p95 values. Positive change means the candidate took longer. With seven samples, nearest-rank p95 is the slowest observed run. Use 30 or more rounds and repeat both revisions when investigating tail latency.
+
+These results characterize a local headless browser, synthetic data and a short interactive session. Long-session memory growth, OS profile discovery, popup and toolbar usability, cross-site out-of-process frames, audio quality, streaming and cloud transport need separate workloads. The existing agent benchmark covers task completion by an agent.

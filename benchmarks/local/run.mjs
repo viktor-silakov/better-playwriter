@@ -1,0 +1,364 @@
+// Run from a built checkout. Only the runner uses a direct Chrome connection (launch and cleanup).
+import assert from 'node:assert/strict'
+import { spawn, execFileSync, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import fs from 'node:fs/promises'
+import http from 'node:http'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../../', import.meta.url))
+const require = createRequire(path.join(root, 'playwriter/package.json'))
+const { chromium } = require('@xmorse/playwright-core')
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
+const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
+const { createCdpLogger } = await import('../../playwriter/dist/cdp-log.js')
+const mcp = new Client({ name: 'benchmark', version: '1' })
+const flags = new Set(process.argv.slice(3))
+assert(
+  [...flags].every((flag) => ['--patchright', '--human-input'].includes(flag)),
+  'Unknown driver option',
+)
+const rounds = Number(process.argv[2] ?? 7)
+assert(Number.isSafeInteger(rounds) && rounds > 0, 'Expected a positive sample count')
+const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'local-bench-'))
+const dist = path.join(temp, 'extension')
+const cli = path.join(root, 'playwriter/bin.js')
+const listen = async (server) => {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return server.address().port
+}
+const reservation = http.createServer()
+const port = await listen(reservation)
+const inherited = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !/^(BETTER_PLAYWRITER_|PLAYWRITER_|TESTING$|PRODUCTION$)/.test(key)),
+)
+const env = {
+  ...inherited,
+  BETTER_PLAYWRITER_PORT: String(port),
+  BETTER_PLAYWRITER_DATA_DIR: temp,
+  BETTER_PLAYWRITER_HOST: '127.0.0.1',
+  BETTER_PLAYWRITER_TOKEN: '',
+  BETTER_PLAYWRITER_REMOTE_URL: '',
+  BETTER_PLAYWRITER_TELEMETRY: '0',
+  BETTER_PLAYWRITER_OPEN_WELCOME_PAGE: '0',
+  BETTER_PLAYWRITER_EXTENSION_DIST: dist,
+}
+const pages = new URL('../agent-bench/pages/', import.meta.url)
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost')
+  if (url.pathname === '/payload') return res.writeHead(200).end('sample')
+  if (url.pathname === '/api/event') return res.writeHead(204).end()
+  if (url.pathname === '/grid') {
+    const rows = url.searchParams.has('large') ? 1000 : 10
+    const frames = url.searchParams.has('frames') ? 12 : 0
+    return res
+      .writeHead(200, { 'content-type': 'text/html' })
+      .end(
+        '<!doctype html><title>Ledger</title><h1>Ledger</h1><input aria-label="Filter"><button aria-label="Count" onclick="this.dataset.at=Date.now();this.textContent=Number(this.textContent)+1">0</button><table>' +
+          Array.from({ length: rows }, (_, i) => '<tr><td>Record ' + i + '</td><td>Open</td></tr>').join('') +
+          '</table><input type="file" aria-label="Attachment"><select aria-label="State"><option>Open</option><option>Closed</option></select>' +
+          '<a href="/frame-newsletter" target="_blank">Details</a><a href="/payload" download="sample.txt">Export</a>' +
+          '<iframe title="Panel" src="/frame-newsletter"></iframe>'.repeat(frames),
+      )
+  }
+  const name = url.pathname.slice(1)
+  if (!['data', 'frames', 'frame-contact', 'frame-newsletter', 'common.js'].includes(name))
+    return res.writeHead(404).end()
+  try {
+    const js = name.endsWith('.js')
+    res.setHeader('content-type', js ? 'text/javascript' : 'text/html')
+    res.end(await fs.readFile(new URL(js ? name : name + '.html', pages)))
+  } catch {
+    res.writeHead(500).end()
+  }
+})
+const origin = 'http://127.0.0.1:' + (await listen(server))
+async function request(route, body) {
+  const response = await fetch('http://127.0.0.1:' + port + route, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(35000),
+  })
+  assert(response.ok, route + ' HTTP ' + response.status)
+  return response.json()
+}
+let relay, browser, id
+function startRelay() {
+  relay = spawn(process.execPath, [cli, 'serve', '--host', '127.0.0.1'], { cwd: temp, env, stdio: 'ignore' })
+}
+async function connected() {
+  let extension
+  for (let i = 0; i < 450 && !extension; i++) {
+    assert.equal(relay.exitCode, null, 'isolated relay exited')
+    extension = (await request('/extensions/status').catch(() => ({}))).extensions?.find((e) => e.inventoryReady)
+    if (!extension) await delay(100)
+  }
+  assert(extension, 'Extension did not connect')
+  assert.equal((await request('/version')).pid, relay.pid)
+  return extension
+}
+async function stopRelay() {
+  if (relay && relay.exitCode === null && relay.signalCode === null) {
+    const stopped = once(relay, 'exit')
+    relay.kill()
+    await stopped
+  }
+}
+const samples = {}
+let recording = false
+async function timed(name, fn) {
+  report.lastOperation = name
+  const start = performance.now()
+  const result = await fn()
+  if (recording) (samples[name] ??= []).push(+(performance.now() - start).toFixed(2))
+  return result
+}
+async function execute(code, sessionId = id) {
+  const result = await request('/cli/execute', { sessionId, code, cwd: temp, timeout: 30000 })
+  assert(!result.isError, result.text)
+  return result.text
+}
+const goto = (route) => execute('await state.p.goto(' + JSON.stringify(origin + route) + ')')
+// Refuse comparisons across different workload definitions, including the reused fixtures.
+const workload = createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url)))
+for (const name of ['data.html', 'frames.html', 'frame-contact.html', 'frame-newsletter.html', 'common.js']) {
+  workload.update(await fs.readFile(new URL(name, pages)))
+}
+const report = {
+  workload: workload.digest('hex'),
+  schema: 1,
+  rounds,
+  node: process.version,
+  platform: process.platform,
+  arch: process.arch,
+  driver: flags.has('--patchright') ? 'patchright' : 'playwright',
+  humanInput: flags.has('--human-input'),
+  cpu: os.cpus()[0].model,
+  extension: require('../extension/manifest.json').version,
+  revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  samples,
+  complete: false,
+}
+const reportDir = path.join(root, 'tmp', 'local-bench')
+const output = path.join(reportDir, Date.now() + '.json')
+try {
+  execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--config', 'vite.config.mts'], {
+    cwd: path.join(root, 'extension'),
+    env,
+    stdio: 'pipe',
+  })
+  await new Promise((resolve) => reservation.close(resolve))
+  startRelay()
+  browser = await chromium.launchPersistentContext(path.join(temp, 'profile'), {
+    channel: 'chromium',
+    headless: true,
+    executablePath: process.env.PLAYWRITER_TEST_BROWSER,
+    viewport: { width: 1280, height: 800 },
+    args: ['--load-extension=' + dist, '--disable-extensions-except=' + dist],
+  })
+  report.chrome = browser.browser().version()
+  await connected()
+  await mcp.connect(
+    new StdioClientTransport({ command: process.execPath, args: [cli], env, cwd: temp, stderr: 'inherit' }),
+  )
+  const create = async () =>
+    request('/cli/session/new', {
+      cwd: temp,
+      extensionId: (await request('/extensions/status')).extensions[0].extensionId,
+      humanInput: flags.has('--human-input'),
+      patchright: flags.has('--patchright'),
+      client: 'cli',
+    })
+  for (let i = 0; i <= rounds; i++) {
+    report.round = i
+    recording = i > 0
+    id = (await timed('session.create', create)).id
+    assert(id)
+    await timed('tab.create', () => execute('state.p = await context.newPage()'))
+    await timed('execute.noop', () => execute('return 42').then((t) => assert.match(t, /42/)))
+    for (const [size, route] of [
+      ['small', '/grid'],
+      ['large', '/grid?large'],
+      ['frames12', '/grid?frames'],
+    ]) {
+      await timed('navigate.' + size, () => goto(route))
+      await timed('snapshot.' + size, () =>
+        execute('return String(await snapshot({page:state.p,showDiffSinceLastCall:false})).slice(0,500)').then((t) =>
+          assert.match(t, /Ledger|Filter/),
+        ),
+      )
+      const clickStart = Date.now()
+      await timed('click.' + size, () => execute('await state.p.getByRole("button",{name:"Count",exact:true}).click()'))
+      const clickEnd = Date.now()
+      const eventText = await execute(
+        'return await state.p.getByRole("button",{name:"Count",exact:true}).getAttribute("data-at")',
+      )
+      const eventTime = Number(eventText.match(/\d{13}/)?.[0])
+      assert(eventTime >= clickStart && eventTime <= clickEnd, 'Click event outside measured interval')
+      if (recording) {
+        ;(samples['clickDelivery.' + size] ??= []).push(eventTime - clickStart)
+        ;(samples['clickFeedback.' + size] ??= []).push(clickEnd - eventTime)
+      }
+      assert.match(
+        await execute('return await state.p.getByRole("button",{name:"Count",exact:true}).textContent()'),
+        /1/,
+      )
+    }
+    await timed('input.fill', () => execute('await state.p.getByLabel("Filter").fill("sample")'))
+    assert.match(await execute('return await state.p.getByLabel("Filter").inputValue()'), /sample/)
+    await timed('input.select', () =>
+      execute('await state.p.getByLabel("State",{exact:true}).selectOption({label:"Closed"})'),
+    )
+    assert.match(await execute('return await state.p.getByLabel("State",{exact:true}).inputValue()'), /Closed/)
+    await timed('input.upload', () =>
+      execute(
+        'await state.p.getByLabel("Attachment").setInputFiles({name:"sample.txt",mimeType:"text/plain",buffer:Buffer.from("sample")})',
+      ),
+    )
+    assert.match(await execute('return await state.p.getByLabel("Attachment").evaluate(el=>el.files[0].size)'), /6/)
+    await timed('tab.popup', () =>
+      execute(`
+      const opened = state.p.waitForEvent("popup")
+      await state.p.getByRole("link",{name:"Details"}).click()
+      state.popup = await opened
+      await state.popup.getByRole("checkbox").waitFor()
+    `),
+    )
+    await execute('await state.popup.close()')
+    await goto('/frames')
+    const box = 'state.p.frameLocator("iframe").frameLocator("iframe").getByRole("checkbox")'
+    await timed('frame.check', () => execute('await ' + box + '.check()'))
+    assert.match(await execute('return await ' + box + '.isChecked()'), /true/)
+    await goto('/data')
+    await timed('virtual.select', () =>
+      execute('await state.p.getByRole("button",{name:"Select record 1",exact:true}).click()'),
+    )
+    assert.match(await execute('return await state.p.locator("#record-status").textContent()'), /Opened record 1/)
+    await timed('virtual.scroll.select', () =>
+      execute(`
+      await state.p.locator('#records').evaluate(el => { el.scrollTop = 36000 })
+      await state.p.getByRole('button',{name:'Select record 1001',exact:true}).click()
+    `),
+    )
+    assert.match(await execute('return await state.p.locator("#record-status").textContent()'), /Opened record 1001/)
+    await execute('await state.p.locator("#records").evaluate(el=>{el.scrollTop=0})')
+    await timed('screenshot.png', () =>
+      execute('return (await state.p.screenshot()).length > 1000').then((t) => assert.match(t, /true/)),
+    )
+    await timed('cli.execute', async () => {
+      const { stdout } = await promisify(execFile)(process.execPath, [cli, '-s', String(id), '-e', 'return 42'], {
+        cwd: temp,
+        env,
+        timeout: 35000,
+      })
+      assert.match(stdout, /42/)
+    })
+    await timed('mcp.execute', async () => {
+      const reply = await mcp.callTool({ name: 'execute', arguments: { session: String(id), code: 'return 42' } })
+      assert(!reply.isError)
+      assert(reply.content.some((item) => item.type === 'text' && item.text.includes('42')))
+    })
+    await timed('network.burst', () =>
+      execute(
+        'return await state.p.evaluate(async()=> (await Promise.all(Array.from({length:24},async()=> (await fetch("/payload")).text()))).filter(t=>t==="sample").length)',
+      ).then((t) => assert.match(t, /24/)),
+    )
+    const logfile = path.join(temp, 'rotation-' + i + '.jsonl')
+    const logger = createCdpLogger({ logFilePath: logfile, maxEntries: 1000 })
+    const entry = {
+      timestamp: '2000-01-01',
+      direction: 'from-extension',
+      message: { method: 'Runtime.consoleAPICalled', params: { text: 'a'.repeat(512) } },
+    }
+    await timed('log.serialize.flush.rotate', async () => {
+      for (let n = 0; n < 1200; n++) logger.log(entry)
+      await logger.flush()
+    })
+    assert.equal((await fs.readFile(logfile, 'utf8')).trim().split('\n').length, 500)
+    const capture = await timed('recorder.start', () => request('/recorder/start', { sessionId: id }))
+    assert(capture.recordingId)
+    await timed('recorder.click', () =>
+      execute('await state.p.getByRole("button",{name:"Select record 2",exact:true}).click()'),
+    )
+    const saved = await timed('recorder.stop', () => request('/recorder/stop', { recordingId: capture.recordingId }))
+    assert(saved.eventCount > 0)
+    const events = JSON.parse(await fs.readFile(saved.filePath, 'utf8'))
+    assert(
+      events.some((event) => event.type === 'action'),
+      'Expected a recorded input action',
+    )
+    await timed('video.start', () =>
+      execute('state.video = await recording.start({page:state.p,outputPath:"sample.webm",codec:"av1",frameRate:15})'),
+    )
+    await execute('await state.p.getByRole("button",{name:"Select record 3",exact:true}).click()')
+    await timed('video.stop', () =>
+      execute('return (await state.video.stop()).size > 0').then((t) => assert.match(t, /true/)),
+    )
+    const second = (await create()).id
+    await timed('sessions.parallel', async () => {
+      const results = await Promise.all([execute('return await state.p.title()'), execute('return 42', second)])
+      assert.match(results[0], /Data desk/)
+      assert.match(results[1], /42/)
+    })
+    await timed('execute.error.recover', async () => {
+      const failed = await request('/cli/execute', {
+        sessionId: id,
+        cwd: temp,
+        code: 'throw new Error("fixture failure")',
+        timeout: 3000,
+      })
+      assert(failed.isError)
+      assert.match(failed.text, /fixture failure/)
+      assert.match(await execute('return await state.p.title()'), /Data desk/)
+    })
+    assert.match(
+      await timed('session.isolation', () =>
+        execute('return context.pages().some(p=>p.url().endsWith("/data"))', second),
+      ),
+      /false/,
+    )
+    await timed('relay.restart.reconnect', async () => {
+      await stopRelay()
+      startRelay()
+      await connected()
+      assert.match(await execute('return context.pages().some(p=>p.url().endsWith("/data"))'), /true/)
+      assert.match(await execute('return context.pages().some(p=>p.url().endsWith("/data"))', second), /false/)
+      assert.match(await execute('return typeof state.p'), /undefined/)
+    })
+    await request('/cli/session/delete', { sessionId: second })
+    await timed('session.close', () => request('/cli/session/delete', { sessionId: id, closeCreatedTabs: true }))
+    console.log(i ? 'Sample ' + i + ' / ' + rounds : 'Warm-up passed')
+  }
+  delete report.round
+  delete report.lastOperation
+  report.complete = true
+} finally {
+  await mcp.close()
+  await browser?.close()
+  await stopRelay()
+  server.close()
+  reservation.close()
+  await fs.rm(temp, { recursive: true, force: true, maxRetries: 3 })
+  await fs.mkdir(reportDir, { recursive: true })
+  await fs.writeFile(output, JSON.stringify(report, null, 2))
+  console.log(output)
+}
+for (const [name, values] of Object.entries(samples)) {
+  const sorted = [...values].sort((a, b) => a - b)
+  console.log(
+    name,
+    'p50',
+    sorted[Math.ceil(sorted.length * 0.5) - 1],
+    'p95',
+    sorted[Math.ceil(sorted.length * 0.95) - 1],
+    'ms',
+  )
+}

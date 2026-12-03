@@ -58,6 +58,8 @@ node ./playwriter/bin.js --help
 
 Load `extension/dist` as an unpacked extension. To put `better-playwriter` on your `PATH`, run `npm link` from `playwriter/`. The [Chrome Web Store runbook](./docs/chrome-web-store.md) covers packaging, the first submission, and automated updates.
 
+Run the [local performance benchmark](benchmarks/local/README.md) to measure the relay, executor and extension together in a temporary browser profile.
+
 ## Local data and remote connections
 
 The fork's default relay port is `19989` and its data directory is `~/.better-playwriter`. `better-playwriter logfile` shows the relay and CDP log paths. Logs, screenshots, and recordings can contain data from the browser. Keep them private.
