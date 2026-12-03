@@ -989,10 +989,21 @@ export async function describeChildFrames(page: Page): Promise<string> {
       // Two frames deep: chain the parent's frameLocator when both frames have a title or name.
       const parentTitled = depth === 2 && titled ? await parent!.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '') : ''
       const reach = titled && depth === 1 ? `page.frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : titled && parentTitled ? `page.frameLocator(${JSON.stringify(`iframe[${parentTitled}]`)}).frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : `page.frames()[${index}]`
-      return `[iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}. Read it with snapshot({ page, frame: ${reach} }); act in it with ${reach}.getByRole(…)]`
+      const description = `iframe${label ? ` ${JSON.stringify(String(label).slice(0, 60))}` : ''} not included${where}: ${url}${has}`
+      return { description, reach, index }
     }),
   )
-  return notes.filter(Boolean).slice(0, 6).join('\n')
+  const visible = notes.filter((note) => note !== '')
+  const first = visible[0]
+  if (!first) return ''
+  if (visible.length === 1) {
+    return `[${first.description}. Read it with snapshot({ page, frame: ${first.reach} }); act in it with ${first.reach}.getByRole(…)]`
+  }
+  const rows = visible.slice(0, 6).map(({ description, reach, index }) => {
+    const frame = visible.some((note) => note.index !== index && note.reach === reach) ? `page.frames()[${index}]` : reach
+    return `[${description}; frame: ${frame}]`
+  })
+  return [...rows, '[Use snapshot({ page, frame }) or frame.getByRole(…).]'].join('\n')
 }
 
 /**

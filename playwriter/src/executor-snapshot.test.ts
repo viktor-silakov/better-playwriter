@@ -1451,6 +1451,26 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(ms).toBeLessThan(12000)
   }, 90000)
 
+  it('lists repeated frame titles with distinct usable frames and one hint', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      await p.setContent(['First', 'Second'].map(text => '<iframe title="Panel" srcdoc="<button>'+text+'</button>"></iframe>').join(''))
+      await p.frameLocator('iframe').last().getByRole('button').waitFor()
+      const view = await snapshot({page:p})
+      const buttons = []
+      for (const match of view.matchAll(/; frame: page\\.frames\\(\\)\\[(\\d+)\\]/g)) {
+        buttons.push(await p.frames()[Number(match[1])].getByRole('button').textContent())
+      }
+      await p.close()
+      return JSON.stringify({view, buttons})
+    `)
+    expect(result.isError).toBe(false)
+    expect(result.text.match(/snapshot\(\{ page, frame \}\)/g)).toHaveLength(1)
+    expect(result.text).toContain('First')
+    expect(result.text).toContain('Second')
+    expect(JSON.parse(result.text.split('[return value] ')[1]!).buttons.sort()).toEqual(['First', 'Second'])
+  })
+
   it('names visible iframes that a page snapshot does not include', async () => {
     const server = await createSimpleServer({
       routes: {
