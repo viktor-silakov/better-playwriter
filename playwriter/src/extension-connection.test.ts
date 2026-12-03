@@ -1659,3 +1659,40 @@ describe('Extension toolbar icons', () => {
     }
   }, 60000)
 })
+
+it.each(['transient', 'cancel', 'close'] as const)('restores a tab after restart according to its state: %s', async (mode) => {
+  const port = 19998
+  const ctx = await setupTestContext({ port, tempDirPrefix: 'pw-restore-', toggleExtension: true })
+  try {
+    const worker = await getExtensionServiceWorker(ctx.browserContext)
+    const tabId = await worker.evaluate(() => [...globalThis.getExtensionState().tabs.keys()][0]!)
+    ctx.relayServer.close()
+    await expect.poll(() => worker.evaluate(() => globalThis.getExtensionState().connectionState)).not.toBe('connected')
+    await worker.evaluate(async ({ mode, tabId }) => {
+      if (mode === 'close') {
+        await chrome.tabs.remove(tabId)
+        return
+      }
+      const original = chrome.debugger.attach
+      Object.defineProperty(chrome.debugger, 'attach', {
+        configurable: true,
+        value: async () => {
+          Object.defineProperty(chrome.debugger, 'attach', { configurable: true, value: original })
+          if (mode === 'cancel') {
+            const test = globalThis as typeof globalThis & { simulateDebuggerCancellation(id: number): void }
+            test.simulateDebuggerCancellation(tabId)
+          }
+          throw new Error('Transient debugger attachment failure')
+        },
+      })
+    }, { mode, tabId })
+    ctx.relayServer = await startPlayWriterCDPRelayServer({ port })
+    await expect.poll(async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/extension/status`)
+      const status = await response.json() as { inventoryReady: boolean; activeTargets: number }
+      return [status.inventoryReady, status.activeTargets]
+    }, { timeout: 15000 }).toEqual([true, mode === 'transient' ? 1 : 0])
+  } finally {
+    await cleanupTestContext(ctx, null)
+  }
+}, 90000)

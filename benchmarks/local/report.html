@@ -409,6 +409,11 @@
       const warmFailures = warm ? Object.values(warm.groups).reduce((s, g) => s + g.failed, 0) : 0
       el('context').textContent = [
         status,
+        r.creditFailure && 'Последний завершённый шаг: ' + (r.creditFailure.lastCompleted ?? 'неизвестен') +
+          ', выполнялся: ' + (r.creditFailure.attempted ?? 'неизвестен'),
+        r.creditFailure?.form && 'Баланс: ' + r.creditFailure.form.balance + ', записей: ' + r.creditFailure.form.entries +
+          ', поле суммы: ' + (r.creditFailure.form.hasAmount ? 'есть' : 'нет') +
+          ', отказ показан: ' + (r.creditFailure.form.declined ? 'да' : 'нет'),
         r.decision.version ? 'Версия v' + r.decision.version : '',
         r.decision.reason,
         Number.isFinite(r.decision.gain) ? r.decision.target + ' · выигрыш ' + fmt(r.decision.gain, 1) + '%' : '',

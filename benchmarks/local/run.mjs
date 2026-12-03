@@ -159,6 +159,29 @@ async function execute(code, sessionId = id) {
   return result.text
 }
 const goto = (route) => execute('await state.p.goto(' + JSON.stringify(origin + route) + ')')
+const creditSteps = [
+  ['open-deposit', `await p.getByRole('button',{name:'Add credit'}).click()`],
+  ['wait-deposit', `await p.getByRole('button',{name:'Deposit',exact:true}).waitFor()`],
+  ['fill-deposit', `await p.getByLabel('Amount').fill('5')`],
+  ['submit-deposit', `await p.getByRole('button',{name:'Deposit',exact:true}).click()`],
+  ['open-redemption', `await p.getByRole('button',{name:'Redeem credit'}).click()`],
+  ['wait-redemption', `await redeem.waitFor()`],
+  ['fill-excess', `await p.getByLabel('Amount').fill('22')`],
+  ['submit-excess', `await redeem.click()`],
+  ['wait-decline', `await p.getByText('Insufficient credit',{exact:true}).waitFor()`],
+  ['verify-decline', `if (await p.locator('#balance').textContent() !== '21' || await p.locator('#activity li').count() !== 2)
+    throw Error('Declined redemption changed account')`],
+  ['fill-redemption', `await p.getByLabel('Amount').fill('3')`],
+  ['submit-redemption', `await redeem.click()`],
+  ['wait-entry', `await p.getByText('Redeem · -3',{exact:true}).waitFor()`],
+  ['verify-balance', `if (await p.locator('#balance').textContent() !== '18' || await p.locator('#activity li').count() !== 3)
+    throw Error('Unexpected account activity')`],
+]
+const creditCode = [
+  'const p = state.p',
+  "const redeem = p.getByRole('button',{name:'Redeem',exact:true})",
+  ...creditSteps.map(([, code], i) => 'state.creditStep = ' + i + '\n' + code),
+].join('\n')
 // Refuse comparisons across different workload definitions, including the reused fixtures.
 const workload = createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url)))
 for (const name of [
@@ -300,28 +323,29 @@ try {
         throw Error('Receipt and account disagree')
     `),
     )
-    await timed('supplies.credit', () =>
-      execute(`
-      const p = state.p
-      await p.getByRole('button',{name:'Add credit'}).click()
-      await p.getByRole('button',{name:'Deposit',exact:true}).waitFor()
-      await p.getByLabel('Amount').fill('5')
-      await p.getByRole('button',{name:'Deposit',exact:true}).click()
-      await p.getByRole('button',{name:'Redeem credit'}).click()
-      const redeem = p.getByRole('button',{name:'Redeem',exact:true})
-      await redeem.waitFor()
-      await p.getByLabel('Amount').fill('22')
-      await redeem.click()
-      await p.getByText('Insufficient credit',{exact:true}).waitFor()
-      if (await p.locator('#balance').textContent() !== '21' || await p.locator('#activity li').count() !== 2)
-        throw Error('Declined redemption changed account')
-      await p.getByLabel('Amount').fill('3')
-      await redeem.click()
-      await p.getByText('Redeem · -3',{exact:true}).waitFor()
-      if (await p.locator('#balance').textContent() !== '18' || await p.locator('#activity li').count() !== 3)
-        throw Error('Unexpected account activity')
-    `),
-    )
+    try {
+      await timed('supplies.credit', () => execute(creditCode))
+    } catch (error) {
+      // A timed-out script may have committed a transaction. Inspect without replaying it.
+      const progress = await relayRequest('/cli/execute', {
+        sessionId: id, cwd: temp, code: 'return state.creditStep', timeout: 2000,
+      }, 3000).catch(() => null)
+      const match = !progress?.isError && /\[return value\] (\d+)$/.exec(progress?.text ?? '')
+      const index = match ? Number(match[1]) : -1
+      const fixture = browser.pages().find((p) => p.url() === origin + '/supplies')
+      const form = await fixture?.locator('body').evaluate((body) => ({
+        balance: Number(body.querySelector('#balance')?.value),
+        entries: body.querySelectorAll('#activity li').length,
+        hasAmount: Boolean(body.querySelector('#panel input')),
+        declined: body.querySelector('#result')?.textContent === 'Insufficient credit',
+      }), undefined, { timeout: 2000 }).catch(() => null)
+      report.creditFailure = {
+        lastCompleted: creditSteps[index - 1]?.[0] ?? null,
+        attempted: creditSteps[index]?.[0] ?? null,
+        form: form ?? null,
+      }
+      throw error
+    }
     await goto('/frames')
     const box = 'state.p.frameLocator("iframe").frameLocator("iframe").getByRole("checkbox")'
     await timed('frame.check', () => execute('await ' + box + '.check()'))

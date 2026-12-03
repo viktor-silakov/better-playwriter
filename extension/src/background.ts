@@ -2677,14 +2677,14 @@ async function announceConnectedTabsToLocalRelay(socket = connectionManager.ws):
 
 async function completeLocalRelayHandshake(socket: WebSocket): Promise<void> {
   await announceConnectedTabsToLocalRelay(socket)
-  await reattachConnectingTabsToLocalRelay()
+  await reattachConnectingTabsToLocalRelay(socket)
   if (connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN) {
     throw new Error('Local relay connection changed during target inventory')
   }
   socket.send(JSON.stringify({ method: 'ready' }))
 }
 
-async function reattachConnectingTabsToLocalRelay(): Promise<void> {
+async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<void> {
   const tabsToReattach = Array.from(store.getState().tabs.entries())
     .filter(([_, tab]) => tab.state === 'connecting')
     .map(([tabId]) => tabId)
@@ -2695,12 +2695,21 @@ async function reattachConnectingTabsToLocalRelay(): Promise<void> {
       if (!currentTab || currentTab.state !== 'connecting') {
         return
       }
-      try {
-        await chrome.tabs.get(tabId)
-        await attachTab(tabId)
-        logger.debug('Successfully re-attached tab:', tabId)
-      } catch (error) {
-        logger.debug('Failed to re-attach tab:', tabId, error instanceof Error ? error.message : String(error))
+      const signal = debuggerCancellation.signal
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await sleep(100)
+        try {
+          await chrome.tabs.get(tabId)
+          if (signal.aborted || connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN ||
+              store.getState().tabs.get(tabId) !== currentTab) return
+          await attachTab(tabId, { signal })
+          logger.debug('Successfully re-attached tab:', tabId)
+          return
+        } catch (error) {
+          logger.debug('Failed to re-attach tab:', tabId, error instanceof Error ? error.message : String(error))
+        }
+      }
+      if (connectionManager.ws === socket && socket.readyState === WebSocket.OPEN && store.getState().tabs.get(tabId) === currentTab) {
         store.setState((state) => {
           const newTabs = new Map(state.tabs)
           newTabs.delete(tabId)
