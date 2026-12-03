@@ -69,7 +69,7 @@ const server = http.createServer(async (req, res) => {
       )
   }
   const name = url.pathname.slice(1)
-  if (!['data', 'frames', 'frame-contact', 'frame-newsletter', 'common.js'].includes(name))
+  if (!['data', 'frames', 'frame-contact', 'frame-newsletter', 'supplies', 'common.js'].includes(name))
     return res.writeHead(404).end()
   try {
     const js = name.endsWith('.js')
@@ -129,7 +129,14 @@ async function execute(code, sessionId = id) {
 const goto = (route) => execute('await state.p.goto(' + JSON.stringify(origin + route) + ')')
 // Refuse comparisons across different workload definitions, including the reused fixtures.
 const workload = createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url)))
-for (const name of ['data.html', 'frames.html', 'frame-contact.html', 'frame-newsletter.html', 'common.js']) {
+for (const name of [
+  'data.html',
+  'frames.html',
+  'frame-contact.html',
+  'frame-newsletter.html',
+  'supplies.html',
+  'common.js',
+]) {
   workload.update(await fs.readFile(new URL(name, pages)))
 }
 const report = {
@@ -233,6 +240,47 @@ try {
     `),
     )
     await execute('await state.popup.close()')
+    await goto('/supplies')
+    await timed('supplies.reserve', () =>
+      execute(`
+      const p = state.p
+      await p.getByLabel('Order by').selectOption({label:'Price'})
+      const row = p.getByRole('row').nth(1)
+      if (!(await row.innerText()).includes('Paper roll')) throw Error('Expected lowest price first')
+      await row.getByRole('button',{name:'Add'}).click()
+      if (await p.locator('#total').textContent() !== '4') throw Error('Unexpected basket total')
+      await p.getByLabel('Pickup desk').selectOption({label:'Workshop'})
+      await p.getByRole('button',{name:'Reserve'}).click()
+      await p.getByText('Enter a collection code',{exact:true}).waitFor()
+      await p.getByLabel('Collection code').fill('R42')
+      await p.getByRole('button',{name:'Reserve'}).click()
+      await p.getByText('Reserved for R42 at Workshop',{exact:true}).waitFor()
+      if (await p.locator('#balance').textContent() !== '16' || await p.locator('#total').textContent() !== '0')
+        throw Error('Receipt and account disagree')
+    `),
+    )
+    await timed('supplies.credit', () =>
+      execute(`
+      const p = state.p
+      await p.getByRole('button',{name:'Add credit'}).click()
+      await p.getByRole('button',{name:'Deposit',exact:true}).waitFor()
+      await p.getByLabel('Amount').fill('5')
+      await p.getByRole('button',{name:'Deposit',exact:true}).click()
+      await p.getByRole('button',{name:'Redeem credit'}).click()
+      const redeem = p.getByRole('button',{name:'Redeem',exact:true})
+      await redeem.waitFor()
+      await p.getByLabel('Amount').fill('22')
+      await redeem.click()
+      await p.getByText('Insufficient credit',{exact:true}).waitFor()
+      if (await p.locator('#balance').textContent() !== '21' || await p.locator('#activity li').count() !== 2)
+        throw Error('Declined redemption changed account')
+      await p.getByLabel('Amount').fill('3')
+      await redeem.click()
+      await p.getByText('Redeem · -3',{exact:true}).waitFor()
+      if (await p.locator('#balance').textContent() !== '18' || await p.locator('#activity li').count() !== 3)
+        throw Error('Unexpected account activity')
+    `),
+    )
     await goto('/frames')
     const box = 'state.p.frameLocator("iframe").frameLocator("iframe").getByRole("checkbox")'
     await timed('frame.check', () => execute('await ' + box + '.check()'))

@@ -17,10 +17,13 @@ The default driver is Playwright with human input off. To measure another config
 | DOM size and frame count | Navigate to a local ledger with 10 rows, 1,000 rendered rows, or 10 rows plus 12 same-origin frames. Take a fresh interactive snapshot and verify its content. Click a counter and verify it changed. |
 | Click latency | Total HTTP execute duration, time from request initiation to the page's click handler, and time from handler to response. The latter two use the same machine's millisecond wall clock. They include transport and scheduling. |
 | Forms and lists | Fill and read a field, select an option, attach an in-memory file, open and inspect a popup, check a checkbox two frames deep, select a visible record, then scroll a 5,000-record virtual list and select a newly rendered record. Verify DOM outcomes. |
+| Supply counter | Sort stock, reserve the lowest-priced item, correct an incomplete collection form and verify the receipt, basket and balance. Switch credit operations, reject an overdraft and verify a successful redemption against account history. Pickup options and the replacement credit form appear asynchronously. Each timing covers a full workflow. |
 | Capture | Capture a PNG and check its byte count. Start the action recorder, click and stop it, checking the saved action event. Start native AV1 recording, act, stop and verify nonempty output. Media stays in the temporary workspace. |
 | Network and logging | Fetch 24 loopback responses concurrently and validate all bodies. Separately run the production CDP logger through 1,200 synthetic messages, flush and rotate, and check the 500 retained entries. The logger timing covers one complete batch. |
 | Errors and concurrency | Execute concurrently in two sessions. Throw a fixture error and verify the original tab responds on the next execute. Check that another session cannot see the owned tab. |
 | Recovery and teardown | Stop the owned relay process, start a new one, wait for extension inventory, verify the original session sees its tab, its JS state cleared, and the other session still cannot see that tab. Delete sessions with tab cleanup. |
+
+To try the supply counter by hand, run `node benchmarks/agent-bench/server.mjs` from the repository root and open `http://127.0.0.1:18080/supplies`.
 
 ## Compare revisions
 

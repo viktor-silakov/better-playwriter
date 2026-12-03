@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Supply counter</title>
+    <style>
+      body {
+        font:
+          16px system-ui,
+          sans-serif;
+        color: #252822;
+        background: #f4f5ef;
+        margin: 2rem auto;
+        max-width: 48rem;
+        padding: 0 1rem;
+      }
+      section {
+        background: white;
+        border: 1px solid #d5d8cb;
+        padding: 1rem 1.5rem;
+        margin: 1rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        margin: 1rem 0;
+      }
+      td,
+      th {
+        text-align: left;
+        padding: 0.5rem;
+        border-bottom: 1px solid #ddd;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        padding: 0.3rem 0.6rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Supply counter</h1>
+      <section>
+        <h2>Catalog</h2>
+        <label
+          >Order by
+          <select id="order">
+            <option>Item</option>
+            <option>Price</option>
+          </select></label
+        >
+        <table>
+          <thead>
+            <tr>
+              <th>Item</th>
+              <th>Price</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="items"></tbody>
+        </table>
+        <h3>Basket</h3>
+        <ul id="basket"></ul>
+        <p>Total <output id="total">0</output> credits</p>
+        <form id="checkout">
+          <label
+            >Pickup desk
+            <select name="desk" required>
+              <option value="">Choose a desk</option>
+            </select></label
+          >
+          <label>Collection code <input name="code" aria-describedby="notice" /></label> <button>Reserve</button>
+        </form>
+        <p id="notice" role="status"></p>
+      </section>
+      <section>
+        <h2>Store credit</h2>
+        <p>Available <output id="balance">20</output> credits</p>
+        <button id="fund">Add credit</button> <button id="take">Redeem credit</button>
+        <div id="panel"></div>
+        <p id="result" role="status"></p>
+        <h3>Activity</h3>
+        <ol id="activity"></ol>
+      </section>
+    </main>
+    <script>
+      const byId = (id) => document.getElementById(id)
+      const stock = [
+        { name: 'Binding cord', price: 9 },
+        { name: 'Paper roll', price: 4 },
+        { name: 'Stamp pad', price: 7 },
+      ]
+      const cart = []
+      let credit = 20
+      function drawBasket() {
+        byId('basket').replaceChildren(
+          ...cart.map((item) => {
+            const line = document.createElement('li')
+            line.textContent = item.name
+            return line
+          }),
+        )
+        byId('total').value = cart.reduce((sum, item) => sum + item.price, 0)
+      }
+      function drawCatalog() {
+        const sorted = stock
+          .slice()
+          .sort((a, b) => (byId('order').value === 'Price' ? a.price - b.price : a.name.localeCompare(b.name)))
+        const body = byId('items')
+        body.replaceChildren()
+        for (const item of sorted) {
+          const row = body.insertRow()
+          row.insertCell().textContent = item.name
+          row.insertCell().textContent = item.price
+          const add = document.createElement('button')
+          add.textContent = 'Add'
+          add.onclick = () => {
+            cart.push(item)
+            drawBasket()
+          }
+          row.insertCell().append(add)
+        }
+      }
+      function post(label, delta) {
+        credit += delta
+        byId('balance').value = credit
+        const line = document.createElement('li')
+        line.textContent = label + ' · ' + delta
+        byId('activity').append(line)
+      }
+      byId('order').onchange = drawCatalog
+      drawCatalog()
+      setTimeout(() => {
+        const desk = byId('checkout').elements.desk
+        for (const name of ['Front desk', 'Workshop']) desk.add(new Option(name, name))
+      }, 450)
+      byId('checkout').onsubmit = (event) => {
+        event.preventDefault()
+        const code = event.currentTarget.elements.code
+        const total = Number(byId('total').value)
+        code.setAttribute('aria-invalid', String(!code.value.trim()))
+        if (!code.value.trim()) byId('notice').textContent = 'Enter a collection code'
+        else if (!cart.length) byId('notice').textContent = 'Choose an item'
+        else if (total > credit) byId('notice').textContent = 'Insufficient credit'
+        else {
+          post('Reservation', -total)
+          byId('notice').textContent =
+            'Reserved for ' + code.value.trim() + ' at ' + event.currentTarget.elements.desk.value
+          cart.length = 0
+          drawBasket()
+        }
+      }
+      let transition
+      function openPanel(redeem) {
+        clearTimeout(transition)
+        transition = setTimeout(() => {
+          const verb = redeem ? 'Redeem' : 'Deposit'
+          byId('panel').innerHTML =
+            '<form><label>Amount <input type="number" min="1" required></label> <button></button></form>'
+          const form = byId('panel').firstElementChild
+          form.querySelector('button').textContent = verb
+          byId('result').textContent = ''
+          form.onsubmit = (event) => {
+            event.preventDefault()
+            const amount = form.querySelector('input').valueAsNumber
+            if (redeem && amount > credit) byId('result').textContent = 'Insufficient credit'
+            else {
+              post(verb, redeem ? -amount : amount)
+              byId('result').textContent = 'Balance updated'
+              form.reset()
+            }
+          }
+        }, 350)
+      }
+      byId('fund').onclick = () => openPanel(false)
+      byId('take').onclick = () => openPanel(true)
+    </script>
+  </body>
+</html>
