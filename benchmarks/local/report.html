@@ -212,6 +212,10 @@
         </table>
       </div>
     </section>
+    <section id="restarts" hidden>
+      <h2>Трассы перезапуска relay</h2>
+      <div id="restartRows"></div>
+    </section>
     <section id="next">
       <h2>Следующие шаги</h2>
       <p class="sub">Выберите эксперименты для следующей итерации и передайте выбор в этот чат.</p>
@@ -336,6 +340,20 @@
         el('baseline').value = (earlier.find(([, b]) => b.time === r.decision.base) ||
           earlier.find(([, b]) => b.revision !== r.revision) ||
           earlier[0])[0]
+      const traces = r.restartTraces || []
+      el('restarts').hidden = !traces.length
+      el('restartRows').innerHTML = traces.map((trace) => {
+        const title = (trace.round ? 'Раунд ' + trace.round : 'Прогрев') + ' · ' + fmt(trace.durationMs) + ' мс · ' +
+          (trace.complete ? 'завершён' : 'сбой')
+        const rows = trace.events.map((event) => '<li>' + esc(event.phase) + ' · ' +
+          fmt(event.ms) + (event.count > 1 ? '–' + fmt(event.lastMs) + ' мс · опросов ' + fmt(event.count) : ' мс') +
+          (Number.isInteger(event.tabs) ? ' · вкладок ' + fmt(event.tabs) : '') + '</li>').join('')
+        const flag = (value) => value == null ? '—' : value ? 'да' : 'нет'
+        const ownership = 'Вкладка в первом ответе владельца / другой сессии: ' +
+          flag(trace.ownerSawTab) + ' / ' + flag(trace.otherSawTab) +
+          '. Назначение вкладки в relay после проверки: ' + flag(trace.relayAssignedOwner) + ' / ' + flag(trace.relayAssignedOther) + '.'
+        return '<details><summary>' + esc(title) + '</summary><ol>' + rows + '</ol><p>' + ownership + '</p></details>'
+      }).join('')
       renderSteps(r)
       refresh()
     }

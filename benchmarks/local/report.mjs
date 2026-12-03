@@ -48,6 +48,7 @@ export async function writeReport(dir) {
       complete: r.complete,
       samples: r.samples,
       commandRounds: r.commandRounds,
+      restartTraces: r.restartTraces,
       round: r.round,
       last: r.lastOperation,
     })

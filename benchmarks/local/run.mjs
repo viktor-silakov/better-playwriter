@@ -28,6 +28,8 @@ assert(
 )
 const rounds = Number(process.argv[2] ?? 7)
 assert(Number.isSafeInteger(rounds) && rounds > 0, 'Expected a positive sample count')
+const traceThreshold = Number(process.env.BENCH_RESTART_TRACE_MS ?? 1500)
+assert(Number.isFinite(traceThreshold) && traceThreshold >= 0, 'Expected a nonnegative restart trace threshold')
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'local-bench-'))
 const dist = path.join(temp, 'extension')
 const cli = path.join(root, 'playwriter/bin.js')
@@ -92,12 +94,12 @@ function request(route, body, expectedError = false) {
     expectedError,
   )
 }
-async function relayRequest(route, body) {
+async function relayRequest(route, body, timeoutMs = 35000) {
   const response = await fetch('http://127.0.0.1:' + port + route, {
     method: body ? 'POST' : 'GET',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(35000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   assert(response.ok, route + ' HTTP ' + response.status)
   return response.json()
@@ -106,15 +108,20 @@ let relay, browser, id
 function startRelay() {
   relay = spawn(process.execPath, [cli, 'serve', '--host', '127.0.0.1'], { cwd: temp, env, stdio: 'ignore' })
 }
-async function connected() {
+async function connected(mark = () => {}) {
   let extension
   for (let i = 0; i < 450 && !extension; i++) {
     assert.equal(relay.exitCode, null, 'isolated relay exited')
-    extension = (await request('/extensions/status').catch(() => ({}))).extensions?.find((e) => e.inventoryReady)
+    const status = await request('/extensions/status').catch(() => null)
+    extension = status?.extensions?.find((e) => e.inventoryReady)
+    const observed = extension ?? status?.extensions?.[0]
+    const phase = observed ? (extension ? 'inventory-ready' : 'inventory-pending') : (status ? 'extension-offline' : 'status-unavailable')
+    mark(phase, observed?.activeTabs)
     if (!extension) await delay(100)
   }
   assert(extension, 'Extension did not connect')
   assert.equal((await request('/version')).pid, relay.pid)
+  mark('relay-verified')
   return extension
 }
 async function stopRelay() {
@@ -183,6 +190,7 @@ const report = {
   revision,
   samples,
   commandRounds: [],
+  restartTraces: [],
   tokenizer: 'o200k_base',
   complete: false,
 }
@@ -425,14 +433,54 @@ try {
       ),
       /false/,
     )
-    await timed('relay.restart.reconnect', async () => {
-      await stopRelay()
-      startRelay()
-      await connected()
-      assert.match(await execute('return context.pages().some(p=>p.url().endsWith("/data"))'), /true/)
-      assert.match(await execute('return context.pages().some(p=>p.url().endsWith("/data"))', second), /false/)
-      assert.match(await execute('return typeof state.p'), /undefined/)
-    })
+    const restart = { round: i, thresholdMs: traceThreshold, events: [], complete: false }
+    const restartStart = performance.now()
+    const mark = (phase, tabs) => {
+      const ms = Math.round(performance.now() - restartStart)
+      const last = restart.events.at(-1)
+      if (last?.phase === phase && last.tabs === tabs) {
+        last.lastMs = ms
+        last.count++
+      } else {
+        restart.events.push({ phase, tabs, ms, lastMs: ms, count: 1 })
+      }
+    }
+    try {
+      await timed('relay.restart.reconnect', async () => {
+        mark('stop')
+        await stopRelay()
+        mark('spawn')
+        startRelay()
+        await connected(mark)
+        mark('check-owner')
+        const owner = await execute('return context.pages().some(p=>p.url().endsWith("/data"))')
+        restart.ownerSawTab = /true/.test(owner)
+        assert.match(owner, /true/)
+        mark('check-isolation')
+        const other = await execute('return context.pages().some(p=>p.url().endsWith("/data"))', second)
+        restart.otherSawTab = /true/.test(other)
+        assert.match(other, /false/)
+        mark('check-state')
+        assert.match(await execute('return typeof state.p'), /undefined/)
+        restart.complete = true
+      })
+    } finally {
+      restart.durationMs = Math.round(performance.now() - restartStart)
+      if (!restart.complete || restart.durationMs >= traceThreshold) {
+        // Read ownership after the measured interval, without retrying the failed command.
+        const status = await relayRequest('/cli/sessions?tabs=1', undefined, 1000).catch(() => null)
+        const assigned = (sessionId) => status?.sessions?.find((session) => session.id === sessionId)
+          ?.tabUrls?.some((url) => url.endsWith('/data')) ?? null
+        restart.relayAssignedOwner = assigned(id)
+        restart.relayAssignedOther = assigned(second)
+        report.restartTraces.push(restart)
+        const traceDir = path.join(root, 'benchmarks', 'local', 'history', 'traces')
+        await fs.mkdir(traceDir, { recursive: true })
+        const traceFile = path.join(traceDir, path.basename(output, '.json') + '-' + i + '.json')
+        await fs.writeFile(traceFile + '.tmp', JSON.stringify(restart, null, 2))
+        await fs.rename(traceFile + '.tmp', traceFile)
+      }
+    }
     await request('/cli/session/delete', { sessionId: second })
     await timed('session.close', () => request('/cli/session/delete', { sessionId: id, closeCreatedTabs: true }))
     finishRound(i, true)
