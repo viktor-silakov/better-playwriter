@@ -77,6 +77,8 @@ export function getCdpUrl({
 }
 
 export function redactRemoteControlSecrets(value: string): string {
+  // Every redaction requires one of these literal markers. Most CDP strings contain none.
+  if (!/remote-control#|tunnel/i.test(value)) return value
   return value
     .replace(/(\/remote-control#)[a-z0-9-]{1,63}/gi, '$1[redacted]')
     .replace(/[a-z0-9-]{1,63}(?=-tunnel\.)/gi, '[redacted]')
