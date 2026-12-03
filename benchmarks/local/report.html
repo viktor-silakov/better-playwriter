@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Better Playwriter · Локальный бенчмарк</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #fafaf8;
+      color: #202723;
+      font:
+        15px/1.45 Inter,
+        Arial,
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      max-width: 1340px;
+      margin: auto;
+      padding: 48px 4vw;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: clamp(28px, 4vw, 46px);
+      font-weight: 580;
+      letter-spacing: -0.045em;
+    }
+    h2 {
+      font-size: 21px;
+      letter-spacing: -0.025em;
+    }
+    header,
+    .line,
+    .filters {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .line {
+      align-items: center;
+    }
+    .sub,
+    small,
+    label {
+      color: #58645e;
+    }
+    .sub {
+      margin: 8px 0 18px;
+    }
+    .filters {
+      justify-content: flex-start;
+      margin: 20px 0;
+    }
+    label {
+      display: grid;
+      gap: 4px;
+      font-size: 13px;
+    }
+    select,
+    input {
+      max-width: 100%;
+      border: 1px solid #bdc6bd;
+      background: white;
+      color: inherit;
+      border-radius: 4px;
+      padding: 8px;
+      font: inherit;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+      border-block: 1px solid #b9c4bb;
+    }
+    .card {
+      padding: 16px 12px 18px 0;
+    }
+    .card strong {
+      display: block;
+      font-size: 26px;
+      font-weight: 550;
+    }
+    .good {
+      color: #176343;
+    }
+    .bad {
+      color: #ab382e;
+    }
+    .muted {
+      color: #68716b;
+    }
+    section {
+      margin-top: 30px;
+    }
+    .chart {
+      margin: 12px 0;
+      background: #fff;
+      border: 1px solid #d8ddd7;
+      padding: 10px;
+    }
+    .chart svg {
+      display: block;
+      width: 100%;
+      height: 185px;
+    }
+    .scroll {
+      overflow: auto;
+      background: white;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 14px;
+    }
+    th,
+    td {
+      text-align: right;
+      border-bottom: 1px solid #e1e5df;
+      padding: 9px 10px;
+      white-space: nowrap;
+    }
+    th {
+      font-weight: 550;
+      background: #eef1ec;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    td:first-child {
+      font-family: ui-monospace, monospace;
+    }
+    td small {
+      display: block;
+    }
+    #context {
+      font-size: 13px;
+    }
+    .warn {
+      padding-left: 10px;
+      border-left: 3px solid #ae7a39;
+    }
+    button {
+      border: 0;
+      background: none;
+      padding: 0;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      text-align: left;
+    }
+    button:hover {
+      text-decoration: underline;
+    }
+    footer {
+      margin-top: 22px;
+      color: #58645e;
+      max-width: 95ch;
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <small>Better Playwriter</small>
+        <h1>Локальный бенчмарк</h1>
+      </div>
+      <span id="count"></span>
+    </header>
+    <div class="filters">
+      <label>Прогон<select id="current"></select></label><label>Сравнить с<select id="baseline"></select></label>
+    </div>
+    <p class="sub" id="context"></p>
+    <div id="cards" class="cards"></div>
+    <section>
+      <div class="line">
+        <h2>История</h2>
+        <div class="filters">
+          <label>Сценарий<select id="scenario"></select></label><label>Метрика<select id="metric"></select></label>
+        </div>
+      </div>
+      <div class="chart" id="chart"></div>
+      <small id="historyNote"></small>
+    </section>
+    <section>
+      <div class="line">
+        <h2>Все операции</h2>
+        <label>Фильтр по названию<input type="search" id="search" /></label>
+      </div>
+      <p class="sub">Изменение указано под значением. Выберите название операции, чтобы увидеть её историю.</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Операция</th>
+              <th>p50, мс</th>
+              <th>p95, мс</th>
+              <th>Токены входа</th>
+              <th>Токены ответа</th>
+              <th>Ошибки / команды</th>
+              <th>Производительность</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <footer>
+      Токены считаются локально по o200k_base для текста скрипта и ответа execute. Бенчмарк выполняется без модели. В
+      таблице токены приведены за одно выполнение сценария, в сводке — за раунд (медианы). Ошибки команд включают
+      неожиданные отказы execute. Ожидаемое исключение в проверке восстановления считается успешным исходом. В сводке
+      производительность — успешные команды в секунду за раунд. В таблице — операции, сетевые запросы или события
+      журнала в секунду активного измерения. Строка round.other объединяет команды подготовки и проверки между замерами.
+      Прочерк означает отсутствие измерения. Прогрев исключён.
+    </footer>
+  </main>
+  <script id="history-data" type="application/json">
+    <!--RUN_HISTORY-->
+  </script>
+  <script>
+    const runs = JSON.parse(document.getElementById('history-data').textContent)
+    const el = (id) => document.getElementById(id)
+    const esc = (value) =>
+      String(value).replace(
+        /[&<>"']/g,
+        (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+      )
+    const fmt = (x, d = 1) => (Number.isFinite(x) ? x.toLocaleString('ru-RU', { maximumFractionDigits: d }) : '—')
+    const pct = (values, q = 0.5) =>
+      values.length ? [...values].sort((a, b) => a - b)[Math.ceil(values.length * q) - 1] : null
+    const options = (items) => items.map(([v, t]) => '<option value="' + esc(v) + '">' + esc(t) + '</option>').join('')
+    const stamp = (r) => new Date(r.time).toLocaleString('ru-RU')
+    const caption = (r) =>
+      stamp(r) + ' · ' + (r.revision || '').slice(0, 7) + ' · ' + r.rounds + '×' + (r.complete ? '' : ' · прерван')
+    const compatible = (a, b) => JSON.stringify(a.env) === JSON.stringify(b.env) && a.rounds === b.rounds
+    const measured = (r) => (r.commandRounds || []).filter((x) => x.index > 0)
+    function unit(name) {
+      if (name === 'log.serialize.flush.rotate') return [1200, 'событ./с']
+      if (name === 'network.burst') return [24, 'запр./с']
+      if (name === '*') return [1, 'раунд/с']
+      if (name.startsWith('clickDelivery.') || name.startsWith('clickFeedback.')) return [0, '']
+      return [1, 'оп./с']
+    }
+    function stats(r, name) {
+      if (!r) return {}
+      const all = name === '*',
+        rounds = measured(r)
+      const finished = rounds.filter((x) => x.complete)
+      const times = all ? finished.map((x) => x.durationMs) : r.samples[name] || []
+      const group = (x) => (all ? Object.values(x.groups) : [x.groups[name]].filter(Boolean))
+      const sum = (items, k) => items.reduce((s, v) => s + v[k], 0)
+      const completeGroups = finished.map(group).filter((g) => g.length)
+      // A failed command in the unfinished round still belongs in the failure rate.
+      const entries = rounds.flatMap(group)
+      const n = entries.length ? sum(entries, 'commands') : null
+      const failed = n === null ? null : sum(entries, 'failed')
+      const input = pct(completeGroups.map((g) => sum(g, 'input')))
+      const output = pct(completeGroups.map((g) => sum(g, 'output')))
+      const durations = all ? times : times.slice(0, finished.length)
+      const seconds = durations.reduce((s, v) => s + v, 0) / 1000
+      const completedCommands = sum(completeGroups.flat(), 'commands') - sum(completeGroups.flat(), 'failed')
+      return {
+        throughput:
+          times.length && unit(name)[0]
+            ? (1000 * times.length * unit(name)[0]) / times.reduce((sum, t) => sum + t, 0)
+            : null,
+        p50: pct(times),
+        p95: pct(times, 0.95),
+        input,
+        output,
+        tokens: input === null ? null : pct(completeGroups.map((g) => sum(g, 'input') + sum(g, 'output'))),
+        n,
+        failed,
+        rate: n ? (100 * failed) / n : null,
+        speed: seconds && completeGroups.length ? completedCommands / seconds : null,
+      }
+    }
+    const metrics = {
+      p50: 'Медиана, мс',
+      p95: 'p95, мс',
+      tokens: 'Токены, шт.',
+      input: 'Токены входа',
+      output: 'Токены ответа',
+      rate: 'Ошибки, %',
+      speed: 'Успешные команды/с',
+      throughput: 'Производительность операции',
+    }
+    function change(a, b, k) {
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return ''
+      const diff = a - b
+      if (!diff) return '<small class="muted">=</small>'
+      const units = k === 'rate' ? ' п. п.' : b ? ' %' : ''
+      const val = k === 'rate' || !b ? diff : (100 * diff) / b
+      return (
+        '<small title="База: ' +
+        fmt(b, 2) +
+        '" class="' +
+        ((['speed', 'throughput'].includes(k) ? diff > 0 : diff < 0) ? 'good' : 'bad') +
+        '">' +
+        (val > 0 ? '+' : '−') +
+        fmt(Math.abs(val), 2) +
+        units +
+        '</small>'
+      )
+    }
+    const current = () => runs[Number(el('current').value)]
+    const base = () => (el('baseline').value === '' ? null : runs[Number(el('baseline').value)])
+    function names(r) {
+      return [...new Set([...Object.keys(r.samples), ...measured(r).flatMap((x) => Object.keys(x.groups))])]
+    }
+    function selectRun() {
+      const r = current(),
+        i = runs.indexOf(r)
+      const earlier = runs
+        .slice(0, i)
+        .map((b, j) => [j, b])
+        .filter(([, b]) => b.complete && compatible(r, b))
+        .reverse()
+      el('baseline').innerHTML = options([['', 'Без сравнения'], ...earlier.map(([j, b]) => [j, caption(b)])])
+      if (earlier.length) el('baseline').value = (earlier.find(([, b]) => b.revision !== r.revision) || earlier[0])[0]
+      refresh()
+    }
+    function refresh() {
+      const r = current(),
+        b = base()
+      const allNames = [...new Set([...names(r), ...(b ? names(b) : [])])].sort()
+      const selected = el('scenario').value || 'snapshot.small'
+      el('scenario').innerHTML = options([['*', 'Весь раунд'], ...allNames.map((n) => [n, n])])
+      if (allNames.includes(selected)) el('scenario').value = selected
+      const status = r.complete ? 'Завершён' : 'Прерван · раунд ' + (r.round ?? '—') + ' · ' + (r.last || 'подготовка')
+      const warm = r.commandRounds?.find((x) => x.index === 0 && !x.complete)
+      const warmFailures = warm ? Object.values(warm.groups).reduce((s, g) => s + g.failed, 0) : 0
+      el('context').textContent = [
+        status,
+        r.env[5] || 'драйвер неизвестен',
+        r.env[6] ? 'имитация ввода включена' : '',
+        warm ? 'Ошибок execute на прогреве: ' + warmFailures : '',
+        b && (!r.workload || r.workload !== b.workload)
+          ? 'Состав или код нагрузки различается. Дельты общих строк ориентировочные.'
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      el('context').classList.toggle('warn', !r.complete || Boolean(b && r.workload !== b.workload))
+      const a = stats(r, '*'),
+        z = stats(b, '*')
+      el('cards').innerHTML = [
+        ['Раунд, с', 'p50', 1000],
+        ['Токены за раунд', 'tokens', 1],
+        ['Ошибки команд, %', 'rate', 1],
+        ['Команд в секунду', 'speed', 1],
+      ]
+        .map(
+          ([title, k, unit]) =>
+            '<div class="card"><small>' +
+            title +
+            '</small><strong>' +
+            fmt(a[k] == null ? null : a[k] / unit, 2) +
+            '</strong>' +
+            change(a[k], z[k], k) +
+            '</div>',
+        )
+        .join('')
+      el('rows').innerHTML = allNames
+        .filter((n) => n.toLowerCase().includes(el('search').value.trim().toLowerCase()))
+        .map((n) => {
+          const a = stats(r, n),
+            z = stats(b, n)
+          return (
+            '<tr><td><button data-name="' +
+            esc(n) +
+            '">' +
+            esc(n) +
+            '</button></td>' +
+            ['p50', 'p95', 'input', 'output', 'rate', 'throughput']
+              .map(
+                (k) =>
+                  '<td>' +
+                  (k === 'rate' ? (a.n == null ? '—' : a.failed + ' / ' + a.n) : fmt(a[k], 2)) +
+                  (k === 'throughput' && a[k] != null ? ' ' + unit(n)[1] : '') +
+                  change(a[k], z[k], k) +
+                  '</td>',
+              )
+              .join('') +
+            '</tr>'
+          )
+        })
+        .join('')
+      draw()
+    }
+    function draw() {
+      const r = current(),
+        k = el('metric').value,
+        n = el('scenario').value
+      const history = runs.filter((v) => v.time <= r.time && compatible(v, r))
+      const vals = history.map((v) => (v.complete || k === 'rate' ? stats(v, n)[k] : null))
+      el('metric').querySelector('option[value=throughput]').textContent =
+        'Производительность' + (unit(n)[1] ? ', ' + unit(n)[1] : '')
+      const known = vals.filter(Number.isFinite)
+      el('historyNote').textContent =
+        'По порядку прогонов · ' +
+        history.length +
+        ' с той же конфигурацией и числом повторов · измерений: ' +
+        known.length +
+        '. Разрыв означает отсутствие результата. Наведите на точку для даты и ревизии.'
+      if (!known.length) {
+        el('chart').textContent = 'Для этой метрики пока нет завершённых измерений.'
+        return
+      }
+      const hi = Math.max(...known, 1),
+        lo = 0,
+        x = (i) => 70 + (history.length === 1 ? 440 : (i * 880) / (history.length - 1)),
+        y = (v) => 145 - ((v - lo) * 120) / (hi - lo)
+      let lines = '',
+        dots = '',
+        previous = null
+      vals.forEach((v, i) => {
+        if (!Number.isFinite(v)) {
+          previous = null
+          return
+        }
+        if (previous !== null)
+          lines +=
+            '<line x1="' +
+            x(previous) +
+            '" y1="' +
+            y(vals[previous]) +
+            '" x2="' +
+            x(i) +
+            '" y2="' +
+            y(v) +
+            '" stroke="#30775b" stroke-width="2"/>'
+        dots +=
+          '<circle cx="' +
+          x(i) +
+          '" cy="' +
+          y(v) +
+          '" r="5" fill="#226347"><title>' +
+          esc(caption(history[i]) + ' · ' + fmt(v, 2)) +
+          '</title></circle>'
+        previous = i
+      })
+      el('chart').innerHTML =
+        '<svg role="img" aria-label="' +
+        esc(metrics[k]) +
+        '" viewBox="0 0 1000 180">' +
+        [0, 0.5, 1]
+          .map(
+            (f) =>
+              '<line x1="65" x2="957" y1="' +
+              y(f * hi) +
+              '" y2="' +
+              y(f * hi) +
+              '" stroke="#e0e4de"/><text x="58" y="' +
+              (y(f * hi) + 4) +
+              '" text-anchor="end">' +
+              fmt(f * hi) +
+              '</text>',
+          )
+          .join('') +
+        lines +
+        dots +
+        '<text x="65" y="172">' +
+        esc(stamp(history[0])) +
+        '</text><text x="955" y="172" text-anchor="end">' +
+        esc(stamp(r)) +
+        '</text><style>text{font:12px sans-serif;fill:#58645e}</style></svg>'
+    }
+    el('metric').innerHTML = options(Object.entries(metrics))
+    el('count').textContent = runs.length + ' прогонов'
+    el('current').innerHTML = options(runs.map((r, i) => [i, caption(r)]).reverse())
+    el('current').onchange = selectRun
+    el('baseline').onchange = refresh
+    el('search').oninput = refresh
+    el('scenario').onchange = el('metric').onchange = draw
+    el('rows').onclick = (e) => {
+      const b = e.target.closest('button')
+      if (b) {
+        el('scenario').value = b.dataset.name
+        draw()
+        el('chart').scrollIntoView({ block: 'center' })
+      }
+    }
+    if (runs.length) selectRun()
+    else el('context').textContent = 'История пуста. Запустите pnpm bench:local, чтобы сохранить первый результат.'
+  </script>
+</html>

@@ -36,3 +36,11 @@ node benchmarks/local/compare.mjs tmp/local-bench/BASE.json tmp/local-bench/CAND
 Use the same machine, power settings, browser, sample count and background load. Keep the fixtures and runner identical across the two product revisions. The comparison checks recorded environment fields, workload hash and scenario names and prints the change in median and both p95 values. Positive change means the candidate took longer. With seven samples, nearest-rank p95 is the slowest observed run. Use 30 or more rounds and repeat both revisions when investigating tail latency.
 
 These results characterize a local headless browser, synthetic data and a short interactive session. Long-session memory growth, OS profile discovery, popup and toolbar usability, cross-site out-of-process frames, audio quality, streaming and cloud transport need separate workloads. The existing agent benchmark covers task completion by an agent.
+
+## HTML history
+
+Each run refreshes `benchmarks/local/history/report.html`. Open it directly in a browser. To rebuild the report from existing JSON files, run `pnpm bench:report`. Timestamped JSON files accumulate in the ignored history directory and survive cleanup of `tmp/local-bench/`. Both the archive and the standalone HTML stay on this machine.
+
+Select a run to compare against the most recent completed earlier revision with matching machine, runtime, browser, driver, input settings and round count. When only the same revision is available, the previous matching run is used. A workload change is marked in the report. Click an operation to chart its history. Missing values appear as dashes and gaps. Open a partial run to inspect its last operation and measured command failures.
+
+Each round records elapsed time and execution-command outcomes, including setup and verification outside timed operations. Throughput is successful commands per second of measured wall time. Input and output are tokenized locally using o200k_base; only counts are saved. These numbers cover the script and textual response, excluding protocol envelopes, image data, model prompts and reasoning. The expected error in the recovery workload counts as a successful outcome. An assertion failure still marks the run incomplete. New snapshot measurements include the full returned snapshot in place of the former 500-character excerpt.

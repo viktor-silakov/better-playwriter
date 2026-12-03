@@ -1,4 +1,6 @@
 // Run from a built checkout. Only the runner uses a direct Chrome connection (launch and cleanup).
+import { collectCommands } from './command-metrics.mjs'
+import { writeReport } from './report.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -80,7 +82,17 @@ const server = http.createServer(async (req, res) => {
   }
 })
 const origin = 'http://127.0.0.1:' + (await listen(server))
-async function request(route, body) {
+function request(route, body, expectedError = false) {
+  if (route !== '/cli/execute') return relayRequest(route, body)
+  return commandMetrics.measure(
+    operation,
+    body.code,
+    () => relayRequest(route, body),
+    (result) => result.text || '',
+    expectedError,
+  )
+}
+async function relayRequest(route, body) {
   const response = await fetch('http://127.0.0.1:' + port + route, {
     method: body ? 'POST' : 'GET',
     headers: { 'content-type': 'application/json' },
@@ -113,13 +125,26 @@ async function stopRelay() {
   }
 }
 const samples = {}
+const commandMetrics = collectCommands()
+let operation = 'round.other'
+let roundStart
+function finishRound(index, complete) {
+  const durationMs = performance.now() - roundStart
+  report.commandRounds.push({ index, complete, durationMs, groups: commandMetrics.finish() })
+  roundStart = undefined
+}
 let recording = false
 async function timed(name, fn) {
   report.lastOperation = name
   const start = performance.now()
-  const result = await fn()
-  if (recording) (samples[name] ??= []).push(+(performance.now() - start).toFixed(2))
-  return result
+  operation = name
+  try {
+    const result = await fn()
+    if (recording) (samples[name] ??= []).push(+(performance.now() - start).toFixed(2))
+    return result
+  } finally {
+    operation = 'round.other'
+  }
 }
 async function execute(code, sessionId = id) {
   const result = await request('/cli/execute', { sessionId, code, cwd: temp, timeout: 30000 })
@@ -152,6 +177,8 @@ const report = {
   extension: require('../extension/manifest.json').version,
   revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   samples,
+  commandRounds: [],
+  tokenizer: 'o200k_base',
   complete: false,
 }
 const reportDir = path.join(root, 'tmp', 'local-bench')
@@ -186,6 +213,7 @@ try {
     })
   for (let i = 0; i <= rounds; i++) {
     report.round = i
+    roundStart = performance.now()
     recording = i > 0
     id = (await timed('session.create', create)).id
     assert(id)
@@ -198,7 +226,7 @@ try {
     ]) {
       await timed('navigate.' + size, () => goto(route))
       await timed('snapshot.' + size, () =>
-        execute('return String(await snapshot({page:state.p,showDiffSinceLastCall:false})).slice(0,500)').then((t) =>
+        execute('return await snapshot({page:state.p,showDiffSinceLastCall:false})').then((t) =>
           assert.match(t, /Ledger|Filter/),
         ),
       )
@@ -302,15 +330,30 @@ try {
       execute('return (await state.p.screenshot()).length > 1000').then((t) => assert.match(t, /true/)),
     )
     await timed('cli.execute', async () => {
-      const { stdout } = await promisify(execFile)(process.execPath, [cli, '-s', String(id), '-e', 'return 42'], {
-        cwd: temp,
-        env,
-        timeout: 35000,
-      })
+      const { stdout } = await commandMetrics.measure(
+        operation,
+        'return 42',
+        () =>
+          promisify(execFile)(process.execPath, [cli, '-s', String(id), '-e', 'return 42'], {
+            cwd: temp,
+            env,
+            timeout: 35000,
+          }),
+        (r) => r.stdout + r.stderr,
+      )
       assert.match(stdout, /42/)
     })
     await timed('mcp.execute', async () => {
-      const reply = await mcp.callTool({ name: 'execute', arguments: { session: String(id), code: 'return 42' } })
+      const reply = await commandMetrics.measure(
+        operation,
+        'return 42',
+        () => mcp.callTool({ name: 'execute', arguments: { session: String(id), code: 'return 42' } }),
+        (r) =>
+          r.content
+            .filter((item) => item.type === 'text')
+            .map((item) => item.text)
+            .join('\n'),
+      )
       assert(!reply.isError)
       assert(reply.content.some((item) => item.type === 'text' && item.text.includes('42')))
     })
@@ -357,12 +400,16 @@ try {
       assert.match(results[1], /42/)
     })
     await timed('execute.error.recover', async () => {
-      const failed = await request('/cli/execute', {
-        sessionId: id,
-        cwd: temp,
-        code: 'throw new Error("fixture failure")',
-        timeout: 3000,
-      })
+      const failed = await request(
+        '/cli/execute',
+        {
+          sessionId: id,
+          cwd: temp,
+          code: 'throw new Error("fixture failure")',
+          timeout: 3000,
+        },
+        true,
+      )
       assert(failed.isError)
       assert.match(failed.text, /fixture failure/)
       assert.match(await execute('return await state.p.title()'), /Data desk/)
@@ -383,12 +430,14 @@ try {
     })
     await request('/cli/session/delete', { sessionId: second })
     await timed('session.close', () => request('/cli/session/delete', { sessionId: id, closeCreatedTabs: true }))
+    finishRound(i, true)
     console.log(i ? 'Sample ' + i + ' / ' + rounds : 'Warm-up passed')
   }
   delete report.round
   delete report.lastOperation
   report.complete = true
 } finally {
+  if (roundStart !== undefined) finishRound(report.round, false)
   await mcp.close()
   await browser?.close()
   await stopRelay()
@@ -396,8 +445,10 @@ try {
   reservation.close()
   await fs.rm(temp, { recursive: true, force: true, maxRetries: 3 })
   await fs.mkdir(reportDir, { recursive: true })
-  await fs.writeFile(output, JSON.stringify(report, null, 2))
+  await fs.writeFile(output + '.tmp', JSON.stringify(report, null, 2))
+  await fs.rename(output + '.tmp', output)
   console.log(output)
+  console.log(await writeReport(reportDir))
 }
 for (const [name, values] of Object.entries(samples)) {
   const sorted = [...values].sort((a, b) => a - b)
