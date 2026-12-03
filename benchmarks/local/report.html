@@ -212,6 +212,14 @@
         </table>
       </div>
     </section>
+    <section id="next">
+      <h2>Следующие шаги</h2>
+      <p class="sub">Выберите эксперименты для следующей итерации и передайте выбор в этот чат.</p>
+      <button id="allSteps">Выбрать все</button>
+      <ol id="steps"></ol>
+      <button id="copySteps" disabled>Скопировать задание</button>
+      <textarea id="handoff" readonly hidden aria-label="Задание для агента"></textarea>
+    </section>
     <footer>
       Токены считаются локально по o200k_base для текста скрипта и ответа execute. Бенчмарк выполняется без модели. В
       таблице токены приведены за одно выполнение сценария, в сводке — за раунд (медианы). Ошибки команд включают
@@ -324,8 +332,52 @@
         .filter(([, b]) => b.complete && compatible(r, b))
         .reverse()
       el('baseline').innerHTML = options([['', 'Без сравнения'], ...earlier.map(([j, b]) => [j, caption(b)])])
-      if (earlier.length) el('baseline').value = (earlier.find(([, b]) => b.revision !== r.revision) || earlier[0])[0]
+      if (earlier.length)
+        el('baseline').value = (earlier.find(([, b]) => b.time === r.decision.base) ||
+          earlier.find(([, b]) => b.revision !== r.revision) ||
+          earlier[0])[0]
+      renderSteps(r)
       refresh()
+    }
+    function renderSteps(r) {
+      el('next').hidden = r.decision.accepted
+      el('steps').innerHTML = r.steps
+        .map((text) => '<li><label style="display:block"><input type="checkbox"> ' + esc(text) + '</label></li>')
+        .join('')
+      el('copySteps').disabled = true
+      el('handoff').hidden = true
+    }
+    function updateSelection() {
+      el('copySteps').disabled = !el('steps').querySelector('input:checked')
+      el('handoff').hidden = true
+    }
+    el('steps').onchange = updateSelection
+    el('allSteps').onclick = () => {
+      for (const input of el('steps').querySelectorAll('input')) input.checked = true
+      updateSelection()
+    }
+    el('copySteps').onclick = async () => {
+      const r = current()
+      const selected = r.steps
+        .map((s, i) => (el('steps').querySelectorAll('input')[i].checked ? i + 1 + '. ' + s : null))
+        .filter(Boolean)
+      const prompt =
+        'Выполни выбранные эксперименты для прогона ' +
+        r.time +
+        ' (' +
+        r.revision +
+        '). Проверяй каждое изменение отдельно, сохрани подтверждённые улучшения и откати свои неудачные правки.\n' +
+        selected.join('\n')
+      const box = el('handoff')
+      box.hidden = false
+      box.value = prompt
+      box.select()
+      try {
+        await navigator.clipboard.writeText(prompt)
+      } catch {
+        box.focus()
+        box.select()
+      }
     }
     function refresh() {
       const r = current(),
@@ -339,6 +391,9 @@
       const warmFailures = warm ? Object.values(warm.groups).reduce((s, g) => s + g.failed, 0) : 0
       el('context').textContent = [
         status,
+        r.decision.version ? 'Версия v' + r.decision.version : '',
+        r.decision.reason,
+        Number.isFinite(r.decision.gain) ? r.decision.target + ' · выигрыш ' + fmt(r.decision.gain, 1) + '%' : '',
         r.env[5] || 'драйвер неизвестен',
         r.env[6] ? 'имитация ввода включена' : '',
         warm ? 'Ошибок execute на прогреве: ' + warmFailures : '',

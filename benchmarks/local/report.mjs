@@ -1,3 +1,4 @@
+import { reviewRuns, nextSteps } from './iterations.mjs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { constants } from 'node:fs'
@@ -27,11 +28,22 @@ export async function writeReport(dir) {
   for (const name of await jsonFiles(archive)) {
     const r = JSON.parse(await fs.readFile(path.join(archive, name), 'utf8'))
     if (r.schema !== 1 || !r.samples) continue
+    const verdictFile = path.join(archive, name.replace('.json', '.decision.json'))
+    let decision
+    try {
+      decision = JSON.parse(await fs.readFile(verdictFile, 'utf8')).decision
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
     runs.push({
+      decision,
       time: Number.parseInt(name, 10),
       revision: r.revision,
       workload: r.workload,
       rounds: r.rounds,
+      clean: r.cleanRevision,
+      target: r.target,
+      tokenizer: r.tokenizer,
       env: [r.node, r.chrome, r.platform, r.arch, r.cpu, r.driver, r.humanInput],
       complete: r.complete,
       samples: r.samples,
@@ -39,6 +51,33 @@ export async function writeReport(dir) {
       round: r.round,
       last: r.lastOperation,
     })
+  }
+  reviewRuns(runs)
+  for (const run of runs) {
+    run.steps = nextSteps(run)
+    // Preserve the decision and the exact Git revision even if acceptance rules later change.
+    const destination = path.join(archive, run.time + '.decision.json')
+    const record = { run: run.time, revision: run.revision, workload: run.workload, policy: 1, decision: run.decision }
+    const temp = destination + '.' + process.pid + '.tmp'
+    try {
+      await fs.access(destination)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      await fs.writeFile(temp, JSON.stringify(record, null, 2))
+      try {
+        await fs.link(temp, destination)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      } finally {
+        await fs.unlink(temp)
+      }
+    }
+  }
+  const latest = runs.at(-1)
+  if (latest) console.log('Версия ' + latest.decision.version + ' · ' + latest.decision.reason)
+  if (latest && !latest.decision.accepted) {
+    console.log('Следующие шаги')
+    latest.steps.forEach((s, i) => console.log(i + 1 + '. ' + s))
   }
   const template = await fs.readFile(new URL('./report.html', import.meta.url), 'utf8')
   const target = path.join(archive, 'report.html')

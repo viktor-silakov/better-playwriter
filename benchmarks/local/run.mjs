@@ -164,7 +164,12 @@ for (const name of [
 ]) {
   workload.update(await fs.readFile(new URL(name, pages)))
 }
+const gitOutput = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+const revision = gitOutput(['rev-parse', 'HEAD'])
+const clean = () => !gitOutput(['status', '--porcelain', '--ignore-submodules=none'])
 const report = {
+  cleanRevision: clean(),
+  target: process.env.BENCH_TARGET || 'round',
   workload: workload.digest('hex'),
   schema: 1,
   rounds,
@@ -175,7 +180,7 @@ const report = {
   humanInput: flags.has('--human-input'),
   cpu: os.cpus()[0].model,
   extension: require('../extension/manifest.json').version,
-  revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  revision,
   samples,
   commandRounds: [],
   tokenizer: 'o200k_base',
@@ -435,6 +440,7 @@ try {
   }
   delete report.round
   delete report.lastOperation
+  report.cleanRevision &&= clean() && revision === gitOutput(['rev-parse', 'HEAD'])
   report.complete = true
 } finally {
   if (roundStart !== undefined) finishRound(report.round, false)

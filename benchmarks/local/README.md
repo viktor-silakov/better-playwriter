@@ -1,9 +1,8 @@
 # Local performance baseline
 
-From a bootstrapped checkout, build the CLI at each revision, then run the suite. Install the project's test Chromium first, or set `PLAYWRITER_TEST_BROWSER` to an extension-capable Chrome for Testing executable with native recording support (Chrome 153+).
+From a bootstrapped checkout, run the suite, which builds the CLI before timing. Install the project's test Chromium first, or set `PLAYWRITER_TEST_BROWSER` to an extension-capable Chrome for Testing executable with native recording support (Chrome 153+).
 
 ```sh
-pnpm --filter better-playwriter build
 pnpm bench:local 7
 ```
 
@@ -44,3 +43,11 @@ Each run refreshes `benchmarks/local/history/report.html`. Open it directly in a
 Select a run to compare against the most recent completed earlier revision with matching machine, runtime, browser, driver, input settings and round count. When only the same revision is available, the previous matching run is used. A workload change is marked in the report. Click an operation to chart its history. Missing values appear as dashes and gaps. Open a partial run to inspect its last operation and measured command failures.
 
 Each round records elapsed time and execution-command outcomes, including setup and verification outside timed operations. Throughput is successful commands per second of measured wall time. Input and output are tokenized locally using o200k_base; only counts are saved. These numbers cover the script and textual response, excluding protocol envelopes, image data, model prompts and reasoning. The expected error in the recovery workload counts as a successful outcome. An assertion failure still marks the run incomplete. New snapshot measurements include the full returned snapshot in place of the former 500-character excerpt.
+
+## Improvement iterations
+
+The first clean, complete run with at least five measured rounds establishes v1 for that environment, workload, tokenizer and round count. The archive records subsequent accepted revisions as v2, v3 and so on. These are local benchmark versions. To target one operation, set `BENCH_TARGET` to its exact table name before launching the suite. The default target is round duration.
+
+A different clean revision qualifies with a median time gain of at least 5% and separated middle quartiles, a reduction of at least 3% in median tokens, or fewer unexpected execute failures. The guardrails allow at most 5% slower rounds, 5% lower throughput, 2% more tokens, and no increase in failures or median command count. Compare against the last accepted revision in the same series. An interrupted or inconclusive experiment leaves the incumbent in place.
+
+For an inconclusive run, select one or more numbered experiments in **Следующие шаги** and copy the task into the agent chat. The agent implements one hypothesis at a time, runs independent correctness checks and benchmarks a clean candidate. Discard or revert only the experiment's own unsuccessful changes, then try the next selection. A standalone HTML report can prepare a selection offline. Execution happens in the workspace agent session.
