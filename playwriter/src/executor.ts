@@ -772,6 +772,7 @@ const SNAPSHOT_SETTLE_WINDOW_MS = 5000
 const PAGE_LOADING_CAP_MS = 15_000
 const MAX_SNAPSHOT_BASELINES = 20
 const ACTION_EFFECT_WAIT_MS = 400
+const ACTION_EFFECT_EARLY_MS = 150
 const FIXED_WAIT_HINT_MIN_MS = 2000
 const FIXED_WAIT_HINT_SPARE_MS = 1500
 const PAGE_LOADED_GRACE_MS = 2000
@@ -2191,15 +2192,23 @@ export class PlaywrightExecutor {
         continue
       }
       // An action's effect, such as a status or a dialog, comes a moment after it returns.
-      const since = Date.now() - (this.lastActionAt.get(page) ?? 0)
-      if (since < ACTION_EFFECT_WAIT_MS) {
-        await sleep(ACTION_EFFECT_WAIT_MS - since)
-      }
-      const after = await capturePageActionState(page).catch(() => undefined)
+      const lastActionAt = this.lastActionAt.get(page) ?? 0
+      let since = Date.now() - lastActionAt
+      if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
+      let after = await capturePageActionState(page).catch(() => undefined)
       if (!after) {
         continue
       }
-      const parts = describeStateChange(before, after)
+      let parts = describeStateChange(before, after)
+      // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
+      // keep the full window when nothing changed yet, since some forms update after a short request.
+      since = Date.now() - lastActionAt
+      if (!parts.length && since < ACTION_EFFECT_WAIT_MS) {
+        await sleep(ACTION_EFFECT_WAIT_MS - since)
+        after = await capturePageActionState(page).catch(() => undefined)
+        if (!after) continue
+        parts = describeStateChange(before, after)
+      }
       parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
       const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
       if (bars) parts.push(bars)
@@ -2263,9 +2272,15 @@ export class PlaywrightExecutor {
     for (const [page, check] of this.inputChecks ?? []) {
       // A new document has a new counter; a page that loaded one took the input that loaded it.
       if (!check?.done || check.reported || page.isClosed() || (this.lastDocumentAt.get(page) ?? 0) > check.at) continue
-      const since = Date.now() - (this.lastActionAt.get(page) ?? 0)
-      if (since < ACTION_EFFECT_WAIT_MS) await sleep(ACTION_EFFECT_WAIT_MS - since)
-      const count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
+      const lastActionAt = this.lastActionAt.get(page) ?? 0
+      let since = Date.now() - lastActionAt
+      if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
+      let count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
+      since = Date.now() - lastActionAt
+      if (count === check.base && since < ACTION_EFFECT_WAIT_MS) {
+        await sleep(ACTION_EFFECT_WAIT_MS - since)
+        count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
+      }
       if (count !== check.base) continue
       check.reported = true
       await releaseMouse(page)
