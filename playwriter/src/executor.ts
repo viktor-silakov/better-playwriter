@@ -1742,8 +1742,26 @@ export function condenseSnapshotLines(input: string[]): { lines: string[]; disab
   }
 
   const lines: string[] = []
-  const render = (nodes: Node[], depth: number) => {
-    for (const node of nodes) {
+  // Only plain data cells qualify. Keep both endpoints and describe the exact change between them.
+  const nextRowColumn = (a: Node, b: Node): number => {
+    if (a.body !== '- row:' || b.body !== '- row:' || a.children.length !== b.children.length) return -1
+    let column = -1
+    for (let i = 0; i < a.children.length; i++) {
+      const left = a.children[i]!, right = b.children[i]!
+      if (left.role !== 'cell' || right.role !== 'cell' || left.name === undefined || right.name === undefined ||
+          left.rest || right.rest || left.children.length || right.children.length) return -1
+      if (left.name === right.name) continue
+      const digits = /[0-9]+$/.exec(left.name)
+      if (column !== -1 || !digits || !Number.isSafeInteger(Number(digits[0]) + 1) ||
+          String(Number(digits[0])) !== digits[0] ||
+          right.name !== left.name.slice(0, digits.index) + String(Number(digits[0]) + 1)) return -1
+      column = i
+    }
+    return column
+  }
+  const render = (nodes: Node[], depth: number, parentRole?: string) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!
       let body = node.body
       if (node.role !== 'text') {
         // Only controls: the name of a paragraph or a message is the content the agent came to read.
@@ -1754,7 +1772,17 @@ export function condenseSnapshotLines(input: string[]): { lines: string[]; disab
         body = body.replace(/:$/, '') + (node.children.length ? ':' : '')
       }
       lines.push('  '.repeat(depth) + body)
-      render(node.children, depth + 1)
+      render(node.children, depth + 1, node.role)
+      if ((parentRole === 'table' || parentRole === 'rowgroup') && node.role === 'row' && i + 3 < nodes.length) {
+        const column = nextRowColumn(node, nodes[i + 1]!)
+        if (column < 0) continue
+        let last = i + 1
+        while (last + 1 < nodes.length && nextRowColumn(nodes[last]!, nodes[last + 1]!) === column) last++
+        if (last - i >= 3) {
+          lines.push('  '.repeat(depth) + `[${last - i - 1} intervening rows: column ${column + 1} increments by 1; other cells identical]`)
+          i = last - 1
+        }
+      }
     }
   }
   render(condense(roots), 0)

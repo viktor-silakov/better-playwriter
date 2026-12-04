@@ -149,6 +149,25 @@ describe('limitSnapshotOutput', () => {
 })
 
 describe('condenseSnapshotLines', () => {
+  it('summarizes only consecutive plain data rows and keeps exceptions and controls', () => {
+    const rows = Array.from({ length: 15 }, (_, i) => [
+      '    - row:',
+      `      - cell "Item ${i}"`,
+      i === 5 ? '      - cell "Pending" [selected]' : '      - cell "Available"',
+      ...(i === 10 ? ['        - button "Inspect" @e2'] : []),
+    ]).flat()
+    const view = condenseSnapshotLines(['- table:', '  - rowgroup:', ...rows]).lines.join('\n')
+    expect(view).toContain('3 intervening rows: column 1 increments by 1')
+    expect(view).toContain('cell "Item 4"')
+    expect(view).toContain('cell "Pending" [selected]')
+    expect(view).toContain('button "Inspect" @e2')
+    expect(view).toContain('cell "Item 14"')
+    for (const names of [['03', '04', '05', '06'], ['1', '2', '5', '6'], ['0', '0', '0', '0']]) {
+      const lines = ['- table:', ...names.flatMap((n) => ['  - row:', `    - cell "${n}"`])]
+      expect(condenseSnapshotLines(lines).lines).toEqual(lines)
+    }
+  })
+
   it('drops disabled, repeated and empty leaves and indents by real depth', () => {
     const rows = Array.from({ length: 5 }, (_, i) => [
       `        - option "Message ${i}" @e${10 + i * 2}:`,
