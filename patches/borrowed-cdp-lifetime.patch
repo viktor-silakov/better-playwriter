@@ -1,0 +1,22 @@
+--- a/packages/playwright-core/src/server/chromium/crConnection.ts
++++ b/packages/playwright-core/src/server/chromium/crConnection.ts
+@@ -203,4 +203,5 @@
+     this._connection._sessions.delete(this._sessionId);
+     this._rejectPendingCallbacks(`Internal server error, session closed.`);
++    this.emit(ConnectionEvents.Disconnected);
+   }
+
+@@ -272,5 +273,5 @@
+   }
+
+-  private _onClose() {
++  protected _onClose() {
+     eventsHelper.removeEventListeners(this._listeners);
+     if (!this._borrowed) {
+@@ -310,4 +311,6 @@
+     this._session = existingSession;
+     this._borrowed = true;
++    // The target owns this transport. Close our dispatcher when it goes away, including on a frame process swap.
++    this._listeners.push(eventsHelper.addEventListener(existingSession, ConnectionEvents.Disconnected, () => this._onClose()));
+
+     // Chain our event forwarder onto the existing session's _eventListener.

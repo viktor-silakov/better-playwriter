@@ -340,6 +340,7 @@ describe('Patchright and verification pages', () => {
           const page = await context.newPage();
           await getLatestLogs({ page });
           state.closed = new WeakRef(page);
+          state.cdp = new WeakRef(await context.getExistingCDPSession(page));
           await page.close();
         `)
         const result = await run(js`
@@ -347,9 +348,10 @@ describe('Patchright and verification pages', () => {
           const logs = await getLatestLogs({ page: state.kept });
           // queryObjects requests a full collection without requiring Node's --expose-gc flag.
           (await import('node:v8')).queryObjects(Error, { format: 'count' });
-          return { collected: state.closed.deref() === undefined, logged: logs.some(line => line.includes('still open')) };
+          return { collected: state.closed.deref() === undefined, cdpReleased: state.cdp.deref() === undefined, logged: logs.some(line => line.includes('still open')) };
         `)
         expect(result).toContain('collected: true')
+        expect(result).toContain('cdpReleased: true')
         expect(result).toContain('logged: true')
       } finally {
         await post('/cli/session/delete', { sessionId: session.id, closeCreatedTabs: true })

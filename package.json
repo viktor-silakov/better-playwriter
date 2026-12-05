@@ -13,9 +13,9 @@
     "reload": "pnpm --filter better-playwriter build && tsx playwriter/src/cli.ts serve restart && pnpm --filter mcp-extension reload",
     "release:check-cli-version": "tsx scripts/check-extension-cli-version.ts",
     "release": "node scripts/package-extension.mjs",
-    "bootstrap": "git submodule update --init && pnpm patchright:build && pnpm install && node playwright/packages/playwright-core/build.mjs",
-    "patchright:build": "cd patchright-playwriter && bash utils/rebuild_local_package.sh",
-    "playwright:build": "node playwright/packages/playwright-core/build.mjs"
+    "bootstrap": "git submodule update --init && pnpm patchright:build && pnpm install && pnpm playwright:build",
+    "patchright:build": "node scripts/build-driver.mjs patchright",
+    "playwright:build": "node scripts/build-driver.mjs playwright"
   },
   "devDependencies": {
     "@changesets/cli": "^2.31.1",

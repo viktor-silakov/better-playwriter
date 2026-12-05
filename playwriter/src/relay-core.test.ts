@@ -1149,6 +1149,29 @@ describe('Relay Core Tests', () => {
     }
   }, 30000)
 
+  it('stops a batched computation at its next yield and keeps session state', async () => {
+    const sessionId = await createCliSession()
+    try {
+      const result = await executeCli({ sessionId, timeout: 250, code: `
+        state.marker = 42
+        let finish
+        state.stopped = new Promise(resolve => { finish = resolve })
+        const end = Date.now() + 3000
+        try {
+          while (Date.now() < end) await yieldToRelay()
+          state.finished = true
+        } finally {
+          finish(signal.aborted)
+        }
+      ` })
+      expect(result.isError).toBe(true)
+      const next = await executeCli({ sessionId, code: 'return [state.marker, state.finished, await state.stopped]' })
+      expect(next.text).toContain('[ 42, undefined, true ]')
+    } finally {
+      await deleteCliSession(sessionId)
+    }
+  }, 30000)
+
   it('cancels a Playwright action still running when execute times out', async () => {
     await ensureConnectedTabForExecute()
     const sessionId = await createCliSession()

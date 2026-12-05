@@ -41,6 +41,10 @@ Reset a session if the browser connection is stale or broken:
 better-playwriter session reset <sessionId>
 ```
 
+## CPU-heavy scripts
+
+Process large inputs in batches and call `await yieldToRelay()` between batches. Other sessions can run and Stop agent or the execute timeout can interrupt the current batch loop. Values already stored in `state` survive cancellation. A synchronous function runs until it returns control.
+
 ## Tab groups
 
 **Always** set a custom group name for every session instead of the legacy defaults (`playwriter` locally, `remote` for browser sharing). Use a short single-word name such as `docs` or `test`. For a local dev server, use a short project name.

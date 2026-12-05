@@ -581,6 +581,40 @@ describe('agent snapshot views', () => {
     await executor.execute('await state.fx.close()')
   }, 60000)
 
+  it('checks live feedback after a delayed click and ignores a status that clears', async () => {
+    const setup = await executor.execute(`
+      state.feedback = await context.newPage()
+      await state.feedback.setContent('<button disabled>Apply</button><p role="status"></p>')
+      await state.feedback.evaluate(() => {
+        const button = document.querySelector('button')
+        const status = document.querySelector('p')
+        let clicks = 0
+        button.onclick = () => {
+          ++clicks
+          status.setAttribute('aria-busy', 'true')
+          setTimeout(() => status.textContent = 'Working', 20)
+          setTimeout(() => { status.textContent = clicks === 1 ? 'Complete' : ''; status.removeAttribute('aria-busy') }, 260)
+        }
+      })
+    `)
+    expect(setup.isError).toBe(false)
+    try {
+      const completed = await executor.execute(`
+        await state.feedback.evaluate(() => { setTimeout(() => document.querySelector('button').disabled = false, 600) })
+        await state.feedback.getByRole('button').click()
+      `)
+      expect(completed.text).toContain('status "Complete"')
+      const cleared = await executor.execute(`
+        await state.feedback.evaluate(() => document.querySelector('p').textContent = '')
+        await state.feedback.getByRole('button').click()
+      `)
+      expect(cleared.text).toContain('nothing on the page changed')
+      expect(cleared.text).not.toContain('Working')
+    } finally {
+      await executor.execute('await state.feedback.close()')
+    }
+  }, 30000)
+
   it('shows in full an error after a click that changes the address without a reload', async () => {
     const result = await executor.execute(`
       state.spa = await context.newPage()

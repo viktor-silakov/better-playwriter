@@ -56,6 +56,8 @@ pnpm build
 node ./playwriter/bin.js --help
 ```
 
+The root driver builds include the downstream CDP session lifetime patch. For a driver release, build with `pnpm playwright:build`, then pack the built core with `pnpm --filter @xmorse/playwright-core pack --pack-destination <output-directory>`. Publish that tarball with `pnpm publish <tarball>`. Publishing from the submodule directory runs its stock build again.
+
 Load `extension/dist` as an unpacked extension. To put `better-playwriter` on your `PATH`, run `npm link` from `playwriter/`. The [Chrome Web Store runbook](./docs/chrome-web-store.md) covers packaging, the first submission, and automated updates.
 
 Run the [local performance benchmark](benchmarks/local/README.md) to measure the relay, executor and extension together in a temporary browser profile.

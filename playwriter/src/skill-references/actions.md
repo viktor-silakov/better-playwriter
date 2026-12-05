@@ -15,7 +15,7 @@ Keep page data, screenshots, recordings, and logs private unless the user author
 
 ### importing local scripts
 
-CPU-heavy JavaScript in an execute call delays other sessions on the relay. Move independent computation to a worker thread or a separate local process. Keep browser handles in the session.
+For CPU-heavy JavaScript, call `await yieldToRelay()` between batches, or move independent computation to a worker or a separate local process. Keep browser handles in the session.
 
 Local modules use normal Node.js ESM. Export helper functions from a `.js` or `.mjs` file and pass Better Playwriter values such as `page` explicitly:
 

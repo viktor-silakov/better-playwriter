@@ -23,9 +23,9 @@ Use one short word for tab groups. To load details, run `better-playwriter skill
 
 ## Use the requested browser and tab
 
-For MCP, call `session_new` with the requested `browser` and a short `tabGroup` such as `docs`. Pass the returned `session` to `execute`. If the user named a browser or profile, verify that selection before opening or inspecting a tab. A missing or ambiguous profile is a blocker.
+In MCP, pass the requested `browser` and a short `tabGroup` (e.g. `docs`) to `session_new`. Use its `session` in `execute`. Verify a named browser or profile before opening or inspecting tabs. Stop if the match is missing or ambiguous.
 
-Create your own tab unless the user points to an existing one. Save the tab in `state.page`. To reuse an authorized tab, match its URL in `context.pages()`. The URL can include an important query or hash. Close only tabs you created or were asked to close.
+Save your own new tab in `state.page` unless the user selects an existing tab. Match that tab in `context.pages()` by URL, including relevant query or hash. Close only tabs you created or were asked to close.
 
 ## Find, act, and verify
 
@@ -37,7 +37,7 @@ return await snapshot({ page: state.page })
 
 To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills: `state.rows = await openEachRow({ page: state.page, count: 10 })` with `--timeout 60000`; pass `list` when the page has several. It returns `[{ id, row, text, from, fresh, check }]`: trust rows without `check`, short or not; `check` says why a read may be wrong. `await collectRows({ page: state.page, count: 100 })` collects the rows of such a list as `[{ id, text }]`.
 
-When controls and expected outcomes are known, act and verify in one CLI `-e` or MCP execute. This saves a process launch per extra CLI call. Return just the result:
+Click feedback can show a temporary status. When the outcome is known, act and wait for that result in one CLI `-e` or MCP execute:
 
 ```js
 await state.page.getByRole('button', { name: 'Save', exact: true }).click()

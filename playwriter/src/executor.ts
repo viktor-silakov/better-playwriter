@@ -14,6 +14,7 @@ import util from 'node:util'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import * as acorn from 'acorn'
 import { createSmartDiff } from './diff-utils.js'
 import { getCdpUrl, parseRelayHost, sleep } from './utils.js'
@@ -1236,7 +1237,7 @@ function describeStyleChanges(before: Record<string, string>, after: Record<stri
     .join('; ')
 }
 
-type PageActionState = { url: string; dialogs: string[]; statuses: string[]; focus: string; errors?: string[]; invalid?: string[]; signature?: string; styles?: Record<string, string>; suggestions?: string }
+type PageActionState = { url: string; dialogs: string[]; statuses: string[]; hasLiveRegion?: boolean; liveRegionBusy?: boolean; focus: string; errors?: string[]; invalid?: string[]; signature?: string; styles?: Record<string, string>; suggestions?: string }
 
 /**
  * Bars drawn with CSS (a progress fill, a meter) show their state only in an inline width or height: the
@@ -1283,7 +1284,9 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         // The role as getByRole takes it: an alertdialog is not found by getByRole('dialog').
         .map((element: any) => `${element.matches('[role=form],form') ? 'form' : element.getAttribute('role') === 'alertdialog' ? 'alertdialog' : 'dialog'}:${nameOf(element)}`)
         .slice(0, 6)
-      const statuses = [...doc.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')]
+      const liveRegions = [...doc.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')]
+      const liveRegionBusy = liveRegions.some((element: any) => element.closest('[aria-busy="true"]') && shown(element))
+      const statuses = liveRegions
         .filter(shown)
         .map((element: any) => clean(element.innerText, 100))
         .filter(Boolean)
@@ -1380,7 +1383,7 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
           break
         }
       }
-      return { url: String(doc.location.href), dialogs, statuses, focus, errors, invalid, signature, suggestions }
+      return { url: String(doc.location.href), dialogs, statuses, hasLiveRegion: liveRegions.length > 0, liveRegionBusy, focus, errors, invalid, signature, suggestions }
     },
   })) as PageActionState
   return { ...state, styles: await styles }
@@ -2221,12 +2224,21 @@ export class PlaywrightExecutor {
       // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
       // keep the full window when nothing changed yet, since some forms update after a short request.
       since = Date.now() - lastActionAt
-      if (!parts.length && since < ACTION_EFFECT_WAIT_MS) {
-        await sleep(ACTION_EFFECT_WAIT_MS - since)
+      // A slow click can consume the wait before it reaches the page. Focus alone confirms
+      // delivery, while a new status, error or dialog already tells us what happened.
+      const clickedAt = this.clickedPages?.has(page) ? this.lastClickAt.get(page) : undefined
+      const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
+      const confirmStatus = clickedAt !== undefined && clickedAt >= lastActionAt && (before.hasLiveRegion || after.hasLiveRegion)
+        && (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS))
+        && before.url === after.url && before.dialogs.join('\n') === after.dialogs.join('\n')
+      const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
+      if (remaining > 0 && (confirmStatus || !parts.length)) {
+        await sleep(remaining)
         after = await capturePageActionState(page).catch(() => undefined)
         if (!after) continue
         parts = describeStateChange(before, after)
       }
+      if (after.liveRegionBusy && clickedAt !== undefined) parts.push('live region is still busy')
       parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
       const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
       if (bars) parts.push(bars)
@@ -2666,6 +2678,9 @@ export class PlaywrightExecutor {
       return
     }
     this.pagesWithListeners.add(page)
+    const driver = page.context().browser()?.browserType()
+    if (driver) installMissingControlStop(page.locator('html'), driver.runWithAbortSignal.bind(driver))
+    installPageActionNotice(page)
     this.setupPageCloseDetection(page)
     page.on('crash', () => {
       const keys = this.stateKeysForPage(page)
@@ -3725,19 +3740,6 @@ export class PlaywrightExecutor {
       }
       context.setDefaultTimeout(actionTimeoutFor(timeout))
       context.setDefaultNavigationTimeout(navigationTimeoutFor(timeout))
-      // A new session has no page yet: patch the Locator class when its first page comes.
-      const browserType = await getChromium({ patchright: this.patchright })
-      const installStop = (page: Page) => {
-        installMissingControlStop(page.locator('html'), (abortSignal, callback) => browserType.runWithAbortSignal(abortSignal, callback))
-        installPageActionNotice(page)
-      }
-      const anyPage = context.pages()[0]
-      if (anyPage) {
-        installStop(anyPage)
-      } else {
-        context.once('page', installStop)
-      }
-
       this.logger.log('Executing code:', code)
 
       const customConsole = {
@@ -4813,6 +4815,12 @@ export class PlaywrightExecutor {
         browser: this.browser,
         state: this.userState,
         signal: abortController.signal,
+        // Yield a host event-loop turn so other sessions and Stop agent can run between CPU batches.
+        yieldToRelay: async () => {
+          abortController.signal.throwIfAborted()
+          await nextTurn()
+          abortController.signal.throwIfAborted()
+        },
         console: customConsole,
         snapshot,
         accessibilitySnapshot: (options?: Parameters<typeof snapshot>[0]) => snapshot({ format: 'raw', ...options }),
