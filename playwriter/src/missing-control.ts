@@ -868,12 +868,12 @@ function rememberPageText(page: Page): void {
     .catch(() => {})
 }
 
-async function checkStaleTextWait(locator: Locator): Promise<void> {
+async function checkStaleTextWait(locator: Locator, readText: Locator['textContent']): Promise<void> {
   const page = locator.page()
   const before = textBeforeAction.get(page)
   if (!before || Date.now() - before.at > 10000) return
   const [matched, now] = await scriptActions.exit(() =>
-    Promise.all([locator.first().textContent({ timeout: 1000 }), page.evaluate(() => String((globalThis as any).document.body?.textContent ?? ''))]),
+    Promise.all([readText.call(locator.first(), { timeout: 1000 }), page.evaluate(() => String((globalThis as any).document.body?.textContent ?? ''))]),
   )
   const text = String(matched ?? '').trim().replace(/\s+/g, ' ')
   if (text.length < 2 || text.length > 200) return
@@ -1100,6 +1100,8 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
     return
   }
   proto[PATCHED] = true
+  // A diagnostic samples the match at wait completion. Only an agent's own read waits for DOM quiet.
+  const readText: Locator['textContent'] = proto.textContent
   for (const method of STOPPED_METHODS) {
     const original = proto[method]
     if (typeof original !== 'function') {
@@ -1123,7 +1125,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         const started = Date.now()
         const textual = /getByText|hasText|text=|has-text/.test(String(this))
         return original.apply(this, args).then(async (result: unknown) => {
-          if (textual && Date.now() - started < STALE_TEXT_WAIT_MS) await checkStaleTextWait(this).catch(() => {})
+          if (textual && Date.now() - started < STALE_TEXT_WAIT_MS) await checkStaleTextWait(this, readText).catch(() => {})
           return result
         })
       }
