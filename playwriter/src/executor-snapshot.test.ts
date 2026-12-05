@@ -1449,8 +1449,8 @@ it('stops early on a read-only field and on a target a modal covers, and names t
       await p.keyboard.type('New')
       await p.close()
     `, { timeout: 30000 })
-    expect(result.text.match(/dialog handlers answered/g)).toHaveLength(1)
-    expect(result.text).toContain('Two dialog handlers answered the prompt "Name?"')
+    expect(result.text.match(/dialog handlers tried to answer/g)).toHaveLength(1)
+    expect(result.text).toContain('Two dialog handlers tried to answer the prompt "Name?"')
     expect(result.text).toContain('title third')
     const answered = await executor.execute(`
       state.ap = await context.newPage()
@@ -1462,6 +1462,30 @@ it('stops early on a read-only field and on a target a modal covers, and names t
     expect(answered.text).toContain('confirm "Sure?" accepted')
     expect(result.text).toMatch(/"Old" became "(OldNew|NewOld)"/)
   }, 60000)
+
+  it('reports an unsuccessful dialog answer when another client already closed it', async () => {
+    const result = await executor.execute(`
+      const p = await context.newPage()
+      try {
+        const cdp = await context.newCDPSession(p)
+        await cdp.send('Page.enable')
+        await p.setContent('<button onclick="document.title=String(confirm(\\'Continue?\\'))">Choose</button>')
+        let failed = false
+        p.once('dialog', async d => {
+          await cdp.send('Page.handleJavaScriptDialog', {accept:false})
+          await d.accept().catch(() => { failed = true })
+        })
+        await p.getByRole('button').click()
+        console.log('result=' + await p.title() + ' failed=' + failed)
+        await cdp.detach()
+      } finally {
+        await p.close()
+      }
+    `, { timeout: 30000 })
+    expect(result.text, result.text).toContain('result=false failed=true')
+    expect(result.text).toContain('Could not accept the confirm dialog')
+    expect(result.text).not.toContain('confirm "Continue?" accepted')
+  })
 
   it('names inline style changes the accessibility tree misses, and the controls of a frame when a role guess finds none', async () => {
     const result = await executor.execute(`

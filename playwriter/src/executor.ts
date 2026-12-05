@@ -1973,8 +1973,14 @@ export function searchSnapshot({ snapshot, search }: { snapshot: string; search:
 
 /** Answers to each watched dialog; a waitForEvent('dialog') listens without answering, so listeners alone overcount. */
 const DIALOG_ANSWERS_PATCHED = Symbol('dialogAnswersPatched')
-const dialogAnswers = new WeakMap<object, { count: number; onSecond?: () => void; onFirst?: (method: string, value: unknown) => void }>()
-function watchDialogAnswers(dialog: object, onSecond?: () => void, onFirst?: (method: string, value: unknown) => void): void {
+type DialogWatch = {
+  count: number
+  onSecond?: () => void
+  onAnswer: (method: string, value: unknown) => void
+  onFailure: (method: string) => void
+}
+const dialogAnswers = new WeakMap<object, DialogWatch>()
+function watchDialogAnswers(dialog: object, watch: Omit<DialogWatch, 'count'>): void {
   const proto = Object.getPrototypeOf(dialog)
   if (proto && !proto[DIALOG_ANSWERS_PATCHED]) {
     proto[DIALOG_ANSWERS_PATCHED] = true
@@ -1983,16 +1989,16 @@ function watchDialogAnswers(dialog: object, onSecond?: () => void, onFirst?: (me
       if (typeof original !== 'function') continue
       proto[method] = function (this: object, ...args: unknown[]) {
         const watch = dialogAnswers.get(this)
-        if (watch) {
-          watch.count++
-          if (watch.count === 1) watch.onFirst?.(method, args[0])
-          if (watch.count === 2) watch.onSecond?.()
-        }
-        return original.apply(this, args)
+        if (!watch) return original.apply(this, args)
+        if (++watch.count === 2) watch.onSecond?.()
+        return original.apply(this, args).then(
+          (result: unknown) => { watch.onAnswer(method, args[0]); return result },
+          (error: unknown) => { watch.onFailure(method); throw error },
+        )
       }
     }
   }
-  dialogAnswers.set(dialog, { count: 0, onSecond, onFirst })
+  dialogAnswers.set(dialog, { count: 0, ...watch })
 }
 
 /** A borrowed CDP session can outlive its tab. Its log callbacks must not retain the closed page. */
@@ -2721,18 +2727,19 @@ export class PlaywrightExecutor {
           list.push(`${dialog.type()} "${text.slice(0, 50)}" ${method === 'accept' ? 'accepted' : 'dismissed'}${method === 'accept' && typeof value === 'string' ? ` with ${JSON.stringify(value.slice(0, 40))}` : ''}`)
           this.answeredDialogs?.set(page, list)
         }
-        watchDialogAnswers(
-          dialog,
-          handlers > 1
-            ? () =>
-                this.enqueueWarning(`Two dialog handlers answered the ${dialog.type()} "${text}": a handler set in an earlier call stays on the page, and the first to answer wins. Use page.once('dialog', ...), or call page.removeAllListeners('dialog') before setting a new one.`)
-            : undefined,
-          answered,
-        )
+        watchDialogAnswers(dialog, {
+          onAnswer: answered,
+          onFailure: (method) => this.enqueueWarning(`Could not ${method} the ${dialog.type()} dialog "${text}". Check the page before repeating the action; another browser client may have already answered it.`),
+          onSecond: handlers > 1 ? () => this.enqueueWarning(`Two dialog handlers tried to answer the ${dialog.type()} "${text}". A handler set in an earlier call stays on the page. Use page.once('dialog', ...), or remove the earlier handler before setting a new one.`) : undefined,
+        })
         return
       }
-      this.enqueueWarning(`A ${dialog.type()} dialog "${text}" opened and was dismissed, as no dialog handler was set. To answer it, call page.once('dialog', (d) => d.accept()) (or d.accept('text') for a prompt) before the action that opens it.`)
-      await dialog.dismiss().catch(() => {})
+      try {
+        await dialog.dismiss()
+        this.enqueueWarning(`A ${dialog.type()} dialog "${text}" opened and was dismissed, as no dialog handler was set. To answer it, call page.once('dialog', (d) => d.accept()) (or d.accept('text') for a prompt) before the action that opens it.`)
+      } catch {
+        this.enqueueWarning(`Could not dismiss the ${dialog.type()} dialog "${text}". Check the page before repeating the action.`)
+      }
     })
     page.on('request', (request) => {
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {

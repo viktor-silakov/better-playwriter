@@ -27,6 +27,8 @@ node benchmarks/agent-bench/round.mjs plan "$ROUND" wizard travel
 BENCH_LOG="$ROUND/events.jsonl" BENCH_PORT=18080 node benchmarks/agent-bench/server.mjs
 ~~~
 
+Launch the agent's browser as a separate Chrome process (the provided `slot.sh` does this). A Playwright controller used just to launch or observe the same browser can automatically dismiss native dialogs before the agent answers. Record the launch method alongside the driver and keep it identical for both arms.
+
 From another shell, run `node benchmarks/agent-bench/round.mjs begin "$ROUND" wizard` when delivering the instructions. With a different port set `BENCH_URL`. For CLI calls use the wrapper `benchmarks/agent-bench/bpw.mjs` with `BPW_DIR="$ROUND/wizard"`. Capture the agent's actual final reply and the task IDs it claimed to have completed. A completed status claims all assigned tasks. Use partial for a mixed result. Feed the result to the controller on stdin:
 
 ~~~sh
