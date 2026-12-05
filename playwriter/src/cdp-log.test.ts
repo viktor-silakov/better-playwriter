@@ -64,6 +64,24 @@ describe('CDP log rotation', () => {
     fs.rmSync(tmpDir, { recursive: true })
   })
 
+  it('keeps a burst when replacement fails and retries rotation on the next flush', async () => {
+    const dir = makeTmpDir()
+    const file = path.join(dir, 'cdp.jsonl')
+    const logger = createCdpLogger({ logFilePath: file, maxEntries: 10 })
+    try {
+      fs.mkdirSync(file + '.tmp')
+      for (let id = 0; id < 12; id++) logger.log(makeEntry(id))
+      await logger.flush()
+      expect(readIds(file)).toEqual(Array.from({ length: 12 }, (_, i) => i))
+      fs.rmdirSync(file + '.tmp')
+      logger.log(makeEntry(12))
+      await logger.flush()
+      expect(readIds(file)).toEqual([8, 9, 10, 11, 12])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('does not rotate when under maxEntries', async () => {
     const tmpDir = makeTmpDir()
     const logFile = path.join(tmpDir, 'cdp.jsonl')

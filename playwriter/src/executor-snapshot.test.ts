@@ -621,6 +621,9 @@ describe('agent snapshot views', () => {
       const scopePage = await context.newPage()
       await scopePage.setContent('<nav><button>Outside</button></nav><form aria-label="Lookup"><button>Inside</button></form>')
       const text = await snapshot({ page: scopePage.getByRole('form'), showDiffSinceLastCall: false })
+      const ref = text.match(/@e\\d+/)?.[0]
+      const button = await elementForRef({ page: scopePage, ref })
+      if (await button.textContent() !== 'Inside') throw Error('Scoped ref resolved to another element')
       await scopePage.close()
       return text
     `, { timeout: 30000 })

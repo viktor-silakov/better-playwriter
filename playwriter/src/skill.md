@@ -37,7 +37,7 @@ return await snapshot({ page: state.page })
 
 To act on a returned ref, use `await (await elementForRef({ page: state.page, ref: '@e5' })).click()`: it returns an ElementHandle, not a Locator. A list that scrolls inside the page (history, feed) holds only some rows: `await scrollRegion({ locator, by: -1500 })` loads more, see `snapshots`. To open each row of a list and read the pane it fills: `state.rows = await openEachRow({ page: state.page, count: 10 })` with `--timeout 60000`; pass `list` when the page has several. It returns `[{ id, row, text, from, fresh, check }]`: trust rows without `check`, short or not; `check` says why a read may be wrong. `await collectRows({ page: state.page, count: 100 })` collects the rows of such a list as `[{ id, text }]`.
 
-If you know the unique control and the expected outcome, act and verify in one execute. Return just the result:
+When controls and expected outcomes are known, act and verify in one CLI `-e` or MCP execute. This saves a process launch per extra CLI call. Return just the result:
 
 ```js
 await state.page.getByRole('button', { name: 'Save', exact: true }).click()

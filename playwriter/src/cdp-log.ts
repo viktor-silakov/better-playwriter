@@ -104,17 +104,18 @@ export function createCdpLogger({
   let flushTimer: ReturnType<typeof setInterval> | undefined
 
   // Atomic rotation: write to temp file then rename to avoid corruption on crash
+  const replaceWithTail = async (lines: string[]): Promise<void> => {
+    const kept = lines.slice(-keepAfterRotation)
+    const tmpPath = `${resolvedLogFilePath}.tmp`
+    await fs.promises.writeFile(tmpPath, kept.join('\n') + '\n', { mode: PRIVATE_FILE_MODE })
+    await fs.promises.rename(tmpPath, resolvedLogFilePath)
+    lineCount = kept.length
+  }
+
   const rotate = async (): Promise<void> => {
     try {
       const content = await fs.promises.readFile(resolvedLogFilePath, 'utf-8')
-      const lines = content.split('\n').filter((l) => {
-        return l.length > 0
-      })
-      const kept = lines.slice(-keepAfterRotation)
-      const tmpPath = `${resolvedLogFilePath}.tmp`
-      await fs.promises.writeFile(tmpPath, kept.join('\n') + '\n', { mode: PRIVATE_FILE_MODE })
-      await fs.promises.rename(tmpPath, resolvedLogFilePath)
-      lineCount = kept.length
+      await replaceWithTail(content.split('\n').filter(Boolean))
     } catch {
       // If rotation fails (disk error, permissions), keep logging without rotation.
       // lineCount stays high so rotation will be retried on next write.
@@ -127,6 +128,15 @@ export function createCdpLogger({
     }
     const lines = buffer
     buffer = []
+    // If the entire retained tail is in this batch, replace the file in one write.
+    if (lineCount + lines.length > resolvedMaxEntries && lines.length >= keepAfterRotation) {
+      try {
+        await replaceWithTail(lines)
+        return
+      } catch {
+        // Preserve the incoming entries when rotation fails but appending still works.
+      }
+    }
     // Best effort: a deleted log folder or a full disk must not reject the queue, or logging stops for good
     const written = await fs.promises.appendFile(resolvedLogFilePath, lines.join('\n') + '\n', { mode: PRIVATE_FILE_MODE }).then(
       () => true,

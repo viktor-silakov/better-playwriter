@@ -1314,6 +1314,21 @@ async function getScopedDom(session: ICDPSession, marker: string, contextId?: nu
   }
 }
 
+/** A scoped tree omits its document. Refs need the document ID to detect navigation. */
+async function getScopedAxNodes(session: ICDPSession, root: Protocol.DOM.Node, frameId?: string) {
+  try {
+    const [{ nodes }, { node: document }] = await Promise.all([
+      session.send('Accessibility.queryAXTree', { backendNodeId: root.backendNodeId }),
+      session.send('Accessibility.getRootAXNode', frameId ? { frameId } : undefined),
+    ])
+    if (document.backendDOMNodeId && nodes.some((node) => node.backendDOMNodeId === root.backendNodeId)) {
+      return [...nodes, document]
+    }
+  } catch {
+    // Older targets can lack scoped AX queries. The full tree also handles a disappearing root.
+  }
+}
+
 function buildBackendIdSet(
   rootNodeId: Protocol.DOM.NodeId,
   childrenByParent: Map<Protocol.DOM.NodeId, Protocol.DOM.NodeId[]>,
@@ -1544,11 +1559,14 @@ export async function getAriaSnapshot({
       if (!scopeApplied) throw new Error('Better Playwriter UI is excluded from snapshots.')
     }
 
-    // AX tree first: every node in it is also in the later DOM, so injected Playwriter UI is always found below
-    const { nodes: axNodes } = await session.send('Accessibility.getFullAXTree', frameId ? { frameId } : undefined)
     const scopedDom = scopeApplied && typeof snapshotWorld === 'number'
       ? await getScopedDom(session, scopeAttr, snapshotWorld)
       : undefined
+    // Querying a large subtree can cost Chrome more than exporting its existing AX tree.
+    const scopedAx = scopedDom?.length && scopedDom.length <= 64
+      ? await getScopedAxNodes(session, scopedDom[0], frameId)
+      : undefined
+    const axNodes = scopedAx ?? (await session.send('Accessibility.getFullAXTree', frameId ? { frameId } : undefined)).nodes
     const domNodes = scopedDom ?? (await getFlattenedDocument(session).catch((error) => {
       // Another relay session on this tab disabled DOM between our enable and the request
       if (!String(error).includes('DOM agent')) throw error
