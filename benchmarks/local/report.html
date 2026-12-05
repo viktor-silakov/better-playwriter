@@ -411,6 +411,11 @@
         status,
         r.creditFailure && 'Последний завершённый шаг: ' + (r.creditFailure.lastCompleted ?? 'неизвестен') +
           ', выполнялся: ' + (r.creditFailure.attempted ?? 'неизвестен'),
+        r.creditFailure?.sentAt != null && 'От отправки до ошибки: ' +
+          fmt(r.creditFailure.failedAt - r.creditFailure.sentAt, 0) + ' мс · ' +
+          (r.creditFailure.receivedAt == null ? 'ответ не получен' : 'ответ получен'),
+        r.creditFailure?.form?.observedAt != null && 'Состояние формы за ' +
+          fmt(r.creditFailure.failedAt - r.creditFailure.form.observedAt, 0) + ' мс до ошибки',
         r.creditFailure?.form && 'Баланс: ' + r.creditFailure.form.balance + ', записей: ' + r.creditFailure.form.entries +
           ', поле суммы: ' + (r.creditFailure.form.hasAmount ? 'есть' : 'нет') +
           ', отказ показан: ' + (r.creditFailure.form.declined ? 'да' : 'нет'),

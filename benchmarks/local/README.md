@@ -56,4 +56,4 @@ For an inconclusive run, select one or more numbered experiments in **Следу
 
 Slow relay restarts (at least 1500 ms) and failed restart checks retain a phase trace in the selected run's HTML report and in `benchmarks/local/history/traces/`. Each trace includes elapsed time, poll count, observed tab count and the last verification reached. Round zero is the warm-up. Set `BENCH_RESTART_TRACE_MS=0` to capture every restart. Trace files contain only fixed stage names, counts, timings and completion flags.
 
-When `supplies.credit` fails, the partial report identifies the attempted and last completed form steps and records the observed balance, ledger length, amount-field presence and decline state when available. Diagnostics run after the failed command and do not retry a transaction.
+The raw report records request and reply times and the start and completion of each `supplies.credit` step. A missing reply has a null timestamp. On failure, the report includes the last observed form state and its observation time. The runner reads step progress from a local journal even when the relay is offline. Each transaction runs once.

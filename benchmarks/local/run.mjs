@@ -1,4 +1,5 @@
 // Run from a built checkout. Only the runner uses a direct Chrome connection (launch and cleanup).
+import { observeCreditForm, readCreditSteps } from './credit-trace.mjs'
 import { collectCommands } from './command-metrics.mjs'
 import { writeReport } from './report.mjs'
 import assert from 'node:assert/strict'
@@ -161,8 +162,10 @@ async function timed(name, fn) {
     operation = 'round.other'
   }
 }
-async function execute(code, sessionId = id) {
+async function execute(code, sessionId = id, trace) {
+  if (trace) trace.sentAt = Date.now()
   const result = await request('/cli/execute', { sessionId, code, cwd: temp, timeout: 30000 })
+  if (trace) trace.receivedAt = Date.now()
   assert(!result.isError, result.text)
   return result.text
 }
@@ -188,7 +191,10 @@ const creditSteps = [
 const creditCode = [
   'const p = state.p',
   "const redeem = p.getByRole('button',{name:'Redeem',exact:true})",
-  ...creditSteps.map(([, code], i) => 'state.creditStep = ' + i + '\n' + code),
+  "const fs = require('node:fs')",
+  "const mark = i => fs.appendFileSync('credit-progress.log', i + ' ' + Date.now() + '\\n')",
+  ...creditSteps.map(([, code], i) => 'mark(' + i + ')\n' + code),
+  'mark(' + creditSteps.length + ')',
 ].join('\n')
 // Refuse comparisons across different workload definitions, including the reused fixtures.
 const workload = createHash('sha256').update(await fs.readFile(fileURLToPath(import.meta.url)))
@@ -202,6 +208,7 @@ for (const name of [
 ]) {
   workload.update(await fs.readFile(new URL(name, pages)))
 }
+workload.update(await fs.readFile(new URL('./credit-trace.mjs', import.meta.url)))
 workload.update(await fs.readFile(memoryProbe))
 const gitOutput = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 const revision = gitOutput(['rev-parse', 'HEAD'])
@@ -223,6 +230,7 @@ const report = {
   samples,
   commandRounds: [],
   restartTraces: [],
+  creditTraces: [],
   relayMemory: [],
   tokenizer: 'o200k_base',
   complete: false,
@@ -244,6 +252,11 @@ try {
     viewport: { width: 1280, height: 800 },
     args: ['--load-extension=' + dist, '--disable-extensions-except=' + dist],
   })
+  let creditUrl, lastForm
+  await browser.exposeBinding('recordBenchmarkCreditForm', ({ frame }, form) => {
+    if (frame.url() === creditUrl) lastForm = { ...form, observedAt: Date.now() }
+  })
+  await browser.addInitScript(observeCreditForm, origin)
   report.chrome = browser.browser().version()
   await connected()
   await mcp.connect(
@@ -314,7 +327,10 @@ try {
     `),
     )
     await execute('await state.popup.close()')
-    await goto('/supplies')
+    const creditRoute = '/supplies?round=' + i
+    creditUrl = origin + creditRoute
+    lastForm = null
+    await goto(creditRoute)
     await timed('supplies.reserve', () =>
       execute(`
       const p = state.p
@@ -333,28 +349,27 @@ try {
         throw Error('Receipt and account disagree')
     `),
     )
+    const journal = path.join(temp, 'credit-progress.log')
+    await fs.writeFile(journal, '')
+    const trace = { round: i, sentAt: null, receivedAt: null, failedAt: null }
+    let formAtFailure
     try {
-      await timed('supplies.credit', () => execute(creditCode))
+      await timed('supplies.credit', () => execute(creditCode, id, trace))
     } catch (error) {
-      // A timed-out script may have committed a transaction. Inspect without replaying it.
-      const progress = await relayRequest('/cli/execute', {
-        sessionId: id, cwd: temp, code: 'return state.creditStep', timeout: 2000,
-      }, 3000).catch(() => null)
-      const match = !progress?.isError && /\[return value\] (\d+)$/.exec(progress?.text ?? '')
-      const index = match ? Number(match[1]) : -1
-      const fixture = browser.pages().find((p) => p.url() === origin + '/supplies')
-      const form = await fixture?.locator('body').evaluate((body) => ({
-        balance: Number(body.querySelector('#balance')?.value),
-        entries: body.querySelectorAll('#activity li').length,
-        hasAmount: Boolean(body.querySelector('#panel input')),
-        declined: body.querySelector('#result')?.textContent === 'Insufficient credit',
-      }), undefined, { timeout: 2000 }).catch(() => null)
-      report.creditFailure = {
-        lastCompleted: creditSteps[index - 1]?.[0] ?? null,
-        attempted: creditSteps[index]?.[0] ?? null,
-        form: form ?? null,
-      }
+      trace.failedAt = Date.now()
+      formAtFailure = lastForm
       throw error
+    } finally {
+      const steps = readCreditSteps(await fs.readFile(journal, 'utf8'), creditSteps)
+      report.creditTraces.push({ ...trace, steps })
+      if (trace.failedAt !== null) {
+        report.creditFailure = {
+          ...trace,
+          lastCompleted: steps.findLast(step => step.completedAt !== null)?.step ?? null,
+          attempted: steps.find(step => step.completedAt === null)?.step ?? null,
+          form: formAtFailure,
+        }
+      }
     }
     await goto('/frames')
     const box = 'state.p.frameLocator("iframe").frameLocator("iframe").getByRole("checkbox")'
