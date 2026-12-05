@@ -1365,6 +1365,7 @@ async function getManagedTabGroupTitles(): Promise<Set<string>> {
 }
 
 let tabGroupSyncQueued = false
+const pendingGroupRemovals = new Map<number, Promise<void>>()
 
 /**
  * Queue one tab group sync. A sync reads the store when it starts, so one waiting sync covers every
@@ -2288,6 +2289,15 @@ function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
     newTabs.delete(tabId)
     return { tabs: newTabs }
   })
+
+  // A queued group event can still see the old group in Chrome after detach.
+  // Wait for group cleanup before treating that membership as a new connection.
+  const cleanup = tabGroupQueue
+  pendingGroupRemovals.set(tabId, cleanup)
+  const finished = () => {
+    if (pendingGroupRemovals.get(tabId) === cleanup) pendingGroupRemovals.delete(tabId)
+  }
+  void cleanup.then(finished, finished)
 
   emitChildDetachesForTab(tabId)
 
@@ -3290,7 +3300,17 @@ async function syncAutomaticTab(tabId: number, settings: AutoAttachSettings): Pr
 
   const matches = !isRestrictedUrl(tab.url) && matchesAutoAttachMask(tab.url, settings.masks)
   if (automaticTabs.has(tabId)) {
-    if (!matches) await disconnectTab(tabId)
+    if (!matches) {
+      await disconnectTab(tabId)
+      // The tab can return to a matching URL while Chrome is still removing its old
+      // group. That navigation skips managed groups. Recheck the live tab and rules
+      // once group cleanup finishes, unless another connection already claimed it.
+      void tabGroupQueue.then(async () => {
+        if (!automaticTabs.has(tabId) && !store.getState().tabs.has(tabId)) {
+          await syncAutomaticTab(tabId, await loadAutoAttachSettings())
+        }
+      }).catch(() => logger.debug('Could not recheck automatic tab after group cleanup'))
+    }
     return
   }
   if (!matches || tab.status !== 'complete' || pausedAutoAttachTabs.has(tabId) || store.getState().tabs.has(tabId)) return
@@ -3993,12 +4013,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         if (managedGroups.length === 0) {
           return
         }
-        const { tabs } = store.getState()
         const currentGroupId = await readCurrentGroupId()
+        const { tabs } = store.getState()
         const currentGroup = managedGroups.find((g) => g.id === currentGroupId)
         if (currentGroup) {
           const tabInfo = tabs.get(tabId)
           if (!tabInfo && !isRestrictedUrl(tab.url)) {
+            if (pendingGroupRemovals.has(tabId)) return
             // Chrome puts window.open / target=_blank tabs into the opener's group. Those
             // popups belong to the opener's session, so they inherit its ownership key.
             const sourceTabId = popupSourceTabMap.get(tabId)

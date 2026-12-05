@@ -27,6 +27,10 @@ afterAll(async () => {
 it('remembers manual connections and uses editable URL masks for future tabs', async () => {
   const worker = await getExtensionServiceWorker(context!.browserContext)
   const activeTargets = async () => (await getExtensionsStatus(port))[0]?.activeTargets
+  const isTracked = (url: string) => worker.evaluate(async (url) => {
+    const tab = (await chrome.tabs.query({})).find((tab) => tab.url === url)
+    return tab?.id !== undefined && globalThis.getExtensionState().tabs.has(tab.id)
+  }, url)
 
   const manualTab = await context!.browserContext.newPage()
   await manualTab.goto(`${origin}/manual?private=example`)
@@ -46,9 +50,42 @@ it('remembers manual connections and uses editable URL masks for future tabs', a
   const automaticTab = await context!.browserContext.newPage()
   await automaticTab.goto(`${origin}/automatic`)
   await expect.poll(activeTargets).toBe(2)
-  await automaticTab.goto('about:blank')
-  await expect.poll(activeTargets).toBe(1)
-  await automaticTab.goto(`${origin}/automatic`)
+  // Hold removal from the old group until the matching navigation has checked that group.
+  const holdGroupRemoval = () => worker.evaluateHandle(() => {
+    const ungroup = chrome.tabs.ungroup.bind(chrome.tabs)
+    const getGroup = chrome.tabGroups.get.bind(chrome.tabGroups)
+    const gate = Promise.withResolvers<void>()
+    const checked = Promise.withResolvers<void>()
+    let waiting = false
+    chrome.tabs.ungroup = (async (ids: number | number[]) => {
+      waiting = true
+      await gate.promise
+      return ungroup(ids)
+    }) as typeof chrome.tabs.ungroup
+    chrome.tabGroups.get = (async (id: number) => {
+      const group = await getGroup(id)
+      if (waiting) checked.resolve()
+      return group
+    }) as typeof chrome.tabGroups.get
+    return {
+      groupChecked: checked.promise,
+      finish() {
+        chrome.tabs.ungroup = ungroup
+        chrome.tabGroups.get = getGroup
+        gate.resolve()
+      },
+    }
+  })
+  const removal = await holdGroupRemoval()
+  try {
+    await automaticTab.goto('about:blank')
+    await expect.poll(activeTargets).toBe(1)
+    await automaticTab.goto(`${origin}/automatic`)
+    await removal.evaluate((state) => state.groupChecked)
+  } finally {
+    await removal.evaluate((state) => state.finish())
+    await removal.dispose()
+  }
   await expect.poll(activeTargets).toBe(2)
   await automaticTab.bringToFront()
   await expect(toggle()).resolves.toBe(false)
@@ -67,5 +104,23 @@ it('remembers manual connections and uses editable URL masks for future tabs', a
   // The original manual tab stays available. The manually disconnected tab
   // stays paused even after the new mask is installed.
   await automaticTab.goto(`${origin}/chosen/paused`)
+  await expect.poll(() => isTracked(newTab.url())).toBe(true)
+  expect(await isTracked(automaticTab.url())).toBe(false)
   await expect.poll(activeTargets).toBe(2)
+
+  const secondTab = await context!.browserContext.newPage()
+  await secondTab.goto(`${origin}/chosen/second`)
+  await expect.poll(activeTargets).toBe(3)
+  const pendingRemoval = await holdGroupRemoval()
+  try {
+    await options.locator('#masks').fill('')
+    await options.locator('#save-masks').click()
+    // Removing a rule disconnects both automatic tabs even if Chrome has yet to
+    // finish removing the first one from its group. The manual tab stays attached.
+    await expect.poll(activeTargets).toBe(1)
+    expect(await isTracked(manualTab.url())).toBe(true)
+  } finally {
+    await pendingRemoval.evaluate((state) => state.finish())
+    await pendingRemoval.dispose()
+  }
 })
