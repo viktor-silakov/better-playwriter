@@ -326,6 +326,37 @@ describe('Patchright and verification pages', () => {
     expect(patched).toContain('[ERROR IN PAGE SCRIPT] Loader:Create failed')
   }, 60000)
 
+  it('releases closed pages while the session still reads logs from another tab', async () => {
+    for (const patchright of [false, true]) {
+      const session = await post('/cli/session/new', { patchright })
+      const run = async (code: string) => {
+        const result = await post('/cli/execute', { sessionId: session.id, timeout: 30000, code })
+        expect(result.isError, result.text).toBeFalsy()
+        return result.text as string
+      }
+      try {
+        await run(js`
+          state.kept = await context.newPage();
+          const page = await context.newPage();
+          await getLatestLogs({ page });
+          state.closed = new WeakRef(page);
+          await page.close();
+        `)
+        const result = await run(js`
+          await state.kept.evaluate(() => console.warn('still open'));
+          const logs = await getLatestLogs({ page: state.kept });
+          // queryObjects requests a full collection without requiring Node's --expose-gc flag.
+          (await import('node:v8')).queryObjects(Error, { format: 'count' });
+          return { collected: state.closed.deref() === undefined, logged: logs.some(line => line.includes('still open')) };
+        `)
+        expect(result).toContain('collected: true')
+        expect(result).toContain('logged: true')
+      } finally {
+        await post('/cli/session/delete', { sessionId: session.id, closeCreatedTabs: true })
+      }
+    }
+  }, 60000)
+
   it('switches a session to Patchright and back mid-run, tabs stay open', async () => {
     const session = await post('/cli/session/new', {})
     const run = async (code: string) => {

@@ -26,6 +26,7 @@ import { getLatestRequests, getNetworkActivity, observeRequests, type RecentRequ
 import { ICDPSession, getCDPSessionForPage } from './cdp-session.js'
 import { MAX_EXECUTE_OUTPUT_LENGTH, boundExecuteOutput } from './execute-output.js'
 import type { Protocol } from './cdp-types.js'
+import type { ProtocolMapping } from 'devtools-protocol/types/protocol-mapping.js'
 import { Debugger } from './debugger.js'
 import { Editor } from './editor.js'
 import { getStylesForLocator, formatStylesAsText, type StylesResult } from './styles.js'
@@ -1331,7 +1332,12 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
           count++
           if (typeof element.className === 'string') classes += element.className.length
           let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (element.getAttribute('style')?.length ?? 0) * 4
-          for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) mark = mark * 3 + (element.getAttribute(name)?.length ?? 0)
+          // With no attributes and a zero mark, each step below would still produce zero.
+          if (mark || element.hasAttributes()) {
+            for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) {
+              mark = mark * 3 + (element.getAttribute(name)?.length ?? 0)
+            }
+          }
           marks = (marks * 31 + mark) % 2147483647
           if (element.shadowRoot) {
             shadowText += element.shadowRoot.textContent?.length ?? 0
@@ -1984,6 +1990,18 @@ function watchDialogAnswers(dialog: object, onSecond?: () => void, onFirst?: (me
     }
   }
   dialogAnswers.set(dialog, { count: 0, onSecond, onFirst })
+}
+
+/** A borrowed CDP session can outlive its tab. Its log callbacks must not retain the closed page. */
+function listenForPageLog<K extends 'Runtime.exceptionThrown' | 'Runtime.consoleAPICalled'>(
+  page: Page,
+  cdp: ICDPSession,
+  event: K,
+  listener: (params: ProtocolMapping.Events[K][0]) => void,
+): void {
+  if (page.isClosed()) return
+  cdp.on(event, listener)
+  page.once('close', () => cdp.off(event, listener))
 }
 
 export class PlaywrightExecutor {
@@ -3159,7 +3177,7 @@ export class PlaywrightExecutor {
     let previewsArrive = false
     getCDPSessionForPage({ page })
       .then((cdp) => {
-        cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
+        listenForPageLog(page, cdp, 'Runtime.exceptionThrown', ({ exceptionDetails }) => {
           // A promise rejected with a string can arrive with no exception object, only its text.
           if (exceptionDetails.exception?.type === 'string' || !exceptionDetails.exception) {
             thrownStrings.push(exceptionDetails.exception ? String(exceptionDetails.exception.value) : exceptionDetails.text)
@@ -3208,12 +3226,12 @@ export class PlaywrightExecutor {
     }
     getCDPSessionForPage({ page })
       .then((cdp) => {
-        cdp.on('Runtime.consoleAPICalled', (event) => {
+        listenForPageLog(page, cdp, 'Runtime.consoleAPICalled', (event) => {
           if (isNew(event.timestamp)) {
             this.addBrowserLog({ page, logEntry: `[${event.type}] ${event.args.map(describeRemoteObject).join(' ')}` })
           }
         })
-        cdp.on('Runtime.exceptionThrown', ({ timestamp, exceptionDetails }) => {
+        listenForPageLog(page, cdp, 'Runtime.exceptionThrown', ({ timestamp, exceptionDetails }) => {
           if (isNew(timestamp)) {
             this.addPageError({
               page,
