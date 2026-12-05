@@ -11,7 +11,11 @@ did to the bench server; `score.mjs` scores those events, never the agent's own 
 
 Check a box only with its evidence (round names and numbers).
 
-## Metrics (per round of the five apps, Sonnet agents through the extension)
+## Current decision
+
+Score every assigned task on its first episode. A pass requires the requested browser outcome within budget and the actual receipt in the final answer when requested. Report clean episodes, false claims, monitored side effects, timeouts, wall time and tool tokens spent per passed task. Keep the 14 main tasks, the previous regression cases and each transfer family separate. Run the isolated reference and its near misses before comparing two agent rounds. See [the benchmark instructions](../benchmarks/agent-bench/README.md).
+
+## Historical metrics (per round of the five apps, Sonnet agents through the extension)
 
 | Metric | How | Target |
 | --- | --- | --- |

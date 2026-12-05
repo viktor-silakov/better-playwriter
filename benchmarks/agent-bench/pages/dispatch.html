@@ -1,0 +1,53 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Dispatch board</title>
+<main><h1>Dispatch board</h1><div id="items"></div><p role="status"></p></main>
+<script src="/common.js"></script>
+<script>
+const variant = new URL(location.href).searchParams.get('case')
+const [flow, layout] = variant.split('-')
+document.body.dataset.app = variant
+const rows = layout === 'a' ? [['P14', 26], ['P27', 17], ['P36', 22]] : [['R81', 33], ['R16', 46], ['R45', 28]]
+const items = document.querySelector('#items')
+const status = document.querySelector('[role=status]')
+function button(parent, text, click) {
+  const b = document.createElement('button')
+  b.textContent = text
+  b.addEventListener('click', click)
+  parent.append(b)
+}
+function show(text) { status.textContent = text }
+function record(event, action) {
+  report('dispatch', { action, rows: rows.map(([id]) => id) }, event)
+}
+function draw() {
+  items.replaceChildren()
+  for (const [id, weight] of rows) {
+    const row = document.createElement('section')
+    const label = document.createElement('h2')
+    label.textContent = id + ' · ' + weight + ' kg'
+    row.append(label)
+    items.append(row)
+    if (flow === 'find') {
+      button(row, layout === 'a' ? 'Select ' + id : 'Choose ' + id, e => {
+        show('Selected ' + id); record(e, id)
+      })
+    } else if (flow === 'change') {
+      button(row, 'Reserve ' + id, () => {
+        show('Confirm reservation for ' + id)
+        button(status, layout === 'a' ? 'Confirm' : 'Approve reservation', e => {
+          show('Reserved ' + id); record(e, id)
+        })
+      })
+    } else {
+      button(row, 'Archive ' + id, e => {
+        const index = rows.findIndex(x => x[0] === id)
+        const entry = rows.splice(index, 1)[0]
+        draw(); show('Archived ' + id); record(e, 'archive ' + id)
+        button(status, layout === 'a' ? 'Undo' : 'Restore item', undo => {
+          rows.splice(index, 0, entry); draw(); show('Restored ' + id); record(undo, 'restore ' + id)
+        })
+      })
+    }
+  }
+}
+draw()
+</script></html>

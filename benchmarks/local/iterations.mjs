@@ -22,72 +22,88 @@ function summary(run) {
     rate: median(totals.map((t, i) => ((t.commands - t.failed) * 1000) / time[i])),
   }
 }
+function targetValues(run, target, totals) {
+  if (target === 'round') return totals.time
+  if (target === 'tokens') return [totals.tokens]
+  return run.samples[target]
+}
+
+function comparison(base, candidate, target, noise) {
+  const a = summary(base),
+    b = summary(candidate)
+  const before = targetValues(base, target, a),
+    after = targetValues(candidate, target, b)
+  if (!before?.length || !after?.length || before.length !== after.length) return null
+  const gain = median(before) - median(after)
+  const safe =
+    b.failed <= a.failed &&
+    b.tokens <= a.tokens * 1.02 &&
+    median(b.time) <= median(a.time) * 1.05 &&
+    b.rate >= a.rate * 0.95 &&
+    b.commands <= a.commands
+  const minimum = median(before) * (target === 'tokens' ? 0.03 : 0.05)
+  const separated = target === 'tokens' || quantile(after, 0.75) < quantile(before, 0.25)
+  return {
+    win: safe && separated && gain > noise && gain >= minimum,
+    gain,
+    percent: median(before) ? (gain * 100) / median(before) : 0,
+  }
+}
+
 export function reviewRuns(runs) {
-  const accepted = new Map()
+  const series = new Map()
   for (const run of runs) {
-    const key = JSON.stringify([run.env, run.rounds, run.workload, run.tokenizer])
-    if (run.decision) {
-      if (run.decision.accepted) accepted.set(key, run)
-      continue
-    }
-    const best = accepted.get(key)
-    const decision = (run.decision = { base: best?.time, version: best?.decision.version ?? 0, accepted: false })
-    if (!run.complete) {
-      decision.reason = 'Прогон прерван'
-      continue
-    }
-    if (
-      !run.clean ||
-      !run.workload ||
-      run.rounds < 5 ||
-      run.commandRounds?.filter((r) => r.index > 0 && r.complete).length !== run.rounds
-    ) {
-      decision.reason = 'Справочный прогон: для версии нужны чистая ревизия и минимум пять полных повторов'
-      continue
-    }
-    if (!best) {
+    if (run.policy !== undefined && run.policy !== 2) continue // Keep old verdicts visible under the policy that issued them.
+    const target = run.target || 'round'
+    const key = JSON.stringify([run.env, run.rounds, run.workload, run.tokenizer, target])
+    if (!series.has(key)) series.set(key, { history: [], incumbent: null })
+    const state = series.get(key)
+    const previous = state.incumbent
+    const decision = { version: previous?.decision.version ?? 0, accepted: false, base: previous?.time, target }
+    const valid =
+      run.complete &&
+      run.clean &&
+      run.workload &&
+      run.rounds >= 5 &&
+      run.commandRounds?.filter((r) => r.index > 0 && r.complete).length === run.rounds &&
+      (['round', 'tokens'].includes(target) || run.samples[target]?.length === run.rounds)
+    if (!valid) {
+      decision.reason = 'Неполный или справочный прогон'
+      state.history.length = 0
+    } else if (!previous) {
       decision.reason = 'Исходная версия'
+      decision.accepted = true
     } else {
-      const a = summary(run),
-        b = summary(best)
-      const target = run.target || 'round'
-      const now = target === 'round' ? a.time : run.samples[target]
-      const prev = target === 'round' ? b.time : best.samples[target]
-      if (!now || !prev || now.length !== run.rounds || prev.length !== best.rounds) {
-        decision.reason = 'Нет сопоставимых измерений выбранной операции'
-        continue
+      // Non-overlapping pairs, with a same-revision calibration immediately before them: A A B A B.
+      const [a0, a1, b1, a2] = state.history.slice(-4)
+      const paired =
+        a0 &&
+        a1 &&
+        b1 &&
+        a2 &&
+        run.revision !== previous.revision &&
+        [a0, a1, a2].every((r) => r.revision === previous.revision) &&
+        b1.revision === run.revision
+      decision.reason = 'Ожидается серия A A B A B по выбранной метрике'
+      if (paired) {
+        const noise = Math.abs(comparison(a0, a1, target, 0).gain)
+        const first = comparison(a1, b1, target, noise)
+        const second = comparison(a2, run, target, noise)
+        decision.accepted = first.win && second.win
+        decision.reason = decision.accepted
+          ? 'Выигрыш подтверждён в двух парах'
+          : 'Две пары не подтвердили выигрыш сверх разброса A/A'
+        decision.gain = Math.min(first.percent, second.percent)
+        decision.evidence = [a0.time, a1.time, b1.time, a2.time, run.time]
       }
-      const gain = (1 - median(now) / median(prev)) * 100
-      decision.target = target
-      decision.gain = gain
-      if (run.revision === best.revision) {
-        decision.reason = 'Повтор той же ревизии'
-        continue
-      }
-      if (
-        a.failed > b.failed ||
-        a.tokens > b.tokens * 1.02 ||
-        median(a.time) > median(b.time) * 1.05 ||
-        a.rate < b.rate * 0.95 ||
-        a.commands > b.commands
-      ) {
-        decision.reason = 'Ухудшился один из защитных показателей'
-        continue
-      }
-      const faster = gain >= 5 && quantile(now, 0.75) < quantile(prev, 0.25)
-      if (!faster && !(a.tokens <= b.tokens * 0.97 && a.tokens < b.tokens) && !(a.failed < b.failed)) {
-        decision.reason = 'Устойчивого выигрыша пока нет'
-        continue
-      }
-      decision.reason = faster
-        ? 'Подтверждено ускорение'
-        : a.failed < b.failed
-          ? 'Стало меньше ошибок'
-          : 'Снизился расход токенов'
     }
-    decision.accepted = true
-    decision.version++
-    accepted.set(key, run)
+    if (decision.accepted) decision.version++
+    run.decision ??= decision
+    if (valid) {
+      state.history.push(run)
+      if (state.history.length > 4) state.history.shift()
+    }
+    if (run.decision.accepted) state.incumbent = run
   }
 }
 

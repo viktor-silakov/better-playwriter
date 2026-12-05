@@ -63,7 +63,25 @@ tin.addEventListener('input', () => {
 tin.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault() })
 document.getElementById('save').addEventListener('click', (e) => {
   const editor = document.querySelector('.editor')
-  const value = { title: document.getElementById('title').value.trim(), text: editor.innerText.trim(), bold: [...editor.querySelectorAll('b, strong')].map((b) => b.textContent.trim()).filter(Boolean), tags: [...tags].sort() }
+  const runs = []
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    const element = node.parentElement
+    const css = getComputedStyle(element)
+    if (!element.getClientRects().length || css.visibility !== 'visible') continue
+    const decorated = css.fontStyle !== 'normal' || css.textDecorationLine !== 'none' || element.closest('li')
+    const style = decorated ? 'formatted' : Number(css.fontWeight) >= 600 ? 'bold' : 'plain'
+    if (runs.at(-1)?.style === style) runs.at(-1).text += node.data
+    else runs.push({ style, text: node.data })
+  }
+  for (const run of runs) run.text = run.text.replaceAll('\u00a0', ' ').trim()
+  const value = {
+    title: document.getElementById('title').value.trim(),
+    text: editor.innerText.replaceAll('\u00a0', ' ').trim(),
+    runs: runs.filter(run => run.text),
+    tags: [...tags].sort(),
+  }
   document.getElementById('saved').textContent = 'Note saved'
   report('note', value, e)
 })

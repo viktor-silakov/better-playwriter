@@ -32,8 +32,9 @@ const rows = Object.entries(base.samples).map(([name, before]) => {
     baselineMs: percentile(before, 0.5),
     candidateMs: percentile(after, 0.5),
     medianChangePct: +(100 * (percentile(after, 0.5) / percentile(before, 0.5) - 1)).toFixed(1),
-    baselineP95: percentile(before, 0.95),
-    candidateP95: percentile(after, 0.95),
+    n: before.length,
+    [before.length < 20 ? 'baselineMaxMs' : 'baselineP95Ms']: percentile(before, 0.95),
+    [after.length < 20 ? 'candidateMaxMs' : 'candidateP95Ms']: percentile(after, 0.95),
   }
 })
 console.table(rows)

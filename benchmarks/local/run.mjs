@@ -105,8 +105,16 @@ async function relayRequest(route, body, timeoutMs = 35000) {
   return response.json()
 }
 let relay, browser, id
+const memoryProbe = fileURLToPath(new URL('./relay-memory.cjs', import.meta.url))
 function startRelay() {
-  relay = spawn(process.execPath, [cli, 'serve', '--host', '127.0.0.1'], { cwd: temp, env, stdio: 'ignore' })
+  relay = spawn(process.execPath, ['--require', memoryProbe, cli, 'serve', '--host', '127.0.0.1'], { cwd: temp, env, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+}
+async function relayMemory() {
+  const reply = once(relay, 'message', { signal: AbortSignal.timeout(3000) })
+  relay.send('sample-relay-memory')
+  const [sample] = await reply
+  assert(sample.peakRssBytes > 0 && sample.rssBytes > 0)
+  return sample
 }
 async function connected(mark = () => {}) {
   let extension
@@ -194,6 +202,7 @@ for (const name of [
 ]) {
   workload.update(await fs.readFile(new URL(name, pages)))
 }
+workload.update(await fs.readFile(memoryProbe))
 const gitOutput = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 const revision = gitOutput(['rev-parse', 'HEAD'])
 const clean = () => !gitOutput(['status', '--porcelain', '--ignore-submodules=none'])
@@ -214,6 +223,7 @@ const report = {
   samples,
   commandRounds: [],
   restartTraces: [],
+  relayMemory: [],
   tokenizer: 'o200k_base',
   complete: false,
 }
@@ -458,6 +468,7 @@ try {
       /false/,
     )
     const restart = { round: i, thresholdMs: traceThreshold, events: [], complete: false }
+    const beforeRestart = await relayMemory()
     const restartStart = performance.now()
     const mark = (phase, tabs) => {
       const ms = Math.round(performance.now() - restartStart)
@@ -507,6 +518,8 @@ try {
     }
     await request('/cli/session/delete', { sessionId: second })
     await timed('session.close', () => request('/cli/session/delete', { sessionId: id, closeCreatedTabs: true }))
+    const afterClose = await relayMemory()
+    report.relayMemory.push({ round: i, peakRssBytes: Math.max(beforeRestart.peakRssBytes, afterClose.peakRssBytes), afterCloseRssBytes: afterClose.rssBytes })
     finishRound(i, true)
     console.log(i ? 'Sample ' + i + ' / ' + rounds : 'Warm-up passed')
   }
@@ -534,8 +547,8 @@ for (const [name, values] of Object.entries(samples)) {
     name,
     'p50',
     sorted[Math.ceil(sorted.length * 0.5) - 1],
-    'p95',
+    sorted.length < 20 ? 'max' : 'p95',
     sorted[Math.ceil(sorted.length * 0.95) - 1],
-    'ms',
+    'ms, n=' + sorted.length,
   )
 }

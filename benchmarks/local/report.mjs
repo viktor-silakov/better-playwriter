@@ -29,14 +29,16 @@ export async function writeReport(dir) {
     const r = JSON.parse(await fs.readFile(path.join(archive, name), 'utf8'))
     if (r.schema !== 1 || !r.samples) continue
     const verdictFile = path.join(archive, name.replace('.json', '.decision.json'))
-    let decision
+    let decision, policy = 2
     try {
-      decision = JSON.parse(await fs.readFile(verdictFile, 'utf8')).decision
+      const saved = JSON.parse(await fs.readFile(verdictFile, 'utf8'))
+      decision = saved.decision
+      policy = saved.policy ?? 1
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
     runs.push({
-      decision,
+      decision, policy,
       time: Number.parseInt(name, 10),
       revision: r.revision,
       workload: r.workload,
@@ -49,6 +51,7 @@ export async function writeReport(dir) {
       samples: r.samples,
       commandRounds: r.commandRounds,
       restartTraces: r.restartTraces,
+      relayMemory: r.relayMemory,
       creditFailure: r.creditFailure,
       round: r.round,
       last: r.lastOperation,
@@ -59,7 +62,7 @@ export async function writeReport(dir) {
     run.steps = nextSteps(run)
     // Preserve the decision and the exact Git revision even if acceptance rules later change.
     const destination = path.join(archive, run.time + '.decision.json')
-    const record = { run: run.time, revision: run.revision, workload: run.workload, policy: 1, decision: run.decision }
+    const record = { run: run.time, revision: run.revision, workload: run.workload, policy: run.policy, decision: run.decision }
     const temp = destination + '.' + process.pid + '.tmp'
     try {
       await fs.access(destination)

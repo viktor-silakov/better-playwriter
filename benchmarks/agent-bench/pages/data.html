@@ -78,7 +78,7 @@ const drawCities = () => {
     tr.cells[1].textContent = pop.toLocaleString('en-US')
     tr.querySelector('button').addEventListener('click', (e) => {
       document.getElementById('city-status').textContent = 'Picked ' + city
-      report('city', city, e)
+      report('city', { city, largestFirst: sortKey === 'pop' && dir === -1, position: tr.sectionRowIndex + 1 }, e)
     })
     tbody.append(tr)
   }

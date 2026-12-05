@@ -86,7 +86,7 @@ const menu = (e, trip) => {
     t.className = 'toast'
     t.setAttribute('role', 'status')
     t.innerHTML = 'Trip deleted <button>Undo</button>'
-    t.querySelector('button').addEventListener('click', (u) => { trips.splice(index, 0, trip); draw(); t.remove(); report('undo', trip[0], u) })
+    t.querySelector('button').addEventListener('click', (u) => { trips.splice(index, 0, trip); draw(); t.remove(); report('undo', trip[0], u, { restored: trips.filter((row) => row[0] === trip[0]).length === 1 }) })
     document.body.append(t)
     setTimeout(() => t.remove(), 4000)
   })

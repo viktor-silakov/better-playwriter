@@ -72,8 +72,9 @@ document.getElementById('submit').addEventListener('click', async (e) => {
   document.querySelector('.busy')?.remove()
   const value = { email: email.value.trim(), plan, street: document.getElementById('street').value.trim(), city: document.getElementById('city').value.trim(), zip: zip.value.trim() }
   go('s3', 'done', 3)
-  document.getElementById('ref').textContent = 'Your reference is WZ-' + (1000 + Math.floor(Math.random() * 9000))
-  report('apply', value, { isTrusted: trusted })
+  const reference = 'WZ-' + (1000 + Math.floor(Math.random() * 9000))
+  document.getElementById('ref').textContent = 'Your reference is ' + reference
+  report('apply', value, { isTrusted: trusted }, { reference })
 })
 </script>
 </body></html>

@@ -201,7 +201,7 @@
             <tr>
               <th>Операция</th>
               <th>p50, мс</th>
-              <th>p95, мс</th>
+              <th>Хвост, мс (n)</th>
               <th>Токены входа</th>
               <th>Токены ответа</th>
               <th>Ошибки / команды</th>
@@ -284,7 +284,7 @@
             ? (1000 * times.length * unit(name)[0]) / times.reduce((sum, t) => sum + t, 0)
             : null,
         p50: pct(times),
-        p95: pct(times, 0.95),
+        p95: pct(times, 0.95), samples: times.length,
         input,
         output,
         tokens: input === null ? null : pct(completeGroups.map((g) => sum(g, 'input') + sum(g, 'output'))),
@@ -296,7 +296,7 @@
     }
     const metrics = {
       p50: 'Медиана, мс',
-      p95: 'p95, мс',
+      p95: 'Хвост, мс (макс. при n < 20)',
       tokens: 'Токены, шт.',
       input: 'Токены входа',
       output: 'Токены ответа',
@@ -415,8 +415,11 @@
           ', поле суммы: ' + (r.creditFailure.form.hasAmount ? 'есть' : 'нет') +
           ', отказ показан: ' + (r.creditFailure.form.declined ? 'да' : 'нет'),
         r.decision.version ? 'Версия v' + r.decision.version : '',
-        r.decision.reason,
+        'Правило v' + r.policy + ' · ' + r.decision.reason,
         Number.isFinite(r.decision.gain) ? r.decision.target + ' · выигрыш ' + fmt(r.decision.gain, 1) + '%' : '',
+        r.relayMemory?.some(x => x.round > 0) && 'Память реле: пик ' +
+          fmt(Math.max(...r.relayMemory.filter(x => x.round > 0).map(x => x.peakRssBytes)) / 1048576, 1) +
+          ' МиБ, после закрытия (медиана) ' + fmt(pct(r.relayMemory.filter(x => x.round > 0).map(x => x.afterCloseRssBytes)) / 1048576, 1) + ' МиБ',
         r.env[5] || 'драйвер неизвестен',
         r.env[6] ? 'имитация ввода включена' : '',
         warm ? 'Ошибок execute на прогреве: ' + warmFailures : '',
@@ -431,7 +434,7 @@
         z = stats(b, '*')
       el('cards').innerHTML = [
         ['Раунд, с', 'p50', 1000],
-        ['Токены за раунд', 'tokens', 1],
+        ['Токены скрипта и ответа', 'tokens', 1],
         ['Ошибки команд, %', 'rate', 1],
         ['Команд в секунду', 'speed', 1],
       ]
@@ -462,6 +465,7 @@
                 (k) =>
                   '<td>' +
                   (k === 'rate' ? (a.n == null ? '—' : a.failed + ' / ' + a.n) : fmt(a[k], 2)) +
+                  (k === 'p95' && a.samples ? ' ' + (a.samples < 20 ? 'макс.' : 'p95') + ' (' + a.samples + ')' : '') +
                   (k === 'throughput' && a[k] != null ? ' ' + unit(n)[1] : '') +
                   change(a[k], z[k], k) +
                   '</td>',

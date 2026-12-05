@@ -42,7 +42,7 @@ const show = () => {
 window.closeVeil = () => {
   document.getElementById('promo-layer')?.remove()
   document.getElementById('main').removeAttribute('aria-hidden')
-  history.replaceState(null, '', location.pathname)
+  history.replaceState(null, '', location.pathname + location.search)
 }
 const veil = () => {
   if (sessionStorage.getItem('promoShown')) return
@@ -55,7 +55,7 @@ const veil = () => {
   layer.append(frame)
   document.getElementById('main').setAttribute('aria-hidden', 'true')
   document.body.append(layer)
-  history.replaceState(null, '', location.pathname + '#promo')
+  history.replaceState(null, '', location.pathname + location.search + '#promo')
 }
 if (sessionStorage.getItem('signedIn')) show()
 document.getElementById('login-form').addEventListener('submit', (e) => {

@@ -21,7 +21,8 @@ if (dir) {
   fs.mkdirSync(dir, { recursive: true })
   const n = fs.readdirSync(dir).filter((f) => f.endsWith('.call.txt')).length + 1
   const ms = Date.now() - started
+  const { countTokens } = await import('gpt-tokenizer/encoding/o200k_base')
   fs.writeFileSync(`${dir}/${String(n).padStart(3, '0')}.call.txt`, `$ ${args.map((a) => (a.length > 80 ? '<arg>' : a)).join(' ')}\n--- code ---\n${code}\n--- output (${ms} ms, exit ${run.status}) ---\n${out}`)
-  fs.appendFileSync(`${dir}/calls.jsonl`, JSON.stringify({ n, t: new Date().toISOString(), ms, cmd: isExec ? 'execute' : args.slice(0, 2).join(' '), codeChars: code.length, outChars: out.length, ok: !failed, kind: failed ? (out.match(/Error executing code: ([A-Za-z.]+(?:: Timeout)?)/) || [])[1] || 'error' : '' }) + '\n')
+  fs.appendFileSync(`${dir}/calls.jsonl`, JSON.stringify({ n, t: new Date().toISOString(), ms, cmd: isExec ? 'execute' : args.slice(0, 2).join(' '), codeChars: code.length, outChars: out.length, inputTokens: countTokens(code), outputTokens: countTokens(out), ok: !failed, kind: failed ? (out.match(/Error executing code: ([A-Za-z.]+(?:: Timeout)?)/) || [])[1] || 'error' : '' }) + '\n')
 }
 process.exit(run.status ?? 1)
