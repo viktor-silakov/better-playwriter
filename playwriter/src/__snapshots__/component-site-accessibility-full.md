@@ -1,0 +1,62 @@
+[return value] URL: http://127.0.0.1:PORT/components
+    - banner:
+      - role=link[name="Example UI"i]
+      - navigation "Main":
+        - role=link[name="Docs"i]
+        - role=link[name="Components"i]
+        - role=link[name="Blocks"i]
+        - role=link[name="Themes"i]
+      - [opens dialog] role=button[name="Search documentation"i]:
+        - text: "Search… ⌘K"
+      - role=button[name="Toggle theme"i]
+    - main:
+      - heading "Build your component library" [level=1]
+      - paragraph:
+        - text: "Accessible components you can copy into your apps."
+      - role=link[name="Get Started"i]
+      - role=link[name="Browse Components"i]
+      - tablist "Examples":
+        - [selected] role=tab[name="Mail"i]
+        - role=tab[name="Tasks"i]
+        - role=tab[name="Forms"i]
+      - tabpanel "Mail":
+        - form:
+          - labeltext:
+            - text: "Email"
+            - [placeholder="Contact address"] role=textbox[name="Email"i]
+          - labeltext:
+            - text: "Password"
+            - role=textbox[name="Password"i]
+            - role=checkbox[name="Accept terms"i]
+          - labeltext:
+            - text: "Plan"
+            - [value="Free"] role=combobox[name="Plan"i]:
+              - menulistpopup:
+                  - [selected] role=option[name="Free"i]
+                  - role=option[name="Team"i]
+          - group "Notify me about":
+              - [checked] role=radio[name="All messages"i]
+              - role=radio[name="Mentions"i]
+          - role=button[name="Create account"i]
+          - [disabled] role=button[name="Import"i]
+        - table "Payments":
+          - rowgroup:
+            - row:
+              - columnheader "Status"
+              - columnheader "Email"
+              - columnheader "Amount"
+            - row:
+              - cell "Success"
+              - cell "Contact A"
+              - cell "$316.00"
+            - row:
+              - cell "Processing"
+              - cell "Contact B"
+              - cell "$242.00"
+    - contentinfo:
+      - paragraph:
+        - text: "Built for the examples. The source is on"
+        - role=link[name="Example Code"i]
+        - text: "."
+
+use refToLocator({ ref: 'e3', page: state.page }) to get locators for ref strings.

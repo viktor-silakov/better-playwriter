@@ -1,0 +1,63 @@
+[return value] URL: http://127.0.0.1:PORT/thread
+    - layouttable:
+        - layouttablerow:
+          - layouttablecell "Example News new | past | comments | submit":
+            - role=link[name="Example News"i]
+            - role=link[name="new"i]
+            - role=link[name="past"i] >> nth=0
+            - role=link[name="comments"i]
+            - role=link[name="submit"i]
+          - layouttablecell:
+            - role=link[name="login"i]
+    - layouttable:
+        - layouttablerow:
+          - layouttablecell:
+            - link "▲" [id="up_1"]
+          - layouttablecell "Example Launch (example.com)":
+            - role=link[name="Example Launch"i]
+            - role=link[name="example.com"i]
+        - layouttablerow:
+          - layouttablecell "57 points by reader-1 on Oct 9, 2006 | hide | past | favorite | 3 comments":
+            - role=link[name="reader-1"i]
+            - role=link[name="on Oct 9, 2006"i] >> nth=0
+            - role=link[name="hide"i]
+            - role=link[name="past"i] >> nth=1
+            - role=link[name="favorite"i]
+            - role=link[name="3 comments"i]
+    - form:
+      - role=textbox[name="Comment"i]
+      - role=button[name="add comment"i]
+    - layouttable:
+        - layouttablerow:
+          - layouttablecell:
+            - link "▲" [id="up_15"]
+          - layouttablecell "reader-2 on Oct 9, 2006 The rising star of venture capital. reply":
+            - role=link[name="reader-2"i]
+            - role=link[name="on Oct 9, 2006"i] >> nth=1
+            - role=link[name="reply"i] >> nth=0
+        - layouttablerow:
+          - layouttablecell:
+            - link "▲" [id="up_17"]
+          - layouttablecell "reader-3 on Oct 9, 2006 Is there anywhere to eat nearby? reply":
+            - role=link[name="reader-3"i]
+            - role=link[name="on Oct 9, 2006"i] >> nth=2
+            - role=link[name="reply"i] >> nth=1
+        - layouttablerow:
+          - layouttablecell:
+            - link "▲" [id="up_1079"]
+          - layouttablecell "reader-4 on Feb 25, 2007 So, just to see how this works, a third comment. reply":
+            - role=link[name="reader-4"i]
+            - role=link[name="on Feb 25, 2007"i]
+            - role=link[name="reply"i] >> nth=2
+    - contentinfo:
+      - role=link[name="Guidelines"i]
+      - text: "|"
+      - role=link[name="FAQ"i]
+      - text: "|"
+      - role=link[name="Lists"i]
+      - form:
+        - labeltext:
+          - text: "Search:"
+          - role=textbox[name="Search:"i]
+
+use refToLocator({ ref: 'e3', page: state.page }) to get locators for ref strings.
