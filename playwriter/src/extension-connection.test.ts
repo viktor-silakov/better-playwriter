@@ -1696,3 +1696,51 @@ it.each(['transient', 'cancel', 'close'] as const)('restores a tab after restart
     await cleanupTestContext(ctx, null)
   }
 }, 90000)
+
+it('finishes the previous debugger detach before restoring a tab on relay restart', async () => {
+  const port = 19998
+  const ctx = await setupTestContext({ port, tempDirPrefix: 'pw-detach-order-', toggleExtension: true })
+  try {
+    const worker = await getExtensionServiceWorker(ctx.browserContext)
+    const gate = await worker.evaluateHandle(() => {
+      const detach = chrome.debugger.detach.bind(chrome.debugger)
+      const attach = chrome.debugger.attach.bind(chrome.debugger)
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      let pending = false
+      let overlapping = 0
+      chrome.debugger.detach = (async (target) => {
+        pending = true
+        started.resolve()
+        await release.promise
+        try { return await detach(target) } finally { pending = false }
+      }) as typeof chrome.debugger.detach
+      chrome.debugger.attach = (async (target, version) => {
+        if (pending) overlapping++
+        return attach(target, version)
+      }) as typeof chrome.debugger.attach
+      return { started: started.promise, finish: () => release.resolve(), overlaps: () => overlapping }
+    })
+    try {
+      ctx.relayServer.close()
+      await gate.evaluate(g => g.started)
+      ctx.relayServer = await startPlayWriterCDPRelayServer({ port })
+      await expect.poll(async () => {
+        const status = await (await fetch(`http://127.0.0.1:${port}/extensions/status`)).json() as { extensions: unknown[] }
+        return status.extensions.length
+      }, {timeout: 15000}).toBe(1)
+      // Give the original uncoordinated handshake both of its attach attempts.
+      await new Promise(resolve => setTimeout(resolve, 350))
+    } finally {
+      await gate.evaluate(g => g.finish())
+    }
+    await expect.poll(async () => {
+      const status = await (await fetch(`http://127.0.0.1:${port}/extension/status`)).json() as { inventoryReady: boolean; activeTargets: number }
+      return [status.inventoryReady, status.activeTargets]
+    }, {timeout: 5000}).toEqual([true, 1])
+    expect(await gate.evaluate(g => g.overlaps())).toBe(0)
+    await gate.dispose()
+  } finally {
+    await cleanupTestContext(ctx, null)
+  }
+}, 30000)

@@ -360,12 +360,16 @@ type RelayMessageSink = { send(message: any): void; remoteRuntime?: RemoteTunnel
 /** Active relay connections arriving through the tunnel, keyed by tunnelId:connId. */
 const remoteRelayConnections = new Map<string, { send(message: any): void }>()
 
+const pendingDebuggerDetaches = new Map<number, Promise<void>>()
+
 // No relay consumes the tabs anymore: drop debuggers so a later reconnect re-attaches fresh.
 function detachAllTabDebuggers(): void {
   for (const tabId of store.getState().tabs.keys()) {
-    chrome.debugger.detach({ tabId }).catch((err) => {
+    if (pendingDebuggerDetaches.has(tabId)) continue
+    const detach = chrome.debugger.detach({ tabId }).catch((err) => {
       logger.debug('Error detaching from tab:', tabId, err.message)
-    })
+    }).finally(() => pendingDebuggerDetaches.delete(tabId))
+    pendingDebuggerDetaches.set(tabId, detach)
   }
   childSessions.clear()
 }
@@ -2706,6 +2710,9 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
         return
       }
       const signal = debuggerCancellation.signal
+      // Chrome may still own the debugger from the previous socket. Reattaching before
+      // detach settles can exhaust the retries and remove a live tab from the inventory.
+      await pendingDebuggerDetaches.get(tabId)
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt) await sleep(100)
         try {
