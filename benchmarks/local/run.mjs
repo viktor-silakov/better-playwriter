@@ -187,6 +187,24 @@ async function execute(code, sessionId = id, trace, executionId) {
   return result.text
 }
 const goto = (route) => execute('await state.p.goto(' + JSON.stringify(origin + route) + ')')
+function checkGridSnapshot(text, size) {
+  for (const control of [
+    'textbox "Filter"',
+    'button "Count"',
+    'button "Attachment"',
+    'combobox "State"',
+    'link "Details"',
+    'link "Export"',
+  ]) {
+    assert(text.includes('- ' + control), `Missing ${control} in the ${size} snapshot`)
+  }
+  if (size === 'large') {
+    assert.match(text, /- cell "Record 0"/)
+    assert.match(text, /- cell "Record 999"/)
+  }
+  if (size === 'frames12') assert.match(text, /checkbox "Subscribe to the monthly newsletter"/)
+}
+
 const creditSteps = [
   ['open-deposit', `await p.getByRole('button',{name:'Add credit'}).click()`],
   ['wait-deposit', `await p.getByRole('button',{name:'Deposit',exact:true}).waitFor()`],
@@ -301,11 +319,18 @@ try {
       ['frames12', '/grid?frames'],
     ]) {
       await timed('navigate.' + size, () => goto(route))
-      await timed('snapshot.' + size, () =>
-        execute('return await snapshot({page:state.p,showDiffSinceLastCall:false})').then((t) =>
-          assert.match(t, /Ledger|Filter/),
-        ),
+      const snapshotText = await timed('snapshot.' + size, () =>
+        execute('return await snapshot({page:state.p,showDiffSinceLastCall:false})'),
       )
+      checkGridSnapshot(snapshotText, size)
+      if (i === 0 && size === 'frames12') {
+        const lastFrame = await execute(`
+          const frames = state.p.frames()
+          if (frames.length !== 13) throw Error('Expected twelve child frames')
+          return await snapshot({page:state.p,frame:frames[12],showDiffSinceLastCall:false})
+        `)
+        assert.match(lastFrame, /^\s*- checkbox "Subscribe to the monthly newsletter"/m)
+      }
       const clickStart = Date.now()
       await timed('click.' + size, () => execute('await state.p.getByRole("button",{name:"Count",exact:true}).click()'))
       const clickEnd = Date.now()
