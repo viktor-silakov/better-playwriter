@@ -1,3 +1,4 @@
+import { daemonDiagnostics } from './local-diagnostics.js'
 import { readEnv } from './runtime-config.js'
 import { defaultSessionCounterPath, startPlayWriterCDPRelayServer, type RelayServer } from './cdp-relay.js'
 import { createFileLogger } from './create-logger.js'
@@ -10,18 +11,18 @@ process.title = 'better-playwriter-ws-server'
 
 const logger = createFileLogger()
 
-installProcessGuard({ logger })
-
 export async function startServer({
   port = RELAY_PORT,
   host = '127.0.0.1',
   token,
 }: { port?: number; host?: string; token?: string } = {}) {
+  const diagnostics = daemonDiagnostics(port)
+  installProcessGuard({ logger, onFault: () => diagnostics?.record('relay.fault', 'failed') })
   let server: RelayServer | undefined
   const shutdown = async () => {
     console.log('\nShutting down...')
     server?.close()
-    await flushTelemetry()
+    await Promise.all([flushTelemetry(), diagnostics?.flush()])
     process.exit(0)
   }
   try {
@@ -30,6 +31,7 @@ export async function startServer({
       host,
       token,
       logger,
+      diagnostics: diagnostics?.record,
       sessionCounterFile: defaultSessionCounterPath(port),
       // A newer CLI drained this relay to replace it.
       onDrained: () => void shutdown(),

@@ -81,13 +81,14 @@ const LOG_WINDOW_MS = 60_000
 const MAX_LOGS_PER_WINDOW = 5
 
 /** Install unhandledRejection, uncaughtException and exit handlers for a long lived process. */
-export function installProcessGuard({ logger }: { logger: GuardLogger }) {
+export function installProcessGuard({ logger, onFault }: { logger: GuardLogger; onFault?: () => void }) {
   let faultCount = 0
   let windowStart = 0
   let windowLogs = 0
   let suppressed = 0
 
   const logContainedFault = ({ kind, error, owned }: { kind: string; error: unknown; owned: boolean }) => {
+    onFault?.()
     faultCount += 1
     const now = Date.now()
     if (now - windowStart > LOG_WINDOW_MS) {
@@ -118,6 +119,7 @@ export function installProcessGuard({ logger }: { logger: GuardLogger }) {
 
   process.on('uncaughtException', (error) => {
     if (!isContainedException(error)) {
+      onFault?.()
       logger.error('Uncaught Exception:', error)
       logger.flushSync?.()
       process.exit(1)

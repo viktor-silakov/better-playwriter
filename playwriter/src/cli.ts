@@ -1163,17 +1163,21 @@ cli
 
     process.title = 'better-playwriter-serve'
 
-    installProcessGuard({ logger })
+    const { daemonDiagnostics } = await import('./local-diagnostics.js')
+    const diagnostics = daemonDiagnostics(RELAY_PORT)
+    installProcessGuard({ logger, onFault: () => diagnostics?.record('relay.fault', 'failed') })
 
     const server = await startPlayWriterCDPRelayServer({
       port: RELAY_PORT,
       host: options.host,
       token,
       logger,
+      diagnostics: diagnostics?.record,
       sessionCounterFile: defaultSessionCounterPath(RELAY_PORT),
-      onDrained: () => {
+      onDrained: async () => {
         console.log('\nA newer Better Playwriter CLI replaced this relay. Shutting down...')
         server.close()
+        await diagnostics?.flush()
         process.exit(0)
       },
     })
@@ -1189,15 +1193,17 @@ cli
     console.log('')
     console.log('Press Ctrl+C to stop.')
 
-    process.on('SIGINT', () => {
+    process.on('SIGINT', async () => {
       console.log('\nShutting down...')
       server.close()
+      await diagnostics?.flush()
       process.exit(0)
     })
 
-    process.on('SIGTERM', () => {
+    process.on('SIGTERM', async () => {
       console.log('\nShutting down...')
       server.close()
+      await diagnostics?.flush()
       process.exit(0)
     })
   })
@@ -1289,6 +1295,26 @@ cli
       process.exit(1)
     }
     await ensureRelayServer({ logger: console })
+  })
+
+cli
+  .command('diagnostics', 'Summarize recent local tool timings, extension connections and errors')
+  .option('--hours <hours>', 'Look back this many hours (default 24)')
+  .option('--json', 'Print the report as JSON')
+  .action(async (options) => {
+    const { readLocalDiagnostics } = await import('./local-diagnostics.js')
+    const report = readLocalDiagnostics(RELAY_PORT, Number(options.hours ?? 24))
+    if (options.json) { console.log(JSON.stringify(report)); return }
+    console.log(`Local relay ${report.port}, last ${report.hours}h: ${report.events} events, ${report.dropped} dropped, ${report.invalidLines} unreadable lines`)
+    for (const row of report.rows) {
+      const source = [row.instance, row.version].filter(Boolean).join(' ')
+      const outcomes = Object.entries(row.outcomes).map(([name, count]) => `${name}=${count}`).join(' ')
+      const timing = row.timed ? `p50=${row.p50Ms}ms p95=${row.p95Ms}ms max=${row.maxMs}ms` : ''
+      console.log([row.op, source, outcomes, timing].filter(Boolean).join('  '))
+    }
+    for (const event of report.recentProblems) {
+      console.log(new Date(event.at).toISOString(), event.op, event.outcome, event.instance ?? '')
+    }
   })
 
 cli.command('logfile', 'Print the path to the relay server log file').action(() => {

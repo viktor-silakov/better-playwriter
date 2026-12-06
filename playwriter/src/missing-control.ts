@@ -1,3 +1,4 @@
+import { observeToolMethods } from './local-diagnostics.js'
 /**
  * A wait for a control by a guessed name runs out the whole timeout. A control the page does not have yet
  * comes with other changes to the page: when nothing on the page changes for a few seconds, or a control of
@@ -323,6 +324,7 @@ export function installPageActionNotice(page: Page): void {
       return result
     }
   }
+  observeToolMethods(proto)
 }
 
 const CONTROL_ROLES = new Set([
@@ -1273,4 +1275,5 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
       return notifyAction(this.page(), method, undefined, actionFrame(this)).then((after) => afterSuccess(original.apply(this, args), after))
     }
   }
+  observeToolMethods(proto)
 }

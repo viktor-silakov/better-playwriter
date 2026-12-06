@@ -68,6 +68,12 @@ The fork's default relay port is `19989` and its data directory is `~/.better-pl
 
 Run `better-playwriter doctor` to check the relay, attached profiles and tabs, and optional local tools. Use `--browser <key>` for a specific profile or `--json` for machine-readable output.
 
+Run `better-playwriter diagnostics` for local latency and error counts over the last 24 hours. Use `better-playwriter diagnostics --hours 2 --json` to analyze a shorter window, even after the relay stops. The report groups calls by operation and extension instance, shows p50, p95 and maximum duration, and lists the 20 most recent problems. Compare `execute.queue` with total `execute` time to spot time spent waiting for the session. Tool durations such as `click` and `snapshot` are part of the total.
+
+For each Better Playwriter connection, `extension.ready` measures the time from the relay accepting its socket until the extension reports its tabs ready. Older extensions report `unconfirmed`. A wait longer than ten seconds, a disconnect before readiness, and a later successful readiness each have distinct events. Startup inside Chrome before the connection reaches the relay is outside this measurement. Instance labels survive reconnects within one relay process and change after a relay restart.
+
+The relay writes these events only to its local data directory under `diagnostics/relay-<port>.jsonl`. It keeps the current and preceding files (about 4 MiB total per port) and writes in batches once per second. The report shows dropped events when storage fails or its 512-event buffer fills. Recorded fields are timestamps, fixed operation and outcome names, durations, numeric versions, local instance labels and loss counts. To switch collection off, set `BETTER_PLAYWRITER_LOCAL_DIAGNOSTICS=0` before starting the relay.
+
 The default setup uses a local relay with usage telemetry disabled. For managed browsers, provision one with your provider and connect over [direct CDP](./website/src/pages/docs/cloud-browsers.mdx). Browser sharing requires an explicit service URL. For token-protected access to a relay you run, see [Remote access](./docs/remote-access.md). See [Security](./SECURITY.md) for the scope of browser sharing and how to revoke it.
 
 ## License

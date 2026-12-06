@@ -1,3 +1,4 @@
+import { diagnosticHttpOutcome, type DiagnosticRecorder, type DiagnosticOutcome, type ExtensionLabel } from './local-diagnostics.js'
 import { DEFAULT_RELAY_PORT } from './brand.js'
 import { readEnv, dataPath, getRelayPort } from './runtime-config.js'
 import { Hono } from 'hono'
@@ -201,10 +202,12 @@ export async function startPlayWriterCDPRelayServer({
   sessionCounterFile,
   onDrained,
   extensionTimeouts,
+  diagnostics,
 }: {
   port?: number
   host?: string
   token?: string
+  diagnostics?: DiagnosticRecorder
   logger?: { log(...args: any[]): void; error(...args: any[]): void }
   cdpLogger?: CdpLogger
   /** Where the next session id is saved, so ids are never reused across relay restarts. Omit to start at 1 */
@@ -214,6 +217,9 @@ export async function startPlayWriterCDPRelayServer({
   /** Timeouts for commands forwarded to the extension, in ms. Tests pass short values */
   extensionTimeouts?: Partial<typeof DEFAULT_EXTENSION_TIMEOUTS>
 } = {}): Promise<RelayServer> {
+  const labels = new Map<string, ExtensionLabel>()
+  const labelKey = diagnostics ? crypto.randomBytes(32) : undefined
+  let stopping = false
   const timeouts = { ...DEFAULT_EXTENSION_TIMEOUTS, ...extensionTimeouts }
   const humanInput = createHumanInput({ log: (message) => logger?.log(message) })
   const emitter = new EventEmitter()
@@ -663,6 +669,7 @@ export async function startPlayWriterCDPRelayServer({
             requestId: id,
           }),
         )
+        diagnostics?.('extension.command', 'timeout', timeout, labels.get(resolvedExtensionId))
         reject(new Error(`Extension request timeout after ${timeout}ms: ${method}`))
       }, timeout)
 
@@ -708,6 +715,7 @@ export async function startPlayWriterCDPRelayServer({
             requestId: id,
           }),
         )
+        diagnostics?.('extension.command', 'disconnected', undefined, labels.get(resolvedExtensionId))
         const sendError = error instanceof Error ? error : new Error(String(error))
         reject(new Error(`Extension send failed: ${method}`, { cause: sendError }))
       }
@@ -1500,10 +1508,30 @@ export async function startPlayWriterCDPRelayServer({
     return result
   }
 
-  const app = new Hono()
+  const app = new Hono<{ Variables: { diagnosticOutcome?: DiagnosticOutcome; diagnosticExtension?: ExtensionLabel } }>()
+  if (diagnostics) {
+    const routes = new Map<string, Parameters<DiagnosticRecorder>[0]>([
+      ['/cli/execute', 'execute'], ['/cli/execute/identified', 'execute'], ['/cli/reset', 'session.reset'],
+      ['/cli/sessions', 'session.list'], ['/cli/session/suggest', 'session.suggest'], ['/cli/session/new', 'session.new'],
+      ['/cli/session/update', 'session.update'], ['/cli/session/prune', 'session.prune'], ['/cli/session/delete', 'session.delete'],
+      ['/recorder/start', 'recorder.start'], ['/recorder/tab/start', 'recorder.start'], ['/recorder/status', 'recorder.status'],
+      ['/recorder/stop', 'recorder.stop'], ['/recorder/tab/stop', 'recorder.stop'],
+    ])
+    app.use('*', async (c, next) => {
+      const path = c.req.path
+      const op = routes.get(path) ?? (path.startsWith('/cli/execute/status/') ? 'execute.status'
+        : /^\/cli\/session\/[^/]+$/.test(path) && c.req.method === 'GET' ? 'session.get' : undefined)
+      if (!op || c.req.method === 'OPTIONS') return next()
+      const start = performance.now()
+      await next()
+      const outcome = c.get('diagnosticOutcome') ?? diagnosticHttpOutcome(c.res.status)
+      diagnostics(op, outcome, performance.now() - start, c.get('diagnosticExtension'))
+    })
+  }
 
   // Global error handler — ensures server errors are logged, not silently swallowed
   app.onError((err, c) => {
+    diagnostics?.('relay.fault', 'failed')
     logger?.error('Unhandled route error:', err)
     return c.json({ error: err.message }, 500)
   })
@@ -2125,6 +2153,7 @@ export async function startPlayWriterCDPRelayServer({
 
       if (!isLocalhost) {
         logger?.log(pc.red(`Rejecting /extension WebSocket from remote IP: ${remoteAddress}`))
+        diagnostics?.('extension.open', 'forbidden')
         return c.text('Forbidden - Extension must be local', 403)
       }
 
@@ -2136,12 +2165,14 @@ export async function startPlayWriterCDPRelayServer({
         logger?.log(
           pc.red(`Rejecting /extension WebSocket: origin must be chrome-extension://, got: ${origin || 'none'}`),
         )
+        diagnostics?.('extension.open', 'forbidden')
         return c.text('Forbidden', 403)
       }
 
       const extensionId = origin.replace('chrome-extension://', '')
       if (!EXTENSION_IDS.includes(extensionId)) {
         logger?.log(pc.red(`Rejecting /extension WebSocket from unknown extension: ${extensionId}`))
+        diagnostics?.('extension.open', 'forbidden')
         return c.text('Forbidden', 403)
       }
 
@@ -2167,6 +2198,7 @@ export async function startPlayWriterCDPRelayServer({
           handlers.onClose(event)
         },
         onError(event) {
+          diagnostics?.('extension.command', 'disconnected', undefined, labels.get(connectionId))
           logger?.error('Extension WebSocket error:', event)
         },
       }
@@ -2195,6 +2227,9 @@ export async function startPlayWriterCDPRelayServer({
     /** Remote dials pass a hashed `remote:` key so sessions survive reconnects without storing the secret. */
     stableKeyOverride?: string
   }): ExtensionSocketHandlers {
+    let openedAt = 0
+    let waitTimer: NodeJS.Timeout | undefined
+    let ready = false
     return {
         onOpen(ws) {
           const stableKey = stableKeyOverride || relayState.buildStableExtensionKey(initialInfo, connectionId)
@@ -2220,6 +2255,18 @@ export async function startPlayWriterCDPRelayServer({
             })
           })
 
+          if (diagnostics && labelKey) {
+            openedAt = performance.now()
+            const label = { instance: crypto.createHmac('sha256', labelKey).update(stableKey).digest('hex').slice(0, 12),
+              version: initialInfo.version }
+            labels.set(connectionId, label)
+            diagnostics('extension.open', 'ok', undefined, label)
+            ready = store.getState().extensions.get(connectionId)?.inventoryReady === true
+            if (ready) diagnostics('extension.ready', 'unconfirmed', undefined, label)
+            else waitTimer = setTimeout(() => {
+              if (!stopping) diagnostics('extension.wait', 'timeout', performance.now() - openedAt, label)
+            }, 10_000).unref()
+          }
           startExtensionPing(connectionId)
           logger?.log(`Extension connected (${connectionId})${initialInfo.headless ? ' (headless browser: fast input)' : ''}`)
           trackEvent('extension_connected', {
@@ -2254,6 +2301,8 @@ export async function startPlayWriterCDPRelayServer({
           // extension cannot control it when the relay dials out through traforo.
           if (message.method === 'hello') {
             const helloInfo = message.params || {}
+            const label = labels.get(connectionId)
+            if (label && helloInfo.version) label.version = helloInfo.version
             store.setState((s) =>
               relayState.updateExtensionInfo(s, {
                 extensionId: connectionId,
@@ -2275,6 +2324,11 @@ export async function startPlayWriterCDPRelayServer({
           }
 
           if (message.method === 'ready') {
+            if (!ready) {
+              ready = true
+              clearTimeout(waitTimer)
+              diagnostics?.('extension.ready', 'ok', performance.now() - openedAt, labels.get(connectionId))
+            }
             store.setState((s) => relayState.markExtensionInventoryReady(s, { extensionId: connectionId }))
             if (ext.capabilities.has(EXECUTION_BADGE_CAPABILITY)) {
               for (const target of executionRuns.targetsForExtension(ext.stableKey)) {
@@ -2346,6 +2400,7 @@ export async function startPlayWriterCDPRelayServer({
             }
 
             if (message.error) {
+              diagnostics?.('extension.command', 'failed', undefined, labels.get(connectionId))
               pending.reject(new Error(message.error))
             } else {
               pending.resolve(message.result)
@@ -2354,6 +2409,7 @@ export async function startPlayWriterCDPRelayServer({
             // Keep-alive response, nothing to do
           } else if (message.method === 'log') {
             const { level, args } = message.params
+            if (level === 'error' || level === 'warn') diagnostics?.('extension.log', level === 'error' ? 'failed' : 'warning', undefined, labels.get(connectionId))
             const logFn = (logger as Record<string, unknown>)?.[level] as ((...args: unknown[]) => void) | undefined
             const logFunc = logFn || logger?.log
             const prefix = pc.yellow(`[Extension] [${level.toUpperCase()}]`)
@@ -2689,6 +2745,13 @@ export async function startPlayWriterCDPRelayServer({
         },
 
         onClose(event) {
+          clearTimeout(waitTimer)
+          const label = labels.get(connectionId)
+          if (!stopping && label) {
+            if (!ready) diagnostics?.('extension.ready', 'not_ready', performance.now() - openedAt, label)
+            diagnostics?.('extension.close', event.code === 4001 ? 'replaced' : event.code === 1000 || event.code === 1001 ? 'ok' : 'disconnected', performance.now() - openedAt, label)
+          }
+          labels.delete(connectionId)
           logger?.log(`Extension disconnected: code=${event.code} reason=${event.reason || 'none'} (${connectionId})`)
 
           // Reject all pending I/O requests (state cleanup happens in removeExtension below)
@@ -2834,6 +2897,7 @@ export async function startPlayWriterCDPRelayServer({
       void handlers.onMessage(payload, adapter)
     })
     socket.on('error', () => {
+      diagnostics?.('extension.open', 'failed', undefined, labels.get(connectionId))
       logger?.error('Remote extension dial error')
     })
     socket.on('close', (code, reason) => {
@@ -3297,6 +3361,7 @@ export async function startPlayWriterCDPRelayServer({
       const body = await c.req.json()
       const level = typeof body?.level === 'string' ? body.level : 'log'
       const args = Array.isArray(body?.args) ? body.args : []
+      if (level === 'error' || level === 'warn') diagnostics?.('mcp.log', level === 'error' ? 'failed' : 'warning')
       const logFn = level === 'error' ? logger?.error : logger?.log
       const prefix = pc.red(`[MCP] [${level.toUpperCase()}]`)
       logFn?.(prefix, ...args)
@@ -3451,6 +3516,7 @@ export async function startPlayWriterCDPRelayServer({
       }
       const { run, duplicate } = entry
       if (duplicate) {
+        if (run.state !== 'completed') c.set('diagnosticOutcome', 'conflict')
         return c.json({
           text: `Execution ${executionId} is ${run.state}. This request did not run again.`,
           images: [],
@@ -3468,6 +3534,11 @@ export async function startPlayWriterCDPRelayServer({
         const extension = extensionId ? getExtensionConnection(extensionId) : undefined
         return extension?.capabilities.has(EXECUTION_BADGE_CAPABILITY) ? extension : undefined
       }
+      const extensionId = diagnostics && existingExecutor.getSessionMetadata().extensionId
+      const connection = extensionId && getExtensionConnection(extensionId)
+      const label = connection ? labels.get(connection.id) : undefined
+      if (label) c.set('diagnosticExtension', label)
+      const queuedAt = diagnostics ? performance.now() : 0
       let result: Awaited<ReturnType<typeof existingExecutor.execute>>
       startSessionExecute(sessionId)
       try {
@@ -3475,7 +3546,12 @@ export async function startPlayWriterCDPRelayServer({
         result = await existingExecutor.execute(code, {
           timeout,
           signal,
+          diagnostics: diagnostics && {
+            record: (op, outcome, ms) => diagnostics(op, outcome, ms, label),
+            failed: outcome => c.set('diagnosticOutcome', outcome),
+          },
           onStart: () => {
+            diagnostics?.('execute.queue', 'ok', performance.now() - queuedAt, label)
             executionRuns.start(sessionId, run)
             const extension = getBadgeExtension()
             if (!extension) return
@@ -3493,6 +3569,7 @@ export async function startPlayWriterCDPRelayServer({
             }
           },
         })
+        if (result.isError && !c.get('diagnosticOutcome')) c.set('diagnosticOutcome', signal.aborted ? 'cancelled' : 'failed')
         executionRuns.finish(sessionId, run, result.isError ? (signal.aborted ? 'cancelled' : 'failed') : 'completed')
       } catch (error) {
         executionRuns.finish(sessionId, run, signal.aborted ? 'cancelled' : 'failed')
@@ -4345,6 +4422,8 @@ export async function startPlayWriterCDPRelayServer({
 
   const relayServer: RelayServer = {
     close() {
+      if (!stopping) diagnostics?.('relay.stop', 'ok')
+      stopping = true
       const { extensions, playwrightClients } = store.getState()
 
       closeAllRemoteDials()
@@ -4402,6 +4481,7 @@ export async function startPlayWriterCDPRelayServer({
   const cdpEndpoint = `${wsHost}/cdp`
   const extensionEndpoint = `${wsHost}/extension`
 
+  diagnostics?.('relay.start', 'ok', undefined, { version: VERSION })
   logger?.log('CDP relay server started')
   logger?.log('Host:', host)
   logger?.log('Port:', port)

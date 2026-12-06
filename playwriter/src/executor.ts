@@ -1,3 +1,4 @@
+import { diagnosticFailure, observeToolMethods, toolHelpers, toolTiming, type DiagnosticRecorder, type DiagnosticOutcome } from './local-diagnostics.js'
 import { readEnv, getRelayPort } from './runtime-config.js'
 /**
  * PlaywrightExecutor - Manages browser connection and code execution per session.
@@ -330,6 +331,8 @@ export interface ExecuteScreenshot {
   snapshot: string
   labelCount: number
 }
+
+type ExecutionDiagnostics = { record: DiagnosticRecorder; failed(outcome: DiagnosticOutcome): void }
 
 export interface ExecuteResult {
   text: string
@@ -3705,16 +3708,18 @@ export class PlaywrightExecutor {
       timeout = 10000,
       signal,
       onStart,
+      diagnostics,
       onHandoffChange,
     }: {
       timeout?: number
       signal?: AbortSignal
+      diagnostics?: ExecutionDiagnostics
       onStart?: () => void
       onHandoffChange?: (targetId: string, waiting: boolean) => void
     } = {},
   ): Promise<ExecuteResult> {
     return this.runExclusive({
-      operation: () => this.executeInternal({ code, timeout, signal, onStart, onHandoffChange }),
+      operation: () => this.executeInternal({ code, timeout, signal, diagnostics, onStart, onHandoffChange }),
     })
   }
 
@@ -3723,11 +3728,13 @@ export class PlaywrightExecutor {
     timeout,
     signal,
     onStart,
+    diagnostics,
     onHandoffChange,
   }: {
     code: string
     timeout: number
     signal?: AbortSignal
+    diagnostics?: ExecutionDiagnostics
     onStart?: () => void
     onHandoffChange?: (targetId: string, waiting: boolean) => void
   }): Promise<ExecuteResult> {
@@ -4977,6 +4984,7 @@ export class PlaywrightExecutor {
         }),
       }
 
+      if (diagnostics) observeToolMethods(vmContextObj, toolHelpers)
       const vmContext = vm.createContext(vmContextObj)
       // No default page: reading `page` throws so agents pick or create their own tab.
       // The getter lives on the global's prototype, inside the context: vm swallows errors thrown by
@@ -5030,7 +5038,7 @@ export class PlaywrightExecutor {
             runAsFaultOwner({ owner: this, run: () => script.runInContext(vmContext, { timeout, displayErrors: true }) })
           return await Promise.race([
             chromium.runWithAbortSignal(abortController.signal, () =>
-              scriptSignal.run(abortController.signal, () => scriptActions.run(this.onAgentAction, runScript)),
+              scriptSignal.run(abortController.signal, () => scriptActions.run(this.onAgentAction, () => diagnostics ? toolTiming.run(diagnostics.record, runScript) : runScript())),
             ),
             new Promise((_, reject) => {
               // The race does not stop the script. Abort it so its running and later Playwright calls fail.
@@ -5113,6 +5121,7 @@ export class PlaywrightExecutor {
         error?.name === 'TimeoutError' ||
         error?.name === 'AbortError'
 
+      diagnostics?.failed(signal?.aborted || error instanceof ExecuteCancelledError ? 'cancelled' : isExecutionTimeout ? 'timeout' : diagnosticFailure(error))
       this.logger.error('Error in execute:', errorStack)
 
       if (error instanceof ExecuteCancelledError && handoffPages.size > 0) {
