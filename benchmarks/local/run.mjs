@@ -1,5 +1,5 @@
 // Run from a built checkout. Only the runner uses a direct Chrome connection (launch and cleanup).
-import { observeCreditForm, readCreditSteps } from './credit-trace.mjs'
+import { observeCreditForm, readCreditSteps, watchCreditStatus } from './credit-trace.mjs'
 import { collectCommands } from './command-metrics.mjs'
 import { writeReport } from './report.mjs'
 import assert from 'node:assert/strict'
@@ -21,6 +21,7 @@ const { chromium } = require('@xmorse/playwright-core')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
 const { createCdpLogger } = await import('../../playwriter/dist/cdp-log.js')
+const { createExecutionId } = await import('../../playwriter/dist/execution-runs.js')
 const mcp = new Client({ name: 'benchmark', version: '1' })
 const flags = new Set(process.argv.slice(3))
 assert(
@@ -133,6 +134,22 @@ async function connected(mark = () => {}) {
   mark('relay-verified')
   return extension
 }
+// Observe only the synthetic fixture after a failed restart. A missing worker leaves the sample unknown.
+async function inspectRestartFixture() {
+  const worker = browser.serviceWorkers().find(w => w.url().startsWith('chrome-extension://'))
+  if (!worker) return null
+  const sample = worker.evaluate(async url => {
+    const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url)
+    if (tabs.length !== 1) return { matchingTabs: tabs.length, tracked: null, debuggerResponded: null }
+    const tabId = tabs[0].id
+    const tracked = globalThis.getExtensionState?.().tabs.has(tabId) ?? null
+    const debuggerResponded = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo').then(
+      () => true, () => false,
+    )
+    return { matchingTabs: 1, tracked, debuggerResponded }
+  }, origin + '/data').catch(() => null)
+  return Promise.race([sample, delay(1000, null, { ref: false })])
+}
 async function stopRelay() {
   if (relay && relay.exitCode === null && relay.signalCode === null) {
     const stopped = once(relay, 'exit')
@@ -162,9 +179,9 @@ async function timed(name, fn) {
     operation = 'round.other'
   }
 }
-async function execute(code, sessionId = id, trace) {
+async function execute(code, sessionId = id, trace, executionId) {
   if (trace) trace.sentAt = Date.now()
-  const result = await request('/cli/execute', { sessionId, code, cwd: temp, timeout: 30000 })
+  const result = await request('/cli/execute', { sessionId, code, cwd: temp, timeout: 30000, executionId })
   if (trace) trace.receivedAt = Date.now()
   assert(!result.isError, result.text)
   return result.text
@@ -352,22 +369,28 @@ try {
     const journal = path.join(temp, 'credit-progress.log')
     await fs.writeFile(journal, '')
     const trace = { round: i, sentAt: null, receivedAt: null, failedAt: null }
+    const executionId = createExecutionId()
+    const statusRoute = '/cli/execute/status/' + encodeURIComponent(id) + '/' + encodeURIComponent(executionId)
+    const finishStatus = watchCreditStatus(async () => (await relayRequest(statusRoute, undefined, 1000)).state)
     let formAtFailure
     try {
-      await timed('supplies.credit', () => execute(creditCode, id, trace))
+      await timed('supplies.credit', () => execute(creditCode, id, trace, executionId))
     } catch (error) {
       trace.failedAt = Date.now()
       formAtFailure = lastForm
       throw error
     } finally {
+      const status = finishStatus(trace.failedAt !== null)
       const steps = readCreditSteps(await fs.readFile(journal, 'utf8'), creditSteps)
-      report.creditTraces.push({ ...trace, steps })
+      const statusSamples = await status
+      report.creditTraces.push({ ...trace, steps, statusSamples })
       if (trace.failedAt !== null) {
         report.creditFailure = {
           ...trace,
           lastCompleted: steps.findLast(step => step.completedAt !== null)?.step ?? null,
           attempted: steps.find(step => step.completedAt === null)?.step ?? null,
           form: formAtFailure,
+          statusSamples,
         }
       }
     }
@@ -523,6 +546,10 @@ try {
           ?.tabUrls?.some((url) => url.endsWith('/data')) ?? null
         restart.relayAssignedOwner = assigned(id)
         restart.relayAssignedOther = assigned(second)
+        if (!restart.complete) {
+          const observation = await inspectRestartFixture()
+          restart.fixtureAfterFailure = observation && { ...observation, ms: Math.round(performance.now() - restartStart) }
+        }
         report.restartTraces.push(restart)
         const traceDir = path.join(root, 'benchmarks', 'local', 'history', 'traces')
         await fs.mkdir(traceDir, { recursive: true })

@@ -32,3 +32,19 @@ export function readCreditSteps(contents, steps) {
     completedAt: marks[index + 1] ?? null,
   }))
 }
+
+// Only slow calls and failures need a read-only status lookup. Bound each lookup in the caller.
+export function watchCreditStatus(readStatus, delays = [10000, 30000]) {
+  const samples = []
+  const sample = async (phase) => {
+    const requestedAt = Date.now()
+    const state = (await readStatus().catch(() => null)) ?? null
+    return { phase, requestedAt, observedAt: Date.now(), state }
+  }
+  const timers = delays.map(ms => setTimeout(() => samples.push(sample('pending')), ms))
+  return async (failed) => {
+    for (const timer of timers) clearTimeout(timer)
+    if (failed) samples.push(sample('after-error'))
+    return Promise.all(samples)
+  }
+}

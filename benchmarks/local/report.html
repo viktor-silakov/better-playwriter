@@ -352,7 +352,11 @@
         const ownership = 'Вкладка в первом ответе владельца / другой сессии: ' +
           flag(trace.ownerSawTab) + ' / ' + flag(trace.otherSawTab) +
           '. Назначение вкладки в relay после проверки: ' + flag(trace.relayAssignedOwner) + ' / ' + flag(trace.relayAssignedOther) + '.'
-        return '<details><summary>' + esc(title) + '</summary><ol>' + rows + '</ol><p>' + ownership + '</p></details>'
+        const fixture = trace.fixtureAfterFailure
+        const observed = fixture ? '<p>После ошибки, ' + fmt(fixture.ms, 0) + ' мс от рестарта. Вкладок стенда в Chrome: ' +
+          fmt(fixture.matchingTabs, 0) + '. Расширение отслеживает: ' + flag(fixture.tracked) +
+          '. Отладчик ответил: ' + flag(fixture.debuggerResponded) + '.</p>' : ''
+        return '<details><summary>' + esc(title) + '</summary><ol>' + rows + '</ol><p>' + ownership + '</p>' + observed + '</details>'
       }).join('')
       renderSteps(r)
       refresh()
@@ -414,6 +418,9 @@
         r.creditFailure?.sentAt != null && 'От отправки до ошибки: ' +
           fmt(r.creditFailure.failedAt - r.creditFailure.sentAt, 0) + ' мс · ' +
           (r.creditFailure.receivedAt == null ? 'ответ не получен' : 'ответ получен'),
+        r.creditFailure?.statusSamples?.length && 'Состояние команды по данным relay: ' +
+          r.creditFailure.statusSamples.map(s => (s.state ?? 'нет ответа') + ' (' +
+            fmt((s.observedAt - r.creditFailure.sentAt) / 1000, 1) + ' с)').join(' → '),
         r.creditFailure?.form?.observedAt != null && 'Состояние формы за ' +
           fmt(r.creditFailure.failedAt - r.creditFailure.form.observedAt, 0) + ' мс до ошибки',
         r.creditFailure?.form && 'Баланс: ' + r.creditFailure.form.balance + ', записей: ' + r.creditFailure.form.entries +
