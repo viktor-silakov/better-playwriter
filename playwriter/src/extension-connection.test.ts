@@ -1823,3 +1823,87 @@ it('keeps an owned tab in the first ready inventory when its group color changes
     await cleanupTestContext(ctx, null)
   }
 }, 30000)
+
+it.each(['matching', 'changed', 'cancelled', 'restarted'] as const)('handles a retained debugger during relay restore: %s', async (mode) => {
+  const port = 19998
+  const ctx = await setupTestContext({ port, tempDirPrefix: 'pw-retained-debugger-', toggleExtension: true })
+  try {
+    const worker = await getExtensionServiceWorker(ctx.browserContext)
+    const probe = await worker.evaluateHandle(mode => {
+      const tabId = [...globalThis.getExtensionState().tabs.keys()][0]
+      if (tabId === undefined) throw new Error('Missing fixture tab')
+      const detach = chrome.debugger.detach.bind(chrome.debugger)
+      const attach = chrome.debugger.attach.bind(chrome.debugger)
+      const send = chrome.debugger.sendCommand.bind(chrome.debugger)
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      let detaches = 0
+      let attaches = 0
+      let failedAttach = false
+      let checked = false
+      chrome.debugger.detach = (async target => {
+        if (target.tabId === tabId && ++detaches === 1) throw new Error('Transient detach failure')
+        if (target.tabId === tabId && detaches === 2 && mode === 'restarted') {
+          started.resolve()
+          await release.promise
+        }
+        return detach(target)
+      }) as typeof chrome.debugger.detach
+      chrome.debugger.attach = (async (target, version) => {
+        if (target.tabId === tabId) attaches++
+        try {
+          return await attach(target, version)
+        } catch (error) {
+          if (target.tabId === tabId) failedAttach = true
+          throw error
+        }
+      }) as typeof chrome.debugger.attach
+      chrome.debugger.sendCommand = (async (target, method, params) => {
+        const response = await send(target, method, params)
+        if (target.tabId === tabId && failedAttach && !checked && method === 'Target.getTargetInfo') {
+          checked = true
+          if (mode === 'changed') return { targetInfo: { targetId: 'different-target' } }
+          if (mode === 'cancelled') {
+            const test = globalThis as typeof globalThis & { simulateDebuggerCancellation(id: number): void }
+            test.simulateDebuggerCancellation(tabId)
+          }
+        }
+        return response
+      }) as typeof chrome.debugger.sendCommand
+      return { counts: () => ({ checked, detaches, attaches }), started: started.promise, finish: () => release.resolve() }
+    }, mode)
+    ctx.relayServer.close()
+    await expect.poll(() => worker.evaluate(() => globalThis.getExtensionState().connectionState)).not.toBe('connected')
+    ctx.relayServer = await startPlayWriterCDPRelayServer({ port })
+    if (mode === 'restarted') {
+      try {
+        await probe.evaluate(p => p.started)
+        ctx.relayServer.close()
+        ctx.relayServer = await startPlayWriterCDPRelayServer({ port })
+        await expect.poll(async () => {
+          const response = await fetch(`http://127.0.0.1:${port}/extension/status`)
+          const status = await response.json() as { connected: boolean; inventoryReady: boolean }
+          return [status.connected, status.inventoryReady]
+        }, { timeout: 15000 }).toEqual([true, false])
+        expect(await probe.evaluate(p => p.counts())).toEqual({ checked: true, detaches: 2, attaches: 1 })
+      } finally {
+        await probe.evaluate(p => p.finish())
+      }
+    }
+    let targets: number | undefined
+    await expect.poll(async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/extension/status`)
+      const status = await response.json() as { inventoryReady: boolean; activeTargets: number }
+      if (status.inventoryReady) targets = status.activeTargets
+      return status.inventoryReady
+    }, { timeout: 15000 }).toBe(true)
+    const restored = mode === 'matching' || mode === 'restarted'
+    expect(targets).toBe(restored ? 1 : 0)
+    expect(await probe.evaluate(p => p.counts())).toEqual({
+      checked: true, detaches: restored ? 2 : 1, attaches: restored ? 2 : 1,
+    })
+    await probe.dispose()
+  } finally {
+    await cleanupTestContext(ctx, null)
+  }
+}, 30000)

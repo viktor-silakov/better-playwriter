@@ -362,14 +362,20 @@ const remoteRelayConnections = new Map<string, { send(message: any): void }>()
 
 const pendingDebuggerDetaches = new Map<number, Promise<void>>()
 
+function detachDebuggerForReconnect(tabId: number): Promise<void> {
+  const pending = pendingDebuggerDetaches.get(tabId)
+  if (pending) return pending
+  const detach = chrome.debugger.detach({ tabId }).catch((err) => {
+    logger.debug('Error detaching from tab:', tabId, err.message)
+  }).finally(() => pendingDebuggerDetaches.delete(tabId))
+  pendingDebuggerDetaches.set(tabId, detach)
+  return detach
+}
+
 // No relay consumes the tabs anymore: drop debuggers so a later reconnect re-attaches fresh.
 function detachAllTabDebuggers(): void {
   for (const tabId of store.getState().tabs.keys()) {
-    if (pendingDebuggerDetaches.has(tabId)) continue
-    const detach = chrome.debugger.detach({ tabId }).catch((err) => {
-      logger.debug('Error detaching from tab:', tabId, err.message)
-    }).finally(() => pendingDebuggerDetaches.delete(tabId))
-    pendingDebuggerDetaches.set(tabId, detach)
+    void detachDebuggerForReconnect(tabId)
   }
   childSessions.clear()
 }
@@ -2723,6 +2729,8 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
         )
       }
       const signal = debuggerCancellation.signal
+      const canRestore = () => !signal.aborted && connectionManager.ws === socket &&
+        socket.readyState === WebSocket.OPEN && stillConnecting()
       // Chrome may still own the debugger from the previous socket. Reattaching before
       // detach settles can exhaust the retries and remove a live tab from the inventory.
       await pendingDebuggerDetaches.get(tabId)
@@ -2730,8 +2738,19 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
         if (attempt) await sleep(100)
         try {
           await chrome.tabs.get(tabId)
-          if (signal.aborted || connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN ||
-              !stillConnecting()) return
+          if (!canRestore()) return
+          if (attempt && currentTab.sessionId && currentTab.targetId) {
+            // A failed detach can leave our previous debugger attached. Only release it
+            // if it answers for the same target and this restore still owns the tab.
+            const previous = await sendCommandWithTimeout({ tabId }, 'Target.getTargetInfo', undefined, 1000)
+              .catch(() => undefined) as Protocol.Target.GetTargetInfoResponse | undefined
+            if (!canRestore()) return
+            if (previous && previous.targetInfo.targetId !== currentTab.targetId) break
+            if (previous && !remoteTunnel && !inFlightTabAttaches.has(tabId)) {
+              await detachDebuggerForReconnect(tabId)
+              if (!canRestore()) return
+            }
+          }
           await attachTab(tabId, { signal })
           logger.debug('Successfully re-attached tab:', tabId)
           return
