@@ -61,3 +61,84 @@ it.each([false, true])('reports debugger cancellation during tab creation (user 
     await page.close()
   }
 })
+
+it('ignores a queued group addition after debugger cancellation and accepts a later move', async () => {
+  const worker = await getExtensionServiceWorker(context!.browserContext)
+  await expect.poll(async () => {
+    const result = await (await fetch(`http://127.0.0.1:${port}/extension/status`)).json() as { inventoryReady: boolean }
+    return result.inventoryReady
+  }).toBe(true)
+  const browser = await chromium.connectOverCDP(getCdpUrl({ port }))
+  const gate = await worker.evaluateHandle(() => {
+    const group = chrome.tabs.group.bind(chrome.tabs)
+    const send = chrome.debugger.sendCommand.bind(chrome.debugger)
+    const grouped = Promise.withResolvers<number>()
+    const cancelled = Promise.withResolvers<void>()
+    const outcome = Promise.withResolvers<'ungrouped' | 'reattached'>()
+    let cancelledId: number | undefined
+    const observe = (id: number, change: chrome.tabs.TabChangeInfo) => {
+      if (change.groupId === undefined) return
+      if (change.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) grouped.resolve(id)
+      else if (id === cancelledId) outcome.resolve('ungrouped')
+    }
+    chrome.tabs.onUpdated.addListener(observe)
+    chrome.tabs.group = (async args => {
+      const id = await group(args)
+      // Chrome has changed membership, but the sync that requested it is still running.
+      await cancelled.promise
+      return id
+    }) as typeof chrome.tabs.group
+    chrome.debugger.sendCommand = (async (debuggee, method, params) => {
+      const tabId = debuggee.tabId
+      if (method === 'Page.enable' && typeof tabId === 'number') {
+        if (cancelledId === undefined) {
+          cancelledId = tabId
+          await chrome.tabs.update(tabId, { active: true })
+          if (await grouped.promise !== cancelledId) throw new Error('Unexpected grouped tab')
+          const test = globalThis as typeof globalThis & { simulateDebuggerCancellation(id: number): void }
+          test.simulateDebuggerCancellation(tabId)
+          cancelled.resolve()
+          throw new Error('Debugger is not attached to the tab.')
+        }
+        if (tabId === cancelledId) outcome.resolve('reattached')
+      }
+      return send(debuggee, method, params)
+    }) as typeof chrome.debugger.sendCommand
+    return {
+      outcome: outcome.promise,
+      tabId: () => cancelledId!,
+      reset: () => {
+        cancelled.resolve()
+        chrome.tabs.onUpdated.removeListener(observe)
+        chrome.tabs.group = group
+        chrome.debugger.sendCommand = send
+      },
+    }
+  })
+  let id: number
+  try {
+    await expect(browser.contexts()[0].newPage()).rejects.toThrow('Chrome canceled debugging')
+    expect(await gate.evaluate(g => g.outcome)).toBe('ungrouped')
+    id = await gate.evaluate(g => g.tabId())
+    expect(await worker.evaluate(id => globalThis.getExtensionState().tabs.has(id), id)).toBe(false)
+  } finally {
+    await gate.evaluate(g => g.reset())
+    await gate.dispose()
+  }
+
+  const anchor = await browser.contexts()[0].newPage()
+  try {
+    await expect.poll(async () => {
+      const groups = await worker.evaluate(async () => (await chrome.tabGroups.query({ title: 'playwriter' })).map(g => g.id))
+      return groups[0]
+    }).toBeDefined()
+    await worker.evaluate(async id => {
+      const [group] = await chrome.tabGroups.query({ title: 'playwriter' })
+      await chrome.tabs.group({ tabIds: id, groupId: group.id })
+    }, id)
+    await expect.poll(() => worker.evaluate(id => globalThis.getExtensionState().tabs.get(id)?.state, id)).toBe('connected')
+  } finally {
+    await worker.evaluate(id => chrome.tabs.remove(id), id)
+    await anchor.close()
+  }
+}, 30000)

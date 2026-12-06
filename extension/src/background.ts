@@ -4029,6 +4029,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE &&
     !store.getState().tabs.has(tabId)
   if (changeInfo.groupId !== undefined || isUntrackedGroupedTabLoading) {
+    const signal = debuggerCancellation.signal
     // Queue tab group operations to serialize with syncTabGroup and disconnectEverything
     tabGroupQueue = tabGroupQueue
       .then(async () => {
@@ -4058,7 +4059,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         if (currentGroup) {
           const tabInfo = tabs.get(tabId)
           if (!tabInfo && !isRestrictedUrl(tab.url)) {
-            if (pendingGroupRemovals.has(tabId)) return
+            // Cancellation revokes group updates queued before the user stopped debugging.
+            if (signal.aborted || pendingGroupRemovals.has(tabId)) return
             // Chrome puts window.open / target=_blank tabs into the opener's group. Those
             // popups belong to the opener's session, so they inherit its ownership key.
             const sourceTabId = popupSourceTabMap.get(tabId)

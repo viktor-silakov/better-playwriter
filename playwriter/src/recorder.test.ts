@@ -231,20 +231,21 @@ describe('action recording', () => {
       await otherTab.evaluate(async () => {
         document.querySelector('button')!.textContent = 'Other tab action'
         console.error('Other tab error')
-        await fetch('/api?tab=other')
+        await (await fetch('/api?tab=other')).text()
       })
       await otherTab.getByRole('button', { name: 'Other tab action' }).click()
       await selectedTab.evaluate(async () => {
         document.querySelector('button')!.textContent = 'Selected tab action'
         console.error('Selected tab error')
-        await fetch('/api?tab=selected')
+        await (await fetch('/api?tab=selected')).text()
       })
       await selectedTab.getByRole('button', { name: 'Selected tab action' }).click()
 
       await expect.poll(async () => {
         const response = await fetch(`${SERVER_URL}/recorder/events/${recordingId}`)
-        return await response.text()
-      }, { timeout: 8000 }).toContain('Selected tab action')
+        const events = await response.text()
+        return events.includes('Selected tab action') && events.includes('/api?tab=selected')
+      }, { timeout: 8000 }).toBe(true)
       const stop = await fetch(`${SERVER_URL}/recorder/tab/stop`, {
         ...scopedRequest,
         body: JSON.stringify({ installId, targetId, recordingId }),
