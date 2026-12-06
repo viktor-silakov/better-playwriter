@@ -1,5 +1,8 @@
 import fs from 'node:fs'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { Page } from '@xmorse/playwright-core'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import * as network from './network-requests.js'
+import * as utils from './utils.js'
 import { PlaywrightExecutor } from './executor.js'
 import { createSimpleServer } from './test-utils.js'
 
@@ -100,6 +103,52 @@ describe('agent snapshot views', () => {
     // A few events can slip in while Chrome handles the disable right behind the document request
     const domEvents = Number(result.text.match(/domEvents: (\d+)/)?.[1])
     expect(domEvents).toBeLessThan(2000)
+  })
+
+  it('shows the control that replaces a quiet page shell at 570 ms', async () => {
+    const server = await createSimpleServer({ routes: { '/replace': '<button>Preview</button>' } })
+    const url = server.baseUrl + '/replace'
+    const start = Date.now()
+    let elapsed = 0
+    let pollPage: Page | undefined
+    const realSleep = utils.sleep
+    const realActivity = network.getNetworkActivity
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => start + elapsed)
+    const activity = vi.spyOn(network, 'getNetworkActivity').mockImplementation((page) => {
+      if (page.url() !== url) return realActivity(page)
+      // No requests follow the navigation. Advance the fixture clock on each requested polling delay.
+      pollPage = page
+      return { inFlight: 0, quietForMs: elapsed }
+    })
+    const sleeper = vi.spyOn(utils, 'sleep').mockImplementation(async (ms) => {
+      const page = pollPage
+      pollPage = undefined
+      if (!page || page.isClosed()) return realSleep(ms)
+      const previous = elapsed
+      elapsed += ms
+      if (previous < 570 && elapsed >= 570) {
+        await page.locator('button').evaluate((button) => { button.textContent = 'Continue' })
+      }
+    })
+    try {
+      const result = await executor.execute(`
+        const page = await context.newPage()
+        try {
+          await page.goto(${JSON.stringify(url)})
+          return await snapshot({ page, showDiffSinceLastCall: false })
+        } finally {
+          await page.close()
+        }
+      `)
+      expect(result.isError).toBe(false)
+      expect(result.text).toContain('button "Continue"')
+      expect(result.text).not.toContain('button "Preview"')
+    } finally {
+      sleeper.mockRestore()
+      activity.mockRestore()
+      clock.mockRestore()
+      await server.close()
+    }
   })
 
   it('waits for a single-page app to stop fetching before calling the page loaded', async () => {
@@ -580,6 +629,41 @@ describe('agent snapshot views', () => {
     expect(viaRef.text).toContain('[After your actions: status "Noted"]')
     await executor.execute('await state.fx.close()')
   }, 60000)
+
+  it.each([
+    { availability: 'initially enabled', disabled: false },
+    { availability: 'enabled after a delay', disabled: true },
+  ])('reports a newly inserted status after a button ($availability) changes its caption', async ({ disabled }) => {
+    const setup = await executor.execute(`
+      state.receiptPage = await context.newPage()
+      await state.receiptPage.setContent('<button${disabled ? ' disabled' : ''}>Submit</button>')
+      await state.receiptPage.evaluate(() => {
+        const button = document.querySelector('button')
+        button.onclick = () => {
+          button.textContent = 'Accepted'
+          setTimeout(() => {
+            const status = document.createElement('p')
+            status.setAttribute('role', 'status')
+            status.textContent = 'Receipt sent'
+            document.body.append(status)
+          }, 240)
+        }
+      })
+    `)
+    try {
+      expect(setup.isError).toBe(false)
+      const clicked = await executor.execute(`
+        if (${disabled}) {
+          await state.receiptPage.evaluate(() => setTimeout(() => { document.querySelector('button').disabled = false }, 500))
+        }
+        await state.receiptPage.getByRole('button').click()
+      `)
+      expect(clicked.isError).toBe(false)
+      expect(clicked.text).toContain('status "Receipt sent"')
+    } finally {
+      await executor.execute('await state.receiptPage?.close()')
+    }
+  })
 
   it('checks live feedback after a delayed click and ignores a status that clears', async () => {
     const setup = await executor.execute(`

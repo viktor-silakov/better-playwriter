@@ -2055,8 +2055,8 @@ export class PlaywrightExecutor {
   private enterSubmits: string[] | null = null
   /** When this execute last clicked in each page. */
   private lastClickAt = new WeakMap<Page, number>()
-  /** Pages this execute clicked in: a click that changed nothing is worth a line. */
-  private clickedPages: Set<Page> | null = null
+  /** Completion time of the most recent successful click on each page in this execute. */
+  private completedClicks: Map<Page, number> | null = null
   /** Values the agent's reads returned in this execute, shown if the script then fails. */
   private readValues: string[] | null = null
   /** Dialogs the agent's own handler answered in this execute, per page, as "confirm \"…\" accepted". */
@@ -2159,9 +2159,13 @@ export class PlaywrightExecutor {
     }
     // Only a click that went through: a click that failed did nothing on purpose.
     return async () => {
-      if (CLICK_METHODS.has(method)) this.clickedPages?.add(page)
       // A click or a key (Enter in a tag or search box) after a fill may hand the value to the page, which clears the field.
-      if (CLICK_METHODS.has(method) || method === 'press') this.lastClickAt.set(page, Date.now())
+      const isClick = CLICK_METHODS.has(method)
+      if (isClick || method === 'press') {
+        const completedAt = Date.now()
+        this.lastClickAt.set(page, completedAt)
+        if (isClick) this.completedClicks?.set(page, completedAt)
+      }
       await markInputDone?.()
     }
   }
@@ -2230,11 +2234,14 @@ export class PlaywrightExecutor {
       // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
       // keep the full window when nothing changed yet, since some forms update after a short request.
       since = Date.now() - lastActionAt
-      // A slow click can consume the wait before it reaches the page. Focus alone confirms
-      // delivery, while a new status, error or dialog already tells us what happened.
-      const clickedAt = this.clickedPages?.has(page) ? this.lastClickAt.get(page) : undefined
+      // A click can spend its entire feedback window waiting for the control to become actionable.
+      // The page may create its first live region only after the click is delivered.
+      const completedClickAt = this.completedClicks?.get(page)
+      const clickedAt = completedClickAt !== undefined ? this.lastClickAt.get(page) : undefined
       const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
-      const confirmStatus = clickedAt !== undefined && clickedAt >= lastActionAt && (before.hasLiveRegion || after.hasLiveRegion)
+      const slowClick = completedClickAt !== undefined && completedClickAt - lastActionAt >= ACTION_EFFECT_WAIT_MS
+      const confirmStatus = clickedAt !== undefined && clickedAt >= lastActionAt
+        && (slowClick || before.hasLiveRegion || after.hasLiveRegion)
         && (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS))
         && before.url === after.url && before.dialogs.join('\n') === after.dialogs.join('\n')
       const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
@@ -2249,7 +2256,7 @@ export class PlaywrightExecutor {
       const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
       if (bars) parts.push(bars)
       // A submit or a button that did nothing at all: agents read on as if it had worked.
-      if (!parts.length && this.clickedPages?.has(page) && before.signature && before.signature === after.signature) {
+      if (!parts.length && this.completedClicks?.has(page) && before.signature && before.signature === after.signature) {
         parts.push('nothing on the page changed')
       }
       if (parts.length > 0) {
@@ -5004,7 +5011,7 @@ export class PlaywrightExecutor {
       this.navigationStartHosts = new Map()
       this.actionStates = new Map()
       this.inputChecks = new Map()
-      this.clickedPages = new Set()
+      this.completedClicks = new Map()
       this.readValues = []
       this.answeredDialogs = new Map()
       this.filledFields = []
@@ -5282,7 +5289,7 @@ export class PlaywrightExecutor {
       this.navigationStartHosts = null
       this.actionStates = null
       this.inputChecks = null
-      this.clickedPages = null
+      this.completedClicks = null
       this.readValues = null
       this.answeredDialogs = null
       this.filledFields = null
