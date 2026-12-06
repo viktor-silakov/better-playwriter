@@ -2709,6 +2709,19 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
       if (!currentTab || currentTab.state !== 'connecting') {
         return
       }
+      // Group updates replace the record while Chrome is detaching. The previous CDP
+      // session and its owner still identify the same tab across cosmetic updates.
+      const stillConnecting = () => {
+        const latest = store.getState().tabs.get(tabId)
+        if (latest === currentTab) return true
+        return (
+          latest?.state === 'connecting' &&
+          currentTab.sessionId !== undefined &&
+          latest.sessionId === currentTab.sessionId &&
+          latest.targetId === currentTab.targetId &&
+          latest.groupKey === currentTab.groupKey
+        )
+      }
       const signal = debuggerCancellation.signal
       // Chrome may still own the debugger from the previous socket. Reattaching before
       // detach settles can exhaust the retries and remove a live tab from the inventory.
@@ -2718,7 +2731,7 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
         try {
           await chrome.tabs.get(tabId)
           if (signal.aborted || connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN ||
-              store.getState().tabs.get(tabId) !== currentTab) return
+              !stillConnecting()) return
           await attachTab(tabId, { signal })
           logger.debug('Successfully re-attached tab:', tabId)
           return
@@ -2726,7 +2739,7 @@ async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<vo
           logger.debug('Failed to re-attach tab:', tabId, error instanceof Error ? error.message : String(error))
         }
       }
-      if (connectionManager.ws === socket && socket.readyState === WebSocket.OPEN && store.getState().tabs.get(tabId) === currentTab) {
+      if (connectionManager.ws === socket && socket.readyState === WebSocket.OPEN && stillConnecting()) {
         store.setState((state) => {
           const newTabs = new Map(state.tabs)
           newTabs.delete(tabId)

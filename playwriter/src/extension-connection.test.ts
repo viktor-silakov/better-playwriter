@@ -1744,3 +1744,82 @@ it('finishes the previous debugger detach before restoring a tab on relay restar
     await cleanupTestContext(ctx, null)
   }
 }, 30000)
+
+it('keeps an owned tab in the first ready inventory when its group color changes during restore', async () => {
+  const port = 19998
+  const ctx = await setupTestContext({ port, tempDirPrefix: 'pw-restore-color-' })
+  const post = async <T>(route: string, body: object): Promise<T> => {
+    const response = await fetch(`http://127.0.0.1:${port}/cli/${route}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    expect(response.ok).toBe(true)
+    return await response.json() as T
+  }
+  const readStatus = async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/extension/status`)
+    expect(response.ok).toBe(true)
+    return await response.json() as { inventoryReady: boolean; activeTargets: number }
+  }
+  try {
+    await expect.poll(async () => (await readStatus()).inventoryReady, { timeout: 15000 }).toBe(true)
+    const session = await post<{ id: string; ownershipKey: string }>('session/new', { cwd: os.tmpdir() })
+    const other = await post<{ id: string }>('session/new', { cwd: os.tmpdir() })
+    const opened = await post<{ isError: boolean }>('execute', {
+      sessionId: session.id, code: 'const p = await context.newPage(); await p.evaluate(() => { document.title = "restore-marker" })',
+    })
+    expect(opened.isError).toBe(false)
+    const worker = await getExtensionServiceWorker(ctx.browserContext)
+    const tabId = await worker.evaluate(key =>
+      [...globalThis.getExtensionState().tabs].find(([, tab]) => tab.groupKey === key)?.[0], session.ownershipKey)
+    if (tabId === undefined) throw new Error('Session did not own a fixture tab')
+    ctx.relayServer.close()
+    await expect.poll(() => worker.evaluate(() => globalThis.getExtensionState().connectionState)).not.toBe('connected')
+    // Pause the lookup for this tab so the real session update lands during restoration.
+    const gate = await worker.evaluateHandle(tabId => {
+      const get = chrome.tabs.get.bind(chrome.tabs)
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      chrome.tabs.get = (async (id: number) => {
+        const result = await get(id)
+        if (id === tabId) {
+          chrome.tabs.get = get
+          entered.resolve()
+          await release.promise
+        }
+        return result
+      }) as typeof chrome.tabs.get
+      return { entered: entered.promise, finish: () => release.resolve() }
+    }, tabId)
+    try {
+      ctx.relayServer = await startPlayWriterCDPRelayServer({ port, sessionCounterFile: ctx.sessionCounterFile })
+      await gate.evaluate(g => g.entered)
+      const updated = await post<{ movedTabs: number }>('session/update', {
+        sessionId: session.id, tabGroupColor: 'blue',
+      })
+      expect(updated.movedTabs).toBe(1)
+      expect((await readStatus()).inventoryReady).toBe(false)
+    } finally {
+      await gate.evaluate(g => g.finish())
+      await gate.dispose()
+    }
+    let readyCount: number | undefined
+    await expect.poll(async () => {
+      const status = await readStatus()
+      if (status.inventoryReady) readyCount = status.activeTargets
+      return status.inventoryReady
+    }).toBe(true)
+    expect(readyCount).toBe(1)
+    expect(await worker.evaluate(id => {
+      const tab = globalThis.getExtensionState().tabs.get(id)
+      return [tab?.state, tab?.groupKey, tab?.groupColor]
+    }, tabId)).toEqual(['connected', session.ownershipKey, 'blue'])
+    const findFixture = 'return (await Promise.all(context.pages().map(p => p.title()))).includes("restore-marker")'
+    for (const [sessionId, expected] of [[session.id, 'true'], [other.id, 'false']]) {
+      const result = await post<{ text: string; isError: boolean }>('execute', { sessionId, code: findFixture })
+      expect(result.isError).toBe(false)
+      expect(result.text).toContain(`[return value] ${expected}`)
+    }
+  } finally {
+    await cleanupTestContext(ctx, null)
+  }
+}, 30000)
