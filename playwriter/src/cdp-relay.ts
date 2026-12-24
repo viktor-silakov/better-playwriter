@@ -24,8 +24,6 @@ import {
   TAB_ASSIGNMENT_CAPABILITY,
   normalizeTabGroupColor,
   normalizeTabGroupTitle,
-  type TabGroupColor,
-  type TabAssignmentChoice,
 } from './protocol.js'
 import pc from 'picocolors'
 import util from 'node:util'
@@ -35,10 +33,9 @@ Buffer.prototype[util.inspect.custom] = function () {
   return `<Buffer ${this.length} bytes>`
 }
 
-import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { VERSION, EXTENSION_IDS, getCdpUrl } from './utils.js'
+import { VERSION, EXTENSION_IDS } from './utils.js'
 import { createCdpLogger, type CdpLogEntry, type CdpLogger } from './cdp-log.js'
 import { appendSessionToWsUrl } from './chrome-discovery.js'
 import * as relayState from './relay-state.js'
@@ -46,7 +43,6 @@ import { createHumanInput, isPacedInput, shouldHumanizeInput } from './human-inp
 import { getRemoteExtensionMethodRejection, shouldDropRemoteTunnelFrame, type RemoteHelloMessage } from './remote-control.js'
 import { recordExecute, trackEvent, type SessionKind } from './telemetry.js'
 import type { ExecutorManager } from './executor.js'
-import { readSavedSessions, writeSavedSessions, type SavedSession } from './saved-sessions.js'
 import {
   ExecutionRuns,
   createExecutionId,
@@ -72,8 +68,6 @@ import {
   defaultSessionCounterPath,
   isRestrictedTarget,
   normalizeSessionId,
-  readSessionCounter,
-  writeSessionCounter,
 } from './relay/constants.js'
 import {
   createAuthMiddleware,
@@ -84,6 +78,9 @@ import {
   type RelayAppEnv,
 } from './relay/http-security.js'
 import { createRemoteDialer } from './relay/remote-dialer.js'
+import { createRelayVirtualization } from './relay/virtualization.js'
+import { createRelaySessionStore } from './relay/session-store.js'
+import { registerRecorderRoutes } from './relay/recorder-routes.js'
 import { PLAYWRITER_WORLD_NAME } from './cdp-session.js'
 
 export { defaultSessionCounterPath }
@@ -123,13 +120,12 @@ export async function startPlayWriterCDPRelayServer({
   let stopping = false
   const timeouts = { ...DEFAULT_EXTENSION_TIMEOUTS, ...extensionTimeouts }
   const humanInput = createHumanInput({ log: (message) => logger?.log(message) })
-  // Serialize Page.captureScreenshot per target so concurrent captures do not interleave HIDE/SHOW UI.
-  const screenshotQueues = new Map<string, Promise<unknown>>()
   const emitter = new EventEmitter()
   // Lets a client tell this relay apart from one that replaced it on the same port. Also part of tab ownership keys.
   const relayInstanceId = crypto.randomUUID()
   const store = relayState.createRelayStore()
-  const extensionDownloadBehavior = new Map<string, Protocol.Browser.SetDownloadBehaviorRequest>()
+  // A dedicated recorder client sees only the tab explicitly selected in Chrome and its frames/workers.
+  const scopedRecorderClients = new Map<string, { extensionKey: string; targetId: string; recordingId?: string }>()
 
   const resolvedCdpLogger = cdpLogger || createCdpLogger()
   const logCdpJson = (entry: CdpLogEntry) => {
@@ -466,9 +462,6 @@ export async function startPlayWriterCDPRelayServer({
     })
   }
 
-  // A dedicated recorder client sees only the tab explicitly selected in Chrome and its frames/workers.
-  const scopedRecorderClients = new Map<string, { extensionKey: string; targetId: string; recordingId?: string }>()
-
   // A tab a live session created is visible only to that session's clients (plans/decisions/session-owned-tabs.md).
   // Toggled tabs, SDK tabs, tabs of deleted sessions or an older relay, and clients without a session (MCP) see everything.
   function canClientSeeTarget({
@@ -503,10 +496,8 @@ export async function startPlayWriterCDPRelayServer({
     }
     const ownerSessionId = sessionForOwnerKey(target.ownerKey)
     return !ownerSessionId || sharedTabSessionIds.has(ownerSessionId) ||
-      !(savedSessions.has(ownerSessionId) || executorManager?.getSession(ownerSessionId))
+      !(savedSessions.has(ownerSessionId) || getCurrentExecutorManager()?.getSession(ownerSessionId))
   }
-  // SDK sessions: scripts in several processes may share one tab (skill.md), so their tabs are never private
-  const sharedTabSessionIds = new Set<string>()
 
   type ForwardCdpParams = {
     method: string
@@ -686,126 +677,32 @@ export async function startPlayWriterCDPRelayServer({
     })
   }
 
-  async function applyDownloadBehaviorToTargets({
-    extensionId,
-    behavior,
-    source,
-    targetSessionIds,
-  }: {
-    extensionId: string
-    behavior: Protocol.Browser.SetDownloadBehaviorRequest
-    source?: CDPCommand['source']
-    targetSessionIds?: string[]
-  }): Promise<void> {
-    const pageBehavior: Protocol.Page.SetDownloadBehaviorRequest['behavior'] =
-      behavior.behavior === 'allowAndName' ? 'allow' : behavior.behavior
-    const pageParams: Protocol.Page.SetDownloadBehaviorRequest = (() => {
-      if (pageBehavior === 'allow' && behavior.downloadPath) {
-        return { behavior: pageBehavior, downloadPath: behavior.downloadPath }
-      }
-      return { behavior: pageBehavior }
-    })()
-    const sessions = targetSessionIds || getPageTargetSessionIds({ extensionId })
-    if (sessions.length === 0) {
-      return
-    }
-    await Promise.all(
-      sessions.map(async (targetSessionId) => {
-        try {
-          await sendToExtension({
-            extensionId,
-            method: 'forwardCDPCommand',
-            params: {
-              sessionId: targetSessionId,
-              method: 'Page.setDownloadBehavior',
-              params: pageParams,
-              source,
-            },
-          })
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          logger?.log(pc.yellow(`[Server] Failed to apply Page.setDownloadBehavior to ${targetSessionId}: ${message}`))
-        }
-      }),
-    )
-  }
-
-  // Page.startScreencast is per tab, not per CDP client. Without merging, one
-  // client's stopScreencast (video recording, skill recorder) silently stops
-  // the others' frames. Each client keeps its params; Chrome gets the merged set,
-  // and stop is forwarded only when no client is left.
-  // Remote-control viewers talk to the extension directly and are not merged.
-  const screencasts = new Map<
-    string,
-    { extensionId: string; sessionId: string; clients: Map<string, Protocol.Page.StartScreencastRequest> }
-  >()
-
-  async function applyScreencast({
-    extensionId,
-    sessionId,
-    source,
-  }: {
-    extensionId: string
-    sessionId: string
-    source?: CDPCommand['source']
-  }): Promise<void> {
-    const key = `${extensionId}\0${sessionId}`
-    const clients = screencasts.get(key)?.clients
-    if (!clients || clients.size === 0) {
-      screencasts.delete(key)
-      await sendToExtension({
-        extensionId,
-        method: 'forwardCDPCommand',
-        params: { sessionId, method: 'Page.stopScreencast', params: {}, source },
-      })
-      return
-    }
-    await sendToExtension({
-      extensionId,
-      method: 'forwardCDPCommand',
-      params: {
-        sessionId,
-        method: 'Page.startScreencast',
-        params: relayState.mergeScreencastParams([...clients.values()]),
-        source,
-      },
-    })
-  }
-
-  // Native Page.startScreenRecording outlives the client that started it, and
-  // blocks every screencast on that tab. Stop the ones a disconnected client
-  // left running (executor reset or crash).
-  const nativeRecordings = new Map<string, { extensionId: string; sessionId: string; clientId: string; stream: string }>()
-
-  function releaseClientRecordings(clientId: string): void {
-    Array.from(nativeRecordings.entries())
-      .filter(([, entry]) => {
-        return entry.clientId === clientId
-      })
-      .forEach(([key, { extensionId, sessionId, stream }]) => {
-        nativeRecordings.delete(key)
-        const send = (method: string, params: object) => {
-          return sendToExtension({ extensionId, method: 'forwardCDPCommand', params: { sessionId, method, params } })
-        }
-        send('Page.stopScreenRecording', {})
-          .then(() => send('IO.close', { handle: stream }))
-          .catch((error) => {
-            logger?.log(pc.yellow(`[Server] Failed to stop native recording for ${sessionId}: ${String(error)}`))
-          })
-      })
-  }
-
-  function releaseClientScreencasts(clientId: string): void {
-    Array.from(screencasts.values())
-      .filter((entry) => {
-        return entry.clients.delete(clientId)
-      })
-      .forEach(({ extensionId, sessionId }) => {
-        applyScreencast({ extensionId, sessionId }).catch((error) => {
-          logger?.log(pc.yellow(`[Server] Failed to update screencast for ${sessionId}: ${String(error)}`))
-        })
-      })
-  }
+  const {
+    extensionDownloadBehavior,
+    screencasts,
+    nativeRecordings,
+    runtimes,
+    focusedTabs,
+    persistentFocus,
+    executingSessions,
+    screenshotQueues,
+    applyDownloadBehaviorToTargets,
+    applyScreencast,
+    releaseClientRecordings,
+    releaseClientScreencasts,
+    focusTab,
+    startSessionExecute,
+    endSessionExecute,
+    releaseClientRuntimes,
+    trackRuntimeEvent,
+    forgetExtensionRuntimes,
+    enableRuntime,
+  } = createRelayVirtualization({
+    sendToExtension,
+    getPageTargetSessionIds,
+    emitter,
+    logger,
+  })
 
   async function routeCdpCommand({
     extensionId,
@@ -1289,178 +1186,6 @@ export async function startPlayWriterCDPRelayServer({
     return result
   }
 
-  // Runtime.enable is per tab, not per CDP client. The extension answers each one with
-  // Runtime.disable + enable, which re-emits every context to all clients, and Playwright
-  // then destroys the old ones: in-flight evaluates and handles of other clients fail.
-  // So only the first enable per target session is forwarded. Later clients get the
-  // contexts tracked from events, replayed to them only.
-  // holders: clients that enabled Runtime and did not disable it. Runtime.disable reaches
-  // Chrome only from the last holder (Patchright turns Runtime on only to read logs).
-  // Disconnected clients stop holding it, but Runtime stays on until someone disables it.
-  const runtimes = new Map<
-    string,
-    {
-      enabled: Promise<unknown>
-      contexts: Map<number, Protocol.Runtime.ExecutionContextDescription>
-      holders: Set<string>
-    }
-  >()
-
-  // Focus emulation makes document.hasFocus() true in a background tab. Like a person switching tabs, a tab
-  // reports focus only while an execute of a CLI session sends it commands, then has its real focus again.
-  // Ported from anomalyco/browse cdp/tab-activity.ts. MCP and SDK clients keep Playwright's always-on emulation.
-  const executingSessions = new Map<string, number>()
-  // `${extensionId}\0${tabSessionId}` -> CLI sessions whose running execute uses the tab
-  const focusedTabs = new Map<string, Set<string>>()
-  // MCP/SDK clients request persistent emulation. CLI cleanup must not undo their setting.
-  const persistentFocus = new Map<string, Set<string>>()
-  const focusUpdates = new Map<string, Promise<unknown>>()
-
-  async function setFocusEmulation({ extensionId, tabSessionId, enabled }: { extensionId: string; tabSessionId: string; enabled: boolean }) {
-    const key = `${extensionId}\0${tabSessionId}`
-    const update = (focusUpdates.get(key) ?? Promise.resolve()).then(() => sendToExtension({
-      extensionId,
-      method: 'forwardCDPCommand',
-      params: { sessionId: tabSessionId, method: 'Emulation.setFocusEmulationEnabled', params: { enabled: enabled || (persistentFocus.get(key)?.size ?? 0) > 0 } },
-    })).catch((error) => {
-      logger?.log(pc.yellow(`[Focus] setFocusEmulationEnabled ${enabled} failed: ${String(error)}`))
-    })
-    focusUpdates.set(key, update)
-    await update
-    if (focusUpdates.get(key) === update) focusUpdates.delete(key)
-  }
-
-  async function focusTab({ extensionId, tabSessionId, cliSessionId }: { extensionId: string; tabSessionId: string; cliSessionId: string }) {
-    const key = `${extensionId}\0${tabSessionId}`
-    const sessions = focusedTabs.get(key) ?? new Set<string>()
-    if (sessions.has(cliSessionId)) {
-      return
-    }
-    focusedTabs.set(key, sessions.add(cliSessionId))
-    if (sessions.size === 1) {
-      await setFocusEmulation({ extensionId, tabSessionId, enabled: true })
-    }
-  }
-
-  function startSessionExecute(cliSessionId: string): void {
-    executingSessions.set(cliSessionId, (executingSessions.get(cliSessionId) ?? 0) + 1)
-  }
-
-  function endSessionExecute(cliSessionId: string): void {
-    const running = (executingSessions.get(cliSessionId) ?? 1) - 1
-    if (running > 0) {
-      executingSessions.set(cliSessionId, running)
-      return
-    }
-    executingSessions.delete(cliSessionId)
-    for (const [key, sessions] of focusedTabs) {
-      if (!sessions.delete(cliSessionId) || sessions.size > 0) {
-        continue
-      }
-      focusedTabs.delete(key)
-      const [extensionId, tabSessionId] = key.split('\0')
-      void setFocusEmulation({ extensionId, tabSessionId, enabled: false })
-    }
-  }
-
-  function releaseClientRuntimes(clientId: string): void {
-    for (const runtime of runtimes.values()) {
-      runtime.holders.delete(clientId)
-    }
-  }
-
-  function trackRuntimeEvent({ extensionId, event }: { extensionId: string; event: CDPEventBase }): void {
-    if (event.method === 'Target.detachedFromTarget') {
-      const params = event.params as Protocol.Target.DetachedFromTargetEvent
-      runtimes.delete(`${extensionId}\0${params.sessionId}`)
-      return
-    }
-    const contexts = runtimes.get(`${extensionId}\0${event.sessionId}`)?.contexts
-    if (!contexts) {
-      return
-    }
-    if (event.method === 'Runtime.executionContextCreated') {
-      const { context } = event.params as Protocol.Runtime.ExecutionContextCreatedEvent
-      contexts.set(context.id, context)
-    } else if (event.method === 'Runtime.executionContextDestroyed') {
-      const params = event.params as Protocol.Runtime.ExecutionContextDestroyedEvent
-      contexts.delete(params.executionContextId)
-    } else if (event.method === 'Runtime.executionContextsCleared') {
-      contexts.clear()
-    }
-  }
-
-  function forgetExtensionRuntimes(extensionId: string): void {
-    Array.from(runtimes.keys())
-      .filter((key) => {
-        return key.startsWith(`${extensionId}\0`)
-      })
-      .forEach((key) => {
-        runtimes.delete(key)
-      })
-  }
-
-  async function enableRuntime({
-    extensionId,
-    sessionId,
-    method,
-    params,
-    source,
-  }: {
-    extensionId: string
-    sessionId: string
-    method: string
-    params: CDPCommand['params']
-    source?: CDPCommand['source']
-  }): Promise<unknown> {
-    // Wait for the main frame context, so the page is usable when the enable returns
-    let cancelWait = () => {}
-    const contextCreatedPromise = new Promise<void>((resolve) => {
-      const handler = ({ event }: { event: CDPEventBase }) => {
-        if (event.method === 'Runtime.executionContextCreated' && event.sessionId === sessionId) {
-          const params = event.params as Protocol.Runtime.ExecutionContextCreatedEvent | undefined
-          // A worker has one context and no frame, so its context carries no isDefault flag.
-          const auxData = params?.context?.auxData
-          if (auxData?.isDefault === true || (params?.context && !auxData?.frameId)) {
-            clearTimeout(timeout)
-            emitter.off('cdp:event', handler)
-            resolve()
-          }
-        }
-      }
-      const timeout = setTimeout(() => {
-        emitter.off('cdp:event', handler)
-        logger?.log(
-          pc.yellow(
-            `IMPORTANT: Runtime.enable timed out waiting for main frame executionContextCreated (sessionId: ${sessionId}). This may cause pages to not be visible immediately.`,
-          ),
-        )
-        resolve()
-      }, 3000)
-      emitter.on('cdp:event', handler)
-      cancelWait = () => {
-        clearTimeout(timeout)
-        emitter.off('cdp:event', handler)
-        resolve()
-      }
-    })
-
-    // A target that is gone before the enable arrives (a short-lived worker) answers with an error.
-    // Stop waiting for its context, or the log reports a timeout three seconds later.
-    const result = await sendToExtension({
-      extensionId,
-      method: 'forwardCDPCommand',
-      params: { sessionId, method, params, source },
-    }).catch((error: unknown) => {
-      cancelWait()
-      throw error
-    })
-
-    await contextCreatedPromise
-
-    return result
-  }
-
   const app = new Hono<RelayAppEnv>()
   if (diagnostics) {
     const routes = new Map<string, Parameters<DiagnosticRecorder>[0]>([
@@ -1522,7 +1247,7 @@ export async function startPlayWriterCDPRelayServer({
     getActiveExecutes: () => activeExecutes,
     store,
     getExtensionConnection,
-    assignedTabSession,
+    assignedTabSession: (extension, target) => assignedTabSession(extension, target),
     requireTokenWhenConfigured,
   })
 
@@ -2580,228 +2305,39 @@ export async function startPlayWriterCDPRelayServer({
   // CLI Execute Endpoints - For stateful code execution via CLI
   // ============================================================================
 
-  const savedSessionsFile = sessionCounterFile ? sessionCounterFile.replace(/(\.json)?$/, '.sessions.json') : undefined
-  const savedSessions = readSavedSessions(savedSessionsFile)
-  /** --human-input of each session that set it; other sessions follow their browser (see shouldHumanizeInput) */
-  const humanInputBySession = new Map<string, boolean>()
-  for (const record of savedSessions.values()) {
-    if (record.humanInput !== undefined) humanInputBySession.set(record.id, record.humanInput)
-  }
-  const restoredSessions = new Set(savedSessions.keys())
-  const savedOwners = new Map([...savedSessions.values()].map((session) => [session.ownerKey, session.id]))
-  const assignedTabs = new Map<string, string>()
-  const assignmentKey = (extensionKey: string, targetId: string) => extensionKey + '\0' + targetId
-  for (const record of savedSessions.values()) {
-    for (const targetId of record.assignedTargets ?? []) assignedTabs.set(assignmentKey(record.extensionKey, targetId), record.id)
-  }
-  let nextSessionNumber = readSessionCounter(sessionCounterFile)
-  for (const id of savedSessions.keys()) nextSessionNumber = Math.max(nextSessionNumber, Number(id) + 1)
-
-  function saveSessionRecord(record: SavedSession): void {
-    if (!savedSessionsFile) return
-    const next = new Map(savedSessions).set(record.id, record)
-    writeSavedSessions(savedSessionsFile, [...next.values()].filter((session) => !deletingSessions.has(session.id)))
-    savedSessions.set(record.id, record)
-    savedOwners.set(record.ownerKey, record.id)
-  }
-
-  function removeSavedSessionOnDisk(sessionId: string): void {
-    const record = savedSessions.get(sessionId)
-    if (!savedSessionsFile || !record) return
-    writeSavedSessions(savedSessionsFile, [...savedSessions.values()].filter((session) => !deletingSessions.has(session.id)))
-  }
-
-  function forgetSavedSession(sessionId: string): void {
-    const record = savedSessions.get(sessionId)
-    if (!record) return
-    savedSessions.delete(sessionId)
-    savedOwners.delete(record.ownerKey)
-    restoredSessions.delete(sessionId)
-  }
-
-  function takeRestoredSessionNotice(sessionId: string): string | undefined {
-    if (restoredSessions.delete(sessionId)) {
-      return '[Session restored] The relay restarted. Your session ID was kept and JavaScript state was cleared. Check context.pages() for the tabs still connected in Chrome.'
-    }
-  }
-
-  function allocateSessionId(): string {
-    const sessionId = String(nextSessionNumber++)
-    writeSessionCounter({ filePath: sessionCounterFile, next: nextSessionNumber, logger })
-    return sessionId
-  }
-
-  // Why a session of this relay process ended, so a later call does not blame a restart.
-  const endedSessions = new Map<string, string>()
-  function rememberEndedSession(sessionId: string, reason: string): void {
-    endedSessions.set(sessionId, reason)
-    if (endedSessions.size > 500) endedSessions.delete(endedSessions.keys().next().value!)
-  }
-
-  function sessionNotFoundMessage(sessionId: string): string {
-    const ended = endedSessions.get(sessionId)
-    if (ended) {
-      return `Session ${sessionId} was ${ended}. Run 'better-playwriter session new' to get a new one.`
-    }
-    if (Number(sessionId) < nextSessionNumber) {
-      return `Session ${sessionId} ended or was lost when the relay restarted. Run 'better-playwriter session new' to get a new one.`
-    }
-    return `Session ${sessionId} not found. Run 'better-playwriter session new' first.`
-  }
-
-  /** Persisted sessions retain their original key. Other sessions are unique to this relay process. */
-  const ownershipKey = (sessionId: string) => savedSessions.get(sessionId)?.ownerKey ?? `${relayInstanceId}:${sessionId}`
-  function sessionForOwnerKey(key: string): string | undefined {
-    return savedOwners.get(key) ?? (key.startsWith(relayInstanceId + ':') ? key.slice(relayInstanceId.length + 1) : undefined)
-  }
-
-
-  // Lazy-load ExecutorManager to avoid circular imports and only when needed
-  let executorManager: ExecutorManager | null = null
-
-  const getExecutorManager = async () => {
-    if (!executorManager) {
-      const { ExecutorManager } = await import('./executor.js')
-      // Pass config instead of URL so executor can generate unique client IDs for each connection
-      if (!executorManager) {
-        const manager = new ExecutorManager({
-          cdpConfig: { host: '127.0.0.1', port, token },
-          logger: logger || { log: console.error, error: console.error },
-        })
-        for (const record of savedSessions.values()) {
-          manager.getExecutor({
-            sessionId: record.id,
-            cwd: record.cwd ?? undefined,
-            tabGroup: record.tabGroup ?? undefined,
-            tabGroupColor: record.tabGroupColor ?? undefined,
-            patchright: record.patchright,
-            sessionMetadata: { extensionId: record.extensionKey, browser: record.browser, profile: null },
-          })
-        }
-        executorManager = manager
-      }
-    }
-    return executorManager
-  }
-
-  function assignedTabSession(extension: relayState.ExtensionEntry, target: relayState.ConnectedTarget): string | undefined {
-    if (!assignedTabs.size) return
-    let ancestor: relayState.ConnectedTarget | undefined = target
-    while (ancestor) {
-      const sessionId = assignedTabs.get(assignmentKey(extension.stableKey, ancestor.targetId))
-      if (sessionId) return sessionId
-      const { parentSessionId, targetInfo: { openerId } } = ancestor
-      if (parentSessionId && parentSessionId !== ancestor.sessionId) {
-        ancestor = extension.connectedTargets.get(parentSessionId)
-      } else if (openerId && openerId !== ancestor.targetId) {
-        ancestor = [...extension.connectedTargets.values()].find((candidate) => candidate.targetId === openerId)
-      } else {
-        return
-      }
-    }
-  }
-
-  function assignedPageSnapshot(extension: relayState.ExtensionEntry) {
-    return [...extension.connectedTargets.values()]
-      .filter((target) => target.targetInfo.type === 'page')
-      .map((target) => ({ target, owner: assignedTabSession(extension, target) }))
-  }
-
-  function notifyTabAssignments(extensionKey: string): void {
-    const extension = getExtensionConnection(extensionKey)
-    if (!extension?.capabilities.has(TAB_ASSIGNMENT_CAPABILITY) || relayState.isRemoteExtension(extension)) return
-    const choices: TabAssignmentChoice[] = (executorManager?.listSessions() ?? [])
-      .filter((session) => session.extensionId === extensionKey && !sharedTabSessionIds.has(session.id) && !deletingSessions.has(session.id))
-      .map(({ id, tabGroup }) => ({ sessionId: id, label: tabGroup ? `${tabGroup} (${id})` : `Session ${id}` }))
-    const prefix = assignmentKey(extensionKey, '')
-    const assignments = [...assignedTabs].flatMap(([key, sessionId]) =>
-      key.startsWith(prefix) ? [{ targetId: key.slice(prefix.length), sessionId }] : [],
-    )
-    try {
-      extension.ws?.send(JSON.stringify({ method: 'tabAssignmentOptions', params: { choices, assignments } }))
-    } catch (error) {
-      logger?.error('Could not send tab assignment options:', error)
-    }
-  }
-
-  function announceTabAssignment(
-    extension: relayState.ExtensionEntry,
-    target: relayState.ConnectedTarget,
-    previous: string | undefined,
-    next: string | null,
-  ): void {
-    for (const client of store.getState().playwrightClients.values()) {
-      if (client.extensionId !== extension.id || scopedRecorderClients.has(client.id)) continue
-      const sawTarget = !previous || client.sessionId === previous
-      const seesTarget = !next || client.sessionId === next
-      if (sawTarget === seesTarget) continue
-      sendToPlaywright({
-        clientId: client.id,
-        source: 'server',
-        message: seesTarget
-          ? { method: 'Target.attachedToTarget', params: {
-            sessionId: target.sessionId,
-            targetInfo: { ...target.targetInfo, attached: true },
-            waitingForDebugger: false,
-          } }
-          : { method: 'Target.detachedFromTarget', params: { sessionId: target.sessionId, targetId: target.targetId } },
-      })
-    }
-  }
-
-  function changeTabAssignment(manager: ExecutorManager, connectionId: string, targetId: string, sessionId: string | null): void {
-    const extension = store.getState().extensions.get(connectionId)
-    if (!extension || getExtensionConnection(extension.stableKey)?.id !== connectionId) {
-      throw new Error('The browser disconnected. Try again.')
-    }
-    const target = [...extension.connectedTargets.values()].find((candidate) => candidate.targetId === targetId)
-    if (!target || target.targetInfo.type !== 'page' || target.ownerKey) {
-      throw new Error('Connect a tab you opened in Chrome to assign it to a session.')
-    }
-    if (sessionId && (manager.getSession(sessionId)?.getSessionMetadata().extensionId !== extension.stableKey ||
-      sharedTabSessionIds.has(sessionId) || deletingSessions.has(sessionId))) {
-      throw new Error('The selected session is unavailable in this Chrome profile.')
-    }
-    const key = assignmentKey(extension.stableKey, targetId)
-    const previous = assignedTabs.get(key)
-    if ((previous ?? null) === sessionId) return
-    if (savedSessionsFile && ((previous && savedSessions.has(previous)) || (sessionId && savedSessions.has(sessionId)))) {
-      const records = new Map(savedSessions)
-      for (const id of [previous, sessionId]) {
-        if (!id) continue
-        const record = records.get(id)
-        if (!record) continue
-        const tabs = (record.assignedTargets ?? []).filter((tab) => tab !== targetId)
-        if (id === sessionId) tabs.push(targetId)
-        records.set(id, { ...record, assignedTargets: tabs })
-      }
-      writeSavedSessions(savedSessionsFile, [...records.values()].filter((record) => !deletingSessions.has(record.id)))
-      for (const [id, record] of records) savedSessions.set(id, record)
-    }
-    const pages = assignedPageSnapshot(extension)
-    if (sessionId) assignedTabs.set(key, sessionId)
-    else assignedTabs.delete(key)
-    for (const { target, owner } of pages) {
-      const next = assignedTabSession(extension, target)
-      if (owner !== next) announceTabAssignment(extension, target, owner, next ?? null)
-    }
-    notifyTabAssignments(extension.stableKey)
-  }
-
-  function releaseSessionAssignments(sessionId: string, extensionKey: string): void {
-    const extension = getExtensionConnection(extensionKey)
-    const pages = extension ? assignedPageSnapshot(extension) : []
-    for (const [key, owner] of assignedTabs) {
-      if (owner === sessionId) assignedTabs.delete(key)
-    }
-    if (extension) {
-      for (const { target, owner } of pages) {
-        const next = assignedTabSession(extension, target)
-        if (owner !== next) announceTabAssignment(extension, target, owner, next ?? null)
-      }
-    }
-    notifyTabAssignments(extensionKey)
-  }
+  const {
+    savedSessionsFile,
+    savedSessions,
+    humanInputBySession,
+    sharedTabSessionIds,
+    deletingSessions,
+    getNextSessionNumber,
+    getCurrentExecutorManager,
+    allocateSessionId,
+    ownershipKey,
+    sessionForOwnerKey,
+    getExecutorManager,
+    assignedTabSession,
+    notifyTabAssignments,
+    changeTabAssignment,
+    releaseSessionAssignments,
+    saveSessionRecord,
+    removeSavedSessionOnDisk,
+    forgetSavedSession,
+    takeRestoredSessionNotice,
+    rememberEndedSession,
+    sessionNotFoundMessage,
+  } = createRelaySessionStore({
+    sessionCounterFile,
+    relayInstanceId,
+    port,
+    token,
+    store,
+    getExtensionConnection,
+    scopedRecorderClients,
+    sendToPlaywright,
+    logger,
+  })
 
   app.use('/cli/*', privilegedRouteMiddleware)
   app.use('/recorder/*', privilegedRouteMiddleware)
@@ -3123,7 +2659,7 @@ export async function startPlayWriterCDPRelayServer({
   })
 
   app.get('/cli/session/suggest', (c) => {
-    return c.json({ next: nextSessionNumber })
+    return c.json({ next: getNextSessionNumber() })
   })
 
   app.post('/cli/session/new', async (c) => {
@@ -3538,7 +3074,6 @@ export async function startPlayWriterCDPRelayServer({
   })
 
   type TabCleanup = { closeCreatedTabs?: boolean; releaseCreatedTabs?: boolean }
-  const deletingSessions = new Set<string>()
 
   async function deleteSessionAndTabs(manager: ExecutorManager, sessionId: string, cleanup: TabCleanup) {
     const extensionId = manager.getSession(sessionId)?.getSessionMetadata().extensionId
@@ -3590,6 +3125,7 @@ export async function startPlayWriterCDPRelayServer({
     }
     if (body.closeCreatedTabs && body.releaseCreatedTabs) return c.json({ error: 'Choose only one tab cleanup option' }, 400)
     const manager = await getExecutorManager()
+    const actionRecordingManagerPromise = getActionRecordingManagerPromise()
     const recordings = actionRecordingManagerPromise ? await actionRecordingManagerPromise : null
     const deleted: Array<{ sessionId: string; warning?: string }> = []
     for (const { id, extensionId } of manager.listSessions()) {
@@ -3629,268 +3165,18 @@ export async function startPlayWriterCDPRelayServer({
     }
   })
 
-  // Push a fire-and-forget notification to all connected extensions.
-  // No `id` field = no response expected; the extension handles it as a one-way event.
-  function notifyExtensionRecorderState(recording: boolean): void {
-    const message = JSON.stringify({ method: 'setRecorderState', params: { recording } })
-    for (const ext of store.getState().extensions.values()) {
-      ext.ws?.send(message)
-    }
-  }
-
-  // ============================================================================
-  // Action Record Endpoints - Record user interactions as a JSON array for skill
-  // generation (playwriter recorder start/stop). Runs inside the relay daemon so
-  // recording survives CLI exits. Events persist in ~/.better-playwriter/recordings/.
-  // ============================================================================
-
-  // Memoized as a promise so concurrent first calls share one manager instance
-  let actionRecordingManagerPromise: Promise<import('./action-recorder.js').ActionRecordingManager> | null = null
-  const getActionRecordingManager = () => {
-    if (!actionRecordingManagerPromise) {
-      actionRecordingManagerPromise = import('./action-recorder.js').then(({ ActionRecordingManager }) => {
-        return new ActionRecordingManager({
-          logger: logger || { log: console.error, error: console.error },
-          onActiveChanged: (active) => {
-            notifyExtensionRecorderState(active)
-          },
-        })
-      })
-      // Don't cache a rejected import forever; allow the next call to retry
-      actionRecordingManagerPromise.catch(() => {
-        actionRecordingManagerPromise = null
-      })
-    }
-    return actionRecordingManagerPromise
-  }
-
-  // RecordingError carries an HTTP status code hint (409 duplicate, 404 missing, 400 ambiguous)
-  const recordingErrorStatus = (error: unknown): 400 | 404 | 409 | 500 => {
-    const statusCode = (error as { statusCode?: number }).statusCode
-    if (statusCode === 400 || statusCode === 404 || statusCode === 409) {
-      return statusCode
-    }
-    return 500
-  }
-
-  function notifyTabRecorderState({ extensionKey, targetId, recordingId }: {
-    extensionKey: string
-    targetId: string
-    recordingId: string | null
-  }) {
-    try {
-      getExtensionConnection(extensionKey)?.ws?.send(JSON.stringify({
-        method: 'setTabRecorderState',
-        params: { targetId, recordingId },
-      }))
-    } catch (error) {
-      logger?.error('Could not notify extension of recording state:', error)
-    }
-  }
-
-  // A distinct route ensures a new extension never silently falls back to recording
-  // a whole browser context when it is paired with an older relay.
-  app.post('/recorder/tab/start', async (c) => {
-    const body = await c.req.json<{ installId?: string; targetId?: string }>().catch(() => null)
-    if (!body || typeof body.installId !== 'string' || !body.installId || typeof body.targetId !== 'string' || !body.targetId) {
-      return c.json({ error: 'The Chrome profile and tab are required.' }, 400)
-    }
-    const { installId, targetId } = body
-    const extension = relayState.getLocalExtensions(store.getState()).find((entry) => entry.info.installId === installId && entry.ws)
-    const target = [...(extension?.connectedTargets.values() ?? [])].find((entry) => {
-      return entry.targetId === targetId && entry.targetInfo.type === 'page' && !isRestrictedTarget(entry.targetInfo)
-    })
-    if (!extension || !target) {
-      return c.json({ error: 'The selected tab is no longer connected. Reconnect it and try again.' }, 404)
-    }
-    const extensionKey = extension.stableKey
-    if ([...scopedRecorderClients.values()].some((entry) => entry.extensionKey === extensionKey && entry.targetId === targetId)) {
-      return c.json({ error: 'This tab already has an active recording.' }, 409)
-    }
-
-    const url = new URL(getCdpUrl({ port, token, extensionId: extensionKey }))
-    const clientId = crypto.randomUUID()
-    url.pathname = `/cdp/${clientId}`
-    const scope: { extensionKey: string; targetId: string; recordingId?: string } = { extensionKey, targetId }
-    scopedRecorderClients.set(clientId, scope)
-    let browser: import('./playwright-import.js').Browser | undefined
-    let closing: Promise<void> | undefined
-    const closeConnection = () => {
-      closing ??= (async () => {
-        if (scope.recordingId) {
-          scope.recordingId = undefined
-          notifyTabRecorderState({ extensionKey, targetId, recordingId: null })
-        }
-        try {
-          await browser?.close()
-        } catch (error) {
-          logger?.error('Could not disconnect the tab recorder:', error)
-        } finally {
-          scopedRecorderClients.delete(clientId)
-        }
-      })()
-      return closing
-    }
-    try {
-      const { getChromium } = await import('./playwright-import.js')
-      const chromium = await getChromium()
-      browser = await chromium.connectOverCDP(url.toString(), { timeout: 10_000, noDefaults: true })
-      const context = browser.contexts()[0]
-      const page = context?.pages().find((candidate) => candidate.targetId() === targetId)
-      if (!page || page.isClosed()) {
-        await closeConnection()
-        return c.json({ error: 'The selected tab is no longer connected. Reconnect it and try again.' }, 404)
-      }
-      const manager = await getExecutorManager()
-      const recordingManager = await getActionRecordingManager()
-      const sameProfile = manager.listSessions().filter((session) => session.extensionId === extensionKey)
-      const chosenSession = assignedTabSession(extension, target)
-      const owningSession = sameProfile.find((session) => session.id === chosenSession || ownershipKey(session.id) === target.ownerKey)
-      const existingSession = owningSession || sameProfile.find((session) => !recordingManager.activeRecordingForSession(session.id))
-      let sessionId = existingSession && !recordingManager.activeRecordingForSession(existingSession.id) ? existingSession.id : null
-      if (!sessionId) {
-        sessionId = allocateSessionId()
-        manager.getExecutor({
-          sessionId,
-          sessionMetadata: {
-            extensionId: extensionKey,
-            browser: extension.info.browser || null,
-            profile: { email: extension.info.email || '', id: extension.info.id || '', label: '' },
-          },
-        })
-      }
-      const recorder = await recordingManager.start({ context, page, sessionId, onDidStop: closeConnection })
-      if (!closing) {
-        scope.recordingId = recorder.recordingId
-        notifyTabRecorderState({ extensionKey, targetId, recordingId: recorder.recordingId })
-      }
-      return c.json({ recordingId: recorder.recordingId, sessionId, file: recorder.filePath })
-    } catch (error) {
-      await closeConnection()
-      logger?.error('Tab recorder start failed:', error)
-      return c.json({ error: (error as Error).message }, recordingErrorStatus(error))
-    }
-  })
-
-  app.post('/recorder/tab/stop', async (c) => {
-    const body = await c.req.json<{ installId?: string; targetId?: string; recordingId?: string }>().catch(() => null)
-    if (!body || typeof body.installId !== 'string' || !body.installId || typeof body.targetId !== 'string' || !body.targetId || typeof body.recordingId !== 'string' || !body.recordingId) {
-      return c.json({ error: 'The Chrome profile, tab and recording ID are required.' }, 400)
-    }
-    const extension = relayState.getLocalExtensions(store.getState()).find((entry) => entry.info.installId === body.installId && entry.ws)
-    const scope = [...scopedRecorderClients.values()].find((entry) => {
-      return entry.extensionKey === extension?.stableKey && entry.targetId === body.targetId && entry.recordingId === body.recordingId
-    })
-    if (!scope) {
-      return c.json({ error: 'This tab is no longer recording.' }, 404)
-    }
-    try {
-      const recordingManager = await getActionRecordingManager()
-      return c.json(await recordingManager.stop({ recordingId: body.recordingId }))
-    } catch (error) {
-      return c.json({ error: (error as Error).message }, recordingErrorStatus(error))
-    }
-  })
-
-  app.post('/recorder/start', async (c) => {
-    let body: { sessionId?: string | number }
-    try {
-      body = await c.req.json()
-    } catch {
-      body = {}
-    }
-    try {
-      const manager = await getExecutorManager()
-      const recordingManager = await getActionRecordingManager()
-      const { pickRecorderStartSession } = await import('./action-recorder.js')
-      // Toolbar sends no sessionId. Never fail on many sessions: reuse a free
-      // extension session, or create one. Session pick does not matter for
-      // playback; the agent chooses the recording at stop time by page URL.
-      const pick = pickRecorderStartSession({
-        explicitSessionId: normalizeSessionId(body.sessionId) || undefined,
-        sessions: manager.listSessions(),
-        busySessionIds: recordingManager.list().map((recording) => {
-          return recording.sessionId
-        }),
-      })
-      const sessionId: string = (() => {
-        if (pick.kind === 'use') {
-          return pick.sessionId
-        }
-        const conn = getExtensionConnection(null, {
-          allowFallback: relayState.getLocalExtensions(store.getState()).length === 1,
-        })
-        if (!conn) {
-          throw new Error('Extension is not connected. Enable Better Playwriter on a tab first.')
-        }
-        const createdId = allocateSessionId()
-        manager.getExecutor({
-          sessionId: createdId,
-          sessionMetadata: {
-            extensionId: conn.stableKey,
-            browser: conn.info.browser || null,
-            profile: conn.info ? { email: conn.info.email || '', id: conn.info.id || '', label: '' } : null,
-          },
-        })
-        return createdId
-      })()
-      const executor = manager.getSession(sessionId)
-      if (!executor) {
-        return c.json({ error: sessionNotFoundMessage(sessionId) }, 404)
-      }
-      const recorder = await executor.withBrowserContext({
-        operation: async (context) => {
-          return recordingManager.start({ context, sessionId })
-        },
-      })
-      return c.json({ recordingId: recorder.recordingId, sessionId, file: recorder.filePath })
-    } catch (error: any) {
-      logger?.error('Record start endpoint error:', error)
-      return c.json({ error: error.message }, recordingErrorStatus(error))
-    }
-  })
-
-  app.post('/recorder/stop', async (c) => {
-    try {
-      const body: { recordingId?: string | number } = await c.req.json().catch(() => ({}))
-      const recordingId = normalizeSessionId(body.recordingId)
-      const recordingManager = await getActionRecordingManager()
-      const result = await recordingManager.stop({ recordingId: recordingId || undefined })
-      return c.json(result)
-    } catch (error: any) {
-      const recordings = (error as { recordings?: unknown }).recordings
-      return c.json(
-        recordings ? { error: error.message, recordings } : { error: error.message },
-        recordingErrorStatus(error),
-      )
-    }
-  })
-
-  app.get('/recorder/status', async (c) => {
-    const recordingManager = await getActionRecordingManager()
-    return c.json({ recordings: recordingManager.list() })
-  })
-
-  // Serve recorded events so `recorder events` works against a remote relay
-  // (the events file lives on the relay's machine, not the CLI's)
-  app.get('/recorder/events/:id', async (c) => {
-    const { recordingFilePath, latestRecordingId } = await import('./action-recorder.js')
-    // 'latest' resolves to the most recent recording so the CLI can omit the id
-    const param = c.req.param('id')
-    if (param !== 'latest' && !/^\d+$/.test(param)) {
-      return c.json({ error: 'Invalid recording id' }, 400)
-    }
-    const recordingId = param === 'latest' ? latestRecordingId() : param
-    if (!recordingId) {
-      return c.json({ error: 'No recordings found' }, 404)
-    }
-    const filePath = recordingFilePath(recordingId)
-    try {
-      const content = await fs.promises.readFile(filePath, 'utf-8')
-      return c.text(content)
-    } catch {
-      return c.json({ error: `Recording ${recordingId} not found` }, 404)
-    }
+  const { getActionRecordingManagerPromise } = registerRecorderRoutes(app, {
+    port,
+    token,
+    store,
+    getExtensionConnection,
+    scopedRecorderClients,
+    getExecutorManager,
+    assignedTabSession,
+    ownershipKey,
+    allocateSessionId,
+    sessionNotFoundMessage,
+    logger,
   })
 
   // Headless sessions each hold a context in one shared local Chrome. Agents often never
@@ -3898,7 +3184,7 @@ export async function startPlayWriterCDPRelayServer({
   const HEADLESS_IDLE_TIMEOUT_MS = 30 * 60 * 1000
   const headlessIdleInterval = setInterval(async () => {
     try {
-      const deleted = (await executorManager?.deleteIdleHeadlessSessions({ idleTimeoutMs: HEADLESS_IDLE_TIMEOUT_MS })) ?? []
+      const deleted = (await getCurrentExecutorManager()?.deleteIdleHeadlessSessions({ idleTimeoutMs: HEADLESS_IDLE_TIMEOUT_MS })) ?? []
       for (const sessionId of deleted) {
         executionRuns.deleteSession(sessionId)
         rememberEndedSession(sessionId, 'deleted after 30 minutes without use')
@@ -3927,7 +3213,7 @@ export async function startPlayWriterCDPRelayServer({
         ext.ws?.close(1000, 'Server stopped')
       }
 
-      const disposePromise = executorManager?.disposeAll()
+      const disposePromise = getCurrentExecutorManager()?.disposeAll()
 
       // Reset store state
       store.setState({
