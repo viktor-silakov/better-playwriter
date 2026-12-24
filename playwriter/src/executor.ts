@@ -959,8 +959,20 @@ export async function describeChildFrames(page: Page): Promise<string> {
         host = new URL(frame.url()).host
       } catch {}
       let timer: ReturnType<typeof setTimeout> | undefined
-      const box = await Promise.race([
-        frame.frameElement().then((element) => element.boundingBox()),
+      const meta = await Promise.race([
+        frame.frameElement().then((element) =>
+          element.evaluate((el: any) => {
+            const rect = el.getBoundingClientRect()
+            const titleAttr = el.getAttribute('title')
+            const nameAttr = el.getAttribute('name')
+            return {
+              width: rect.width,
+              height: rect.height,
+              label: titleAttr || nameAttr || el.getAttribute('aria-label') || el.id || '',
+              titled: titleAttr ? `title=${JSON.stringify(titleAttr)}` : nameAttr ? `name=${JSON.stringify(nameAttr)}` : '',
+            }
+          }),
+        ),
         new Promise<null>((resolve) => {
           timer = setTimeout(() => resolve(null), 1000)
         }),
@@ -968,14 +980,11 @@ export async function describeChildFrames(page: Page): Promise<string> {
         .catch(() => null)
         .finally(() => clearTimeout(timer))
       // Trackers and hidden helper frames are tiny or have no box.
-      if (!box || box.width < 200 || box.height < 100) {
+      if (!meta || meta.width < 200 || meta.height < 100) {
         return ''
       }
       const url = frame.url().split(/[?#]/)[0]!.slice(0, 120)
-      const label = await frame
-        .frameElement()
-        .then((element) => element.evaluate((el: any) => el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('aria-label') || el.id || ''))
-        .catch(() => '')
+      const label = meta.label
       const where = depth === 2 ? ` inside page.frames()[${frames.indexOf(parent!)}]` : ''
       // A small frame shows its controls here: agents guessed their roles (a link taken for a button) rather
       // than take one more snapshot.
@@ -999,7 +1008,7 @@ export async function describeChildFrames(page: Page): Promise<string> {
       }
       const has = controls.length && controls.length <= 8 ? `, it has ${controls.join(', ')}` : ''
       // A frameLocator by title waits for the frame: page.frames()[n] right after goto can be undefined.
-      const titled = await frame.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '')
+      const titled = meta.titled
       // Two frames deep: chain the parent's frameLocator when both frames have a title or name.
       const parentTitled = depth === 2 && titled ? await parent!.frameElement().then((element) => element.evaluate((el: any) => (el.getAttribute('title') ? `title=${JSON.stringify(el.getAttribute('title'))}` : el.getAttribute('name') ? `name=${JSON.stringify(el.getAttribute('name'))}` : ''))).catch(() => '') : ''
       const reach = titled && depth === 1 ? `page.frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : titled && parentTitled ? `page.frameLocator(${JSON.stringify(`iframe[${parentTitled}]`)}).frameLocator(${JSON.stringify(`iframe[${titled}]`)})` : `page.frames()[${index}]`
@@ -1467,12 +1476,8 @@ async function mainScrollingList(page: Page): Promise<{ list: Locator; key: stri
   return { list, key: found.key }
 }
 
-export async function describeScrollingLists(target: Page | Locator): Promise<string> {
-  const lists =
-    'goto' in target
-      ? await evaluateIsolated({ target, fn: `(${findScrollingLists.toString()})(document)` })
-      : await evaluateIsolated({ target: target.first(), fn: findScrollingLists })
-  return (lists as ReturnType<typeof findScrollingLists>)
+function formatScrollingLists(lists: ReturnType<typeof findScrollingLists>): string {
+  return lists
     .map((list) => {
       const name = list.name ? ` "${list.name}"` : ''
       const count = list.total > list.rows ? `${list.rows} of about ${list.total} rows` : `${list.rows} rows`
@@ -1487,6 +1492,190 @@ export async function describeScrollingLists(target: Page | Locator): Promise<st
       return `[scrolls: ${list.role}${name} has ${count} in the page and shows ${list.shown}% of its height. More rows load as it scrolls: await scrollRegion({ locator: ${locator}, by: ${list.atEnd ? '-1500 }) to go up' : '1500 }) to go down'}.${list.pitch && list.height / list.pitch > list.rows * 2 ? ` Its rows are ${list.pitch} px apart, about ${Math.round(list.height / list.pitch)} in all: row n starts (n - 1) × ${list.pitch} px from the top, so await scrollRegion({ locator: ${locator}, to: (n - 1) * ${list.pitch} }) brings it into view.` : ''}${list.key ? ` Track rows by their ${list.key} attribute${list.keyed < list.rows ? ` (${list.keyed} of ${list.rows} rows have it; tracking by it leaves out the others, often dividers or headers)` : ''}.` : ''}${list.flat ? ` Every row has aria-posinset="${list.flat}", so it gives no order: keep rows in screen order.` : ''}${list.key ? ` To open each row and read the pane it fills: await openEachRow({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 10 }), with --timeout 60000.` : ''}${list.key ? ` To collect rows: await collectRows({ list: ${list.name ? locator : '<the list>'}, key: '${list.key}', count: 100 }).` : ' To collect rows: skill --ref snapshots --section "Collect a list".'}]`
     })
     .join('\n')
+}
+
+export async function describeScrollingLists(target: Page | Locator): Promise<string> {
+  const lists =
+    'goto' in target
+      ? await evaluateIsolated({ target, fn: `(${findScrollingLists.toString()})(document)` })
+      : await evaluateIsolated({ target: target.first(), fn: findScrollingLists })
+  return formatScrollingLists(lists as ReturnType<typeof findScrollingLists>)
+}
+
+/**
+ * Single isolated-world DOM probe for snapshot(): combines hidden regions, draggables,
+ * clickables, load-more, scrolling lists, CSS bars, and optional inline styles into one
+ * CDP round trip instead of seven separate evaluations.
+ */
+async function probeSnapshotPage(
+  page: Page,
+  includeInlineStyles: boolean,
+): Promise<{ notes: string[]; inlineStyles?: Record<string, string> }> {
+  const raw = (await evaluateIsolated({
+    target: page,
+    fn: `((includeStyles) => {
+      const doc = globalThis.document
+      const view = globalThis.window
+      const findScrollingLists = ${findScrollingLists.toString()}
+
+      // 1. Hidden regions (aria-hidden="true" with visible controls)
+      const hiddenRegions = []
+      const hiddenControls = 'a[href],button,input,select,textarea,[role=menuitem],[role=option]'
+      for (const element of doc.querySelectorAll('[aria-hidden="true"]')) {
+        if (hiddenRegions.length >= 3) break
+        if (element.parentElement?.closest('[aria-hidden="true"]')) continue
+        const inside = [...element.querySelectorAll(hiddenControls)].filter((control) =>
+          control.checkVisibility ? control.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : true,
+        )
+        if (inside.length < 2) continue
+        const box = inside[0].getBoundingClientRect()
+        const x = box.left + box.width / 2
+        const y = box.top + box.height / 2
+        if (box.width < 4 || box.height < 4 || x < 0 || y < 0 || x > view.innerWidth || y > view.innerHeight) continue
+        const top = doc.elementFromPoint(x, y)
+        if (!top || !element.contains(top)) continue
+        const tag = element.tagName.toLowerCase()
+        const role = element.getAttribute('role')
+        const id = element.id && /^[A-Za-z][\\w-]*$/.test(element.id) ? '#' + element.id : ''
+        hiddenRegions.push({ selector: id || tag + (role ? '[role="' + role + '"]' : '') + '[aria-hidden="true"]', controls: inside.length })
+      }
+
+      // 2. Draggables without role
+      const draggableItems = [...doc.querySelectorAll('[draggable="true"]')].filter((el) => {
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0 && !el.getAttribute('role') && !['A', 'IMG', 'BUTTON'].includes(el.tagName)
+      })
+      const draggables = {
+        count: draggableItems.length,
+        texts: draggableItems
+          .slice(0, draggableItems.length <= 12 ? 12 : 5)
+          .map((el) => String(el.innerText || el.id || '').trim().replace(/\\s+/g, ' ').slice(0, 30)),
+      }
+
+      // 3. Clickables without role (cheap text check before closest() / getComputedStyle())
+      const clickableOut = []
+      let clickableCount = 0
+      for (const el of doc.querySelectorAll('div, span, li, td')) {
+        if (el.children.length > 1 || el.hasAttribute('role')) continue
+        const rawText = el.textContent
+        if (!rawText) continue
+        const text = rawText.trim().replace(/\\s+/g, ' ')
+        if (!text || text.length > 24) continue
+        if (el.closest('a[href], button, [role], label, select, input, textarea')) continue
+        const style = view.getComputedStyle(el)
+        if (style.cursor !== 'pointer' && style.cursor !== 'not-allowed') continue
+        if (el.parentElement && view.getComputedStyle(el.parentElement).cursor === style.cursor && el.parentElement.textContent.trim().replace(/\\s+/g, ' ') === text) continue
+        const box = el.getBoundingClientRect()
+        if (!box.width || !box.height) continue
+        clickableCount++
+        const states = []
+        if (style.cursor === 'not-allowed') states.push('not-allowed')
+        if (Number(style.opacity) < 0.6) states.push('dimmed')
+        if (/line-through/.test(style.textDecorationLine)) states.push('struck through')
+        if (clickableOut.length < 12) clickableOut.push(states.length ? '"' + text + '" (' + states.join(' ') + ')' : '"' + text + '"')
+      }
+
+      // 4. Load-more indicator at bottom of scrolling document
+      let loadMore = ''
+      const end = doc.scrollingElement?.scrollHeight ?? 0
+      if (end >= view.innerHeight * 1.2) {
+        for (const el of doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')) {
+          const box = el.getBoundingClientRect()
+          if (!box.height || box.bottom + view.scrollY < end - 600) continue
+          loadMore = String(el.getAttribute('aria-label') || el.textContent || 'busy').trim().replace(/\\s+/g, ' ') || 'busy'
+          break
+        }
+      }
+
+      // 5. Scrolling lists
+      const scrollingLists = findScrollingLists(doc)
+
+      // 6. CSS bars + optional inline styles in one shared [style] + shadow-root pass
+      const cssBars = []
+      const inlineStyles = includeStyles ? {} : undefined
+      const seenStyles = includeStyles ? new Map() : undefined
+      let stylesLeft = 400
+      const elName = (el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '')
+      const walkStyles = (root, prefix) => {
+        for (const el of root.querySelectorAll('[style]')) {
+          const styleAttr = el.getAttribute('style') || ''
+          if (includeStyles && stylesLeft > 0) {
+            stylesLeft--
+            const base = prefix + elName(el)
+            const n = seenStyles.get(base) ?? 0
+            seenStyles.set(base, n + 1)
+            inlineStyles[n ? base + '[' + n + ']' : base] = styleAttr.trim().slice(0, 120)
+          }
+          if (cssBars.length < 4) {
+            const size = /(?:^|;)\\s*(width|height)\\s*:\\s*([\\d.]+%)/.exec(styleAttr)
+            if (size && /^(DIV|SPAN|I|B|EM|LI)$/.test(el.tagName) && !el.children.length && !el.textContent.trim() && !el.closest('[role=progressbar],[role=meter],[role=slider],progress,meter')) {
+              const box = el.getBoundingClientRect()
+              if (box.width && box.height && !(size[1] === 'width' ? box.height > 40 : box.width > 40)) {
+                cssBars.push(prefix + elName(el) + ' ' + size[1] + ' ' + size[2])
+              }
+            }
+          }
+        }
+        if (cssBars.length < 4 || (includeStyles && stylesLeft > 0)) {
+          for (const host of root.querySelectorAll('*')) {
+            if (host.shadowRoot && (cssBars.length < 4 || (includeStyles && stylesLeft > 0))) {
+              walkStyles(host.shadowRoot, prefix + elName(host) + ' shadow > ')
+            }
+          }
+        }
+      }
+      walkStyles(doc, '')
+
+      return {
+        hiddenRegions,
+        draggables,
+        clickables: { count: clickableCount, out: clickableOut },
+        loadMore,
+        scrollingLists,
+        cssBars,
+        inlineStyles,
+      }
+    })(${JSON.stringify(includeInlineStyles)})`,
+  })) as {
+    hiddenRegions: Array<{ selector: string; controls: number }>
+    draggables: { count: number; texts: string[] }
+    clickables: { count: number; out: string[] }
+    loadMore: string
+    scrollingLists: ReturnType<typeof findScrollingLists>
+    cssBars: string[]
+    inlineStyles?: Record<string, string>
+  }
+
+  const notes: string[] = []
+  const hiddenNote = raw.hiddenRegions
+    .map(
+      (region) =>
+        `[visible region not included: the page hides it from the accessibility tree (${region.controls} controls). Read it with getCleanHTML({ locator: page.locator('${region.selector}') })]`,
+    )
+    .join('\n')
+  if (hiddenNote) notes.push(hiddenNote)
+  if (raw.draggables.count) {
+    const texts = raw.draggables.texts.filter(Boolean)
+    notes.push(
+      `[${raw.draggables.count} draggable element${raw.draggables.count > 1 ? 's' : ''} without a role ${raw.draggables.count > 1 ? 'are' : 'is'} not in this snapshot${texts.length ? ` (${texts.map((text) => JSON.stringify(text)).join(', ')}${raw.draggables.count > texts.length ? ', …' : ''})` : ''}: page.locator('[draggable="true"]') finds them; drag with locator.dragTo(target), and if that changes nothing, with page.mouse.down() and mouse.move(x, y, { steps: 10 }) to the target, then mouse.up().]`,
+    )
+  }
+  if (raw.clickables.count >= 3) {
+    notes.push(
+      `[${raw.clickables.count} clickable items without a role are not in this snapshot: ${raw.clickables.out.join(', ')}${raw.clickables.count > raw.clickables.out.length ? ', …' : ''}. Click one with page.getByText('…', { exact: true }).]`,
+    )
+  }
+  if (raw.loadMore) {
+    notes.push(
+      `[the page ends with "${raw.loadMore.slice(0, 30)}": it loads more as the window scrolls. Scroll with await page.mouse.wheel(0, 3000), wait a moment, and look again for what is not here yet.]`,
+    )
+  }
+  const scrollNote = formatScrollingLists(raw.scrollingLists)
+  if (scrollNote) notes.push(scrollNote)
+  if (raw.cssBars.length) {
+    notes.push(`[bars drawn with CSS, not in the accessibility tree: ${raw.cssBars.join(', ')}. The after-actions line reports when one changes.]`)
+  }
+  return { notes, inlineStyles: raw.inlineStyles }
 }
 
 /**
@@ -3865,37 +4054,44 @@ export class PlaywrightExecutor {
           // view, and agents took a second one.
           await this.settlePage(resolvedPage, SNAPSHOT_AFTER_CLICK_MS)
         }
-        const frameNotes =
+        const shouldCacheSnapshot = !frame
+        const wantInlineStyles = shouldCacheSnapshot && !search && !locator
+        // Start page DOM probes in parallel with getAriaSnapshot instead of blocking capture() on them.
+        const pageProbePromise: Promise<{ frameNotes: string; inlineStyles?: Record<string, string> }> =
           !frame && mode !== undefined
-            ? (
-                await Promise.all(
-                  locator
-                    ? [describeScrollingLists(locator).catch(() => '')]
-                    : [
-                        describeChildFrames(resolvedPage).catch(() => ''),
-                        describeHiddenRegions(resolvedPage).catch(() => ''),
-                        describeDraggables(resolvedPage).catch(() => ''),
-                        describeClickables(resolvedPage).catch(() => ''),
-                        describeLoadMore(resolvedPage).catch(() => ''),
-                        describeScrollingLists(resolvedPage).catch(() => ''),
-                        describeCssBars(resolvedPage).catch(() => ''),
-                      ],
-                )
-              )
-                .filter(Boolean)
-                .join('\n')
-                .split('\n')
-                // The whole note once per list and document; later snapshots get its first sentence only.
-                .map((note) =>
-                  !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note)
-                    ? note
-                    : note.replace(/ More rows load[\s\S]*\]$/, (tail) => {
-                        const rowKey = /Track rows by their (\S+) attribute/.exec(tail)?.[1]
-                        return `${rowKey ? ` Rows carry ${rowKey}.` : ''} Its scrollRegion, openEachRow and collectRows calls are in this page's first [scrolls] note.]`
-                      }),
-                )
-                .join('\n')
-            : ''
+            ? (locator
+                ? describeScrollingLists(locator)
+                    .catch(() => '')
+                    .then((note) => ({ notes: note ? [note] : [], inlineStyles: undefined as Record<string, string> | undefined }))
+                : Promise.all([
+                    describeChildFrames(resolvedPage).catch(() => ''),
+                    probeSnapshotPage(resolvedPage, wantInlineStyles).catch(() => ({
+                      notes: [] as string[],
+                      inlineStyles: undefined as Record<string, string> | undefined,
+                    })),
+                  ]).then(([childFrames, probed]) => ({
+                    notes: [childFrames, ...probed.notes].filter(Boolean),
+                    inlineStyles: probed.inlineStyles,
+                  }))
+              ).then(({ notes, inlineStyles }) => ({
+                frameNotes: notes
+                  .join('\n')
+                  .split('\n')
+                  .filter(Boolean)
+                  // The whole note once per list and document; later snapshots get its first sentence only.
+                  .map((note) =>
+                    !note.startsWith('[scrolls') || this.firstSearchNote(resolvedPage, note)
+                      ? note
+                      : note.replace(/ More rows load[\s\S]*\]$/, (tail) => {
+                          const rowKey = /Track rows by their (\S+) attribute/.exec(tail)?.[1]
+                          return `${rowKey ? ` Rows carry ${rowKey}.` : ''} Its scrollRegion, openEachRow and collectRows calls are in this page's first [scrolls] note.]`
+                        }),
+                  )
+                  .join('\n'),
+                inlineStyles,
+              }))
+            : Promise.resolve({ frameNotes: '', inlineStyles: undefined })
+        let frameNotes = ''
         const withPageUrl = (body: string, { condense = false }: { condense?: boolean } = {}) => {
           // A frame's snapshot says which frame it read: agents could not tell with the page's address.
           const frameUrl = frame && typeof (frame as Frame).url === 'function' ? (frame as Frame).url() : undefined
@@ -3984,7 +4180,6 @@ export class PlaywrightExecutor {
         }
         this.lastRefToLocator.set(resolvedPage, refToLocator)
 
-        const shouldCacheSnapshot = !frame
         // Cache keyed by locator selector so full-page and locator-scoped snapshots
         // don't pollute each other's diff baselines
         const detail = mode ?? (interactiveOnly ? 'legacy-interactive' : 'legacy-full')
@@ -4021,11 +4216,14 @@ export class PlaywrightExecutor {
           }
         }
 
+        const probed = await pageProbePromise
+        frameNotes = probed.frameNotes
         const stylesBefore = this.snapshotStyles.get(resolvedPage)
         const stylesNow =
-          shouldCacheSnapshot && !search && !locator
+          probed.inlineStyles ??
+          (wantInlineStyles
             ? await evaluateIsolated({ target: resolvedPage, fn: readInlineStyles }).catch(() => undefined)
-            : undefined
+            : undefined)
         if (stylesNow) this.snapshotStyles.set(resolvedPage, stylesNow)
 
         // Diff defaults off when search is provided, but agent can explicitly enable both
