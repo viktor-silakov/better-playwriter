@@ -222,27 +222,20 @@ to `get-stream@9+` unless the vendored unzip code is rewritten or replaced.
 
 `Network.clearBrowserCookies` clears ALL cookies for every domain in the Chrome profile, not just the current page. It wiped Gmail, GitHub, and all authenticated sessions. The relay now blocks this command (and `Network.clearBrowserCache`). Use `Network.getCookies` + `Network.deleteCookies` to clear cookies per-domain instead.
 
-## Pre-existing local test failures (Jul 2026)
+## Local test suite notes (Dec 2026)
 
-`cli-help.test.ts > unknown command` fails on main: goke no longer prints
-`playwriter --help` to stderr. `extension-connection.test.ts > reconnect after
-disconnecting everything` also fails on clean HEAD (verified via worktree).
-`relay-core.test.ts > shadcn-ui snapshot` used to always fail its interactive
-waitFor: the `text=shadcn/ui` locator is gone from the site, so the snapshot
-recorded the timeout error and `toContain('shadcn')` only passed on the error
-call log. Fixed by waiting on the hero `Get Started` link, then `waitForLoadState
-('networkidle')` so the Next.js SPA stops navigating before both snapshots, and
-widening that one exec call to 40s. Passes 3/3 in isolation; other external-site
-tests can still flake under full-suite load.
-`relay-core.test.ts > download events for
-Browser and Page domains` fails on clean HEAD too (verified via worktree, Apr
-2026): hasBrowserDownloadWillBegin/Progress come back false. `relay-session.test.ts
-> list scripts with Debugger class` flakes intermittently (passes on retry).
-Neither is a regression signal for unrelated changes. `pnpm test` no longer
-passes `-u` (Nov 2026): a test failing under load rewrote its inline snapshot
-in the working copy and a later `git add` could commit it (seen with the
-recorder and tab-group tests). Update expectations with `pnpm test:update -t
-"<name>"` for the test you changed and review the test-file diff.
+Previously failing tests (`cli-help.test.ts > unknown command`,
+`extension-connection.test.ts > reconnect after disconnecting everything`, and
+`relay-core.test.ts > download events for Browser and Page domains`) now pass
+locally when run against a matching `PLAYWRITER_TEST_BROWSER`.
+
+External-site tests such as `relay-core.test.ts > shadcn-ui snapshot` can still
+flake under full-suite load, and `relay-session.test.ts > list scripts with
+Debugger class` can flake intermittently (passes on retry). `pnpm test` no
+longer passes `-u` (Nov 2026): a test failing under load rewrote its inline
+snapshot in the working copy and a later `git add` could commit it (seen with
+the recorder and tab-group tests). Update expectations with `pnpm test:update
+-t "<name>"` for the test you changed and review the test-file diff.
 
 ## Toolbar plus menus (Oct 2026)
 
