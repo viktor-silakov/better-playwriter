@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { dataPath, getRelayPort, readEnv } from './runtime-config.js'
+import { parseRelayHost } from './utils.js'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const MIN_TOKEN_LENGTH = 32
@@ -22,17 +23,18 @@ export function isLoopbackTargetHost(
   port: number = getRelayPort(),
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  const effectiveHost = host || readEnv('HOST', env)
+  const effectiveHost = (host || readEnv('HOST', env))?.trim()
   if (!effectiveHost) return true
-  if (effectiveHost.startsWith('http://') || effectiveHost.startsWith('https://')) {
-    try {
-      const url = new URL(effectiveHost)
-      return LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) && (url.port === '' || Number(url.port) === port)
-    } catch {
-      return false
-    }
+  try {
+    const baseUrl =
+      effectiveHost.startsWith('http://') || effectiveHost.startsWith('https://')
+        ? effectiveHost
+        : parseRelayHost(effectiveHost, port).httpBaseUrl
+    const url = new URL(baseUrl)
+    return LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) && (url.port === '' || Number(url.port) === port)
+  } catch {
+    return false
   }
-  return LOOPBACK_HOSTS.has(effectiveHost.toLowerCase())
 }
 
 export function isLocalAuthEnabled(env: NodeJS.ProcessEnv = process.env): boolean {

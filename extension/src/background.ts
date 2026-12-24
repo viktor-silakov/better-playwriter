@@ -87,6 +87,8 @@ import {
   addUserApprovedExtensionPageTab,
   announceConnectedTabs,
   attachTab,
+  canBroadcastEventToRemote,
+  canRemoteControlAccessTab,
   configureDebuggerSession,
   connectTab,
   createAttachedTab,
@@ -163,6 +165,8 @@ configureRemoteControlManager({
   attachTab,
   detachTab,
   announceConnectedTabs,
+  canRemoteControlAccessTab,
+  canBroadcastEventToRemote,
   dispatchRelayMessage,
   refreshAutomaticTabs,
 })

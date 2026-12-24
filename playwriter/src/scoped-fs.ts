@@ -17,12 +17,14 @@ export class ScopedFS {
   private allowedDirs: string[]
   private allowedRealDirs: string[]
   private baseDir: string
+  private caseInsensitive: boolean
 
-  constructor(allowedDirs?: string[], baseDir?: string) {
+  constructor(allowedDirs?: string[], baseDir?: string, options?: { caseInsensitive?: boolean }) {
     this.baseDir = path.resolve(baseDir || process.cwd())
+    this.caseInsensitive = options?.caseInsensitive ?? process.platform === 'win32'
 
-    // Default allowed directories: session cwd, /tmp, os.tmpdir()
-    const defaultDirs = [this.baseDir, '/tmp', os.tmpdir()]
+    // Default allowed directories: session cwd, /tmp (POSIX only), os.tmpdir()
+    const defaultDirs = process.platform === 'win32' ? [this.baseDir, os.tmpdir()] : [this.baseDir, '/tmp', os.tmpdir()]
 
     // Use provided dirs or defaults, resolve all to absolute paths
     const dirs = allowedDirs ?? defaultDirs
@@ -40,14 +42,25 @@ export class ScopedFS {
     ]
   }
 
+  private normalizeForCompare(p: string): string {
+    if (!this.caseInsensitive) return p
+    const slashed = p.replace(/[\\/]+/g, '/')
+    const trimmed = slashed.length > 1 && !/^[a-zA-Z]:\/$/.test(slashed) ? slashed.replace(/\/+$/, '') : slashed
+    return trimmed.toLowerCase()
+  }
+
   /**
    * Check if a resolved path is within any of the allowed directories.
    */
   private isPathAllowed(resolved: string): boolean {
-    return (
-      this.allowedDirs.some((dir) => resolved === dir || resolved.startsWith(dir + path.sep)) ||
-      this.allowedRealDirs.some((dir) => resolved === dir || resolved.startsWith(dir + path.sep))
-    )
+    const sep = this.caseInsensitive ? '/' : path.sep
+    const normResolved = this.normalizeForCompare(resolved)
+    const matches = (dir: string) => {
+      const normDir = this.normalizeForCompare(dir)
+      const prefix = normDir.endsWith(sep) ? normDir : normDir + sep
+      return normResolved === normDir || normResolved.startsWith(prefix)
+    }
+    return this.allowedDirs.some(matches) || this.allowedRealDirs.some(matches)
   }
 
   /**
@@ -463,6 +476,10 @@ export class ScopedFS {
  * Create a scoped fs instance with allowed directories.
  * Defaults to the captured base directory, /tmp, and os.tmpdir() if no directories specified.
  */
-export function createScopedFS(allowedDirs?: string[], baseDir?: string): ScopedFS {
-  return new ScopedFS(allowedDirs, baseDir)
+export function createScopedFS(
+  allowedDirs?: string[],
+  baseDir?: string,
+  options?: { caseInsensitive?: boolean },
+): ScopedFS {
+  return new ScopedFS(allowedDirs, baseDir, options)
 }

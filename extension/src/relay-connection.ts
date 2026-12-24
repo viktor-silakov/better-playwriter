@@ -52,7 +52,11 @@ export type RelayConnectionDeps = {
     skipAttachedEvent?: boolean
   }) => Promise<AttachTabResult & { tabId: number }>
   handleCommand: (msg: ExtensionCommandMessage, opts: { remoteRuntime?: RemoteTunnelRuntime }) => Promise<any>
-  announceConnectedTabs: (args: { send(message: any): void; firstTabId?: number }) => Promise<void>
+  announceConnectedTabs: (args: {
+    send(message: any): void
+    firstTabId?: number
+    filterTab?: (tabId: number, tab: TabInfo) => boolean
+  }) => Promise<void>
   detachDebuggerForReconnect: (tabId: number) => Promise<void>
   awaitPendingDebuggerDetach: (tabId: number) => Promise<void> | undefined
   hasInFlightTabAttach: (tabId: number) => boolean

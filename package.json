@@ -9,7 +9,7 @@
     "watch": "pnpm -r watch",
     "format": "prettier --write .",
     "cli": "pnpm --filter better-playwriter cli",
-    "build": "pnpm --filter better-playwriter --filter mcp-extension build",
+    "build": "pnpm --filter better-playwriter build && pnpm --filter mcp-extension build",
     "reload": "pnpm --filter better-playwriter build && tsx playwriter/src/cli.ts serve restart && pnpm --filter mcp-extension reload",
     "release:check-cli-version": "tsx scripts/check-extension-cli-version.ts",
     "release": "node scripts/package-extension.mjs",

@@ -7,7 +7,11 @@ import {
   type ExtensionCommandMessage,
 } from 'better-playwriter/src/protocol'
 import { matchesAutoAttachMask } from 'better-playwriter/src/auto-attach-rules'
-import { getRemoteCdpCommandRejection } from 'better-playwriter/src/remote-control'
+import {
+  getRemoteCdpCommandRejection,
+  isRemoteTabGroupKey,
+  isTabVisibleToRemoteControl,
+} from 'better-playwriter/src/remote-control'
 import {
   canReattach,
   recordInitScript,
@@ -112,6 +116,86 @@ export function isUserApprovedExtensionPageTab(tabId: number): boolean {
 
 export function addUserApprovedExtensionPageTab(tabId: number): void {
   userApprovedExtensionPageTabs.add(tabId)
+}
+
+/**
+ * Checks whether a tab is visible to Remote Control peers. Local CLI/MCP session-owned tabs,
+ * locally assigned tabs, and user-approved extension pages remain strictly local.
+ */
+export function canRemoteControlAccessTab({
+  tabId,
+  tab,
+  runtime = deps.getRemoteTunnel(),
+}: {
+  tabId: number
+  tab?: TabInfo
+  runtime?: RemoteTunnelRuntime | null
+}): boolean {
+  return isTabVisibleToRemoteControl({
+    tabId,
+    groupKey: tab?.groupKey,
+    anchorTabId: runtime?.anchorTabId,
+    remoteTabIds: runtime?.remoteTabIds,
+    isExtensionPage: isUserApprovedExtensionPageTab(tabId),
+    isAssignedToLocalSession: Boolean(tab?.targetId && tabAssignments.has(tab.targetId)),
+  })
+}
+
+function resolveTabForRemoteEvent(
+  eventSessionId?: string,
+  eventTargetId?: string,
+): { tabId: number; tab: TabInfo } | undefined {
+  if (eventSessionId) {
+    const found = getTabBySessionId(eventSessionId)
+    if (found) {
+      return found
+    }
+    const child = childSessions.get(eventSessionId)
+    if (child) {
+      const tab = store.getState().tabs.get(child.tabId)
+      if (tab) {
+        return { tabId: child.tabId, tab }
+      }
+    }
+  }
+  if (eventTargetId) {
+    return getTabByTargetId(eventTargetId)
+  }
+  return undefined
+}
+
+/**
+ * Determines whether a relay-bound message is a CDP event for a tab that Remote Control may access.
+ * Fails closed when an event references an unknown or already-removed session/target id.
+ */
+export function canBroadcastEventToRemote(message: any): boolean {
+  if (message?.method !== 'forwardCDPEvent') {
+    return false
+  }
+  const eventSessionId =
+    typeof message.params?.sessionId === 'string'
+      ? message.params.sessionId
+      : typeof message.params?.params?.sessionId === 'string'
+        ? message.params.params.sessionId
+        : undefined
+  const eventTargetId =
+    typeof message.params?.params?.targetInfo?.targetId === 'string'
+      ? message.params.params.targetInfo.targetId
+      : typeof message.params?.params?.targetId === 'string'
+        ? message.params.params.targetId
+        : undefined
+
+  const owner = resolveTabForRemoteEvent(eventSessionId, eventTargetId)
+  if (owner) {
+    return canRemoteControlAccessTab({ tabId: owner.tabId, tab: owner.tab, runtime: deps.getRemoteTunnel() })
+  }
+  if (message.params?.ownerKey && !isRemoteTabGroupKey(message.params.ownerKey)) {
+    return false
+  }
+  if (eventSessionId || eventTargetId) {
+    return false
+  }
+  return true
 }
 
 export function getCallStack(): string {
@@ -340,8 +424,13 @@ export async function handleCommand(
   const resolved = getTabForCommand(msg)
   let targetTabId = resolved?.tabId
   let targetTab = resolved?.tab
-  if (remoteRuntime && targetTabId !== undefined && userApprovedExtensionPageTabs.has(targetTabId)) {
-    throw new Error('Remote control cannot use Better Playwriter extension pages.')
+  if (remoteRuntime && targetTabId !== undefined) {
+    if (userApprovedExtensionPageTabs.has(targetTabId)) {
+      throw new Error('Remote control cannot use Better Playwriter extension pages.')
+    }
+    if (!canRemoteControlAccessTab({ tabId: targetTabId, tab: targetTab, runtime: remoteRuntime })) {
+      throw new Error('Tab belongs to a local Better Playwriter session and is not shared over Remote control.')
+    }
   }
   // Hold commands while reattachTab restores the session (same sessionId), Chrome would reject them.
   if (targetTabId) {
@@ -358,9 +447,18 @@ export async function handleCommand(
       return {}
     }
 
-    autoAttachParams = params
+    if (remoteRuntime) {
+      autoAttachParams ??= params
+    } else {
+      autoAttachParams = params
+    }
     const connectedTabIds = Array.from(store.getState().tabs.entries())
-      .filter(([_, info]) => info.state === 'connected')
+      .filter(([tabId, info]) => {
+        if (info.state !== 'connected') {
+          return false
+        }
+        return !remoteRuntime || canRemoteControlAccessTab({ tabId, tab: info, runtime: remoteRuntime })
+      })
       .map(([tabId]) => tabId)
 
     await Promise.all(
@@ -537,22 +635,8 @@ export function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method:
     childSessions.set(params.sessionId, { tabId: source.tabId!, targetId })
   }
 
-  if (method === 'Target.detachedFromTarget' && params?.sessionId) {
-    const mainTab = getTabBySessionId(params.sessionId)
-    if (mainTab) {
-      logger.debug('Main tab detached via CDP event:', mainTab.tabId, 'sessionId:', params.sessionId)
-      store.setState((state) => {
-        const newTabs = new Map(state.tabs)
-        newTabs.delete(mainTab.tabId)
-        return { tabs: newTabs }
-      })
-      emitChildDetachesForTab(mainTab.tabId)
-    } else {
-      logger.debug('Child target detached:', params.sessionId)
-      childSessions.delete(params.sessionId)
-    }
-  }
-
+  // Broadcast while store and childSessions still contain the target so
+  // remote event filtering can resolve the owning tab and its groupKey.
   deps.sendMessage({
     method: 'forwardCDPEvent',
     params: {
@@ -561,6 +645,22 @@ export function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method:
       params,
     },
   })
+
+  if (method === 'Target.detachedFromTarget' && params?.sessionId) {
+    const mainTab = getTabBySessionId(params.sessionId)
+    if (mainTab) {
+      logger.debug('Main tab detached via CDP event:', mainTab.tabId, 'sessionId:', params.sessionId)
+      emitChildDetachesForTab(mainTab.tabId)
+      store.setState((state) => {
+        const newTabs = new Map(state.tabs)
+        newTabs.delete(mainTab.tabId)
+        return { tabs: newTabs }
+      })
+    } else {
+      logger.debug('Child target detached:', params.sessionId)
+      childSessions.delete(params.sessionId)
+    }
+  }
 }
 
 export function onDebuggerDetach(
@@ -1024,6 +1124,10 @@ export function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
     })
   }
 
+  // Emit child detaches before removing tabId from state.tabs so remote
+  // event filtering can still resolve the parent tab via child.tabId.
+  emitChildDetachesForTab(tabId)
+
   store.setState((state) => {
     const newTabs = new Map(state.tabs)
     newTabs.delete(tabId)
@@ -1031,8 +1135,6 @@ export function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
   })
 
   deps.trackPendingGroupRemoval(tabId)
-
-  emitChildDetachesForTab(tabId)
 
   if (shouldDetachDebugger) {
     void detachDebuggerForReconnect(tabId)
@@ -1186,15 +1288,20 @@ export async function disconnectTab(tabId: number): Promise<void> {
 export async function announceConnectedTabs({
   send,
   firstTabId,
+  filterTab,
 }: {
   send(message: any): void
   firstTabId?: number
+  filterTab?: (tabId: number, tab: TabInfo) => boolean
 }): Promise<void> {
   const tabs = Array.from(store.getState().tabs.entries()).sort(([a], [b]) => {
     return Number(b === firstTabId) - Number(a === firstTabId)
   })
   for (const [tabId, tab] of tabs) {
     if (tab.state !== 'connected' || !tab.sessionId) {
+      continue
+    }
+    if (filterTab && !filterTab(tabId, tab)) {
       continue
     }
     try {

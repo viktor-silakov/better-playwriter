@@ -376,6 +376,38 @@ export function namespaceRemoteTabGroupKey(key: string | undefined): string | un
   return key ? `remote:${key}` : undefined
 }
 
+export function isRemoteTabGroupKey(key: string | undefined): boolean {
+  return typeof key === 'string' && key.startsWith('remote:')
+}
+
+/**
+ * Determines whether a tab is visible to Remote Control peers.
+ * Local CLI/MCP session-owned tabs, locally assigned tabs, and extension pages
+ * stay hidden from Remote Control tunnels.
+ */
+export function isTabVisibleToRemoteControl(options: {
+  tabId: number
+  groupKey?: string
+  anchorTabId?: number
+  remoteTabIds?: ReadonlySet<number>
+  isExtensionPage: boolean
+  isAssignedToLocalSession: boolean
+}): boolean {
+  if (options.isExtensionPage) {
+    return false
+  }
+  if (options.isAssignedToLocalSession) {
+    return false
+  }
+  if (options.tabId === options.anchorTabId || options.remoteTabIds?.has(options.tabId)) {
+    return true
+  }
+  if (options.groupKey && !isRemoteTabGroupKey(options.groupKey)) {
+    return false
+  }
+  return true
+}
+
 /** No upstream connected. Node `ws` still fires `open` (HTTP 101) first. */
 export const TRAFORO_TUNNEL_OFFLINE_CLOSE_CODE = 4008
 

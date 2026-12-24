@@ -53,7 +53,17 @@ export type RemoteControlManagerDeps = {
   setTabConnecting: (tabId: number) => void
   attachTab: (tabId: number) => Promise<unknown>
   detachTab: (tabId: number, shouldDetachDebugger: boolean) => void
-  announceConnectedTabs: (args: { send(message: any): void; firstTabId?: number }) => Promise<void>
+  announceConnectedTabs: (args: {
+    send(message: any): void
+    firstTabId?: number
+    filterTab?: (tabId: number, tab: TabInfo) => boolean
+  }) => Promise<void>
+  canRemoteControlAccessTab: (args: {
+    tabId: number
+    tab?: TabInfo
+    runtime?: RemoteTunnelRuntime | null
+  }) => boolean
+  canBroadcastEventToRemote: (message: any) => boolean
   dispatchRelayMessage: (message: any, sink: RelayMessageSink) => Promise<void>
   refreshAutomaticTabs: () => Promise<void>
 }
@@ -66,6 +76,8 @@ let deps: RemoteControlManagerDeps = {
   attachTab: async () => undefined,
   detachTab: () => {},
   announceConnectedTabs: async () => {},
+  canRemoteControlAccessTab: () => false,
+  canBroadcastEventToRemote: () => false,
   dispatchRelayMessage: async () => {},
   refreshAutomaticTabs: async () => {},
 }
@@ -173,7 +185,10 @@ export function forgetRemoteTab(tabId: number): void {
 // they go through the sink of the connection that issued the command. Logs and
 // recording data stay local only.
 export function broadcastEventToRemoteRelays(message: any): void {
-  if (message?.method !== 'forwardCDPEvent') {
+  if (message?.method !== 'forwardCDPEvent' || remoteRelayConnections.size === 0) {
+    return
+  }
+  if (!deps.canBroadcastEventToRemote(message)) {
     return
   }
   for (const conn of remoteRelayConnections.values()) {
@@ -183,7 +198,10 @@ export function broadcastEventToRemoteRelays(message: any): void {
 
 // Introduce the extension without exposing local profile identity, then announce
 // every attached tab (anchor first) to the freshly connected tunneled relay.
-export async function sendRemoteHelloAndTargets(conn: { send(message: any): void }): Promise<void> {
+export async function sendRemoteHelloAndTargets(
+  conn: { send(message: any): void },
+  runtime: RemoteTunnelRuntime | null = remoteTunnel,
+): Promise<void> {
   const browser = await detectBrowserName().catch(() => {
     return undefined
   })
@@ -193,7 +211,11 @@ export async function sendRemoteHelloAndTargets(conn: { send(message: any): void
       version: typeof __PLAYWRITER_VERSION__ !== 'undefined' ? __PLAYWRITER_VERSION__ : undefined,
     }),
   )
-  await deps.announceConnectedTabs({ send: conn.send, firstTabId: remoteTunnel?.anchorTabId })
+  await deps.announceConnectedTabs({
+    send: conn.send,
+    firstTabId: runtime?.anchorTabId,
+    filterTab: (tabId, tab) => deps.canRemoteControlAccessTab({ tabId, tab, runtime }),
+  })
 }
 
 export async function startRemoteControl(
@@ -241,7 +263,7 @@ export async function startRemoteControl(
         },
       }
       remoteRelayConnections.set(connKey, conn)
-      void sendRemoteHelloAndTargets(conn)
+      void sendRemoteHelloAndTargets(conn, runtime)
       return {
         onMessage: (data) => {
           let parsed: any

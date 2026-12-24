@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import pc from 'picocolors'
 import dedent from 'string-dedent'
 import { getListeningPidsForPort, killPid } from './kill-port.js'
-import { VERSION, STORE_EXTENSION_ID, getCdpUrl, sleep, LOG_FILE_PATH } from './utils.js'
+import { VERSION, STORE_EXTENSION_ID, getCdpUrl, parseRelayHost, sleep, LOG_FILE_PATH } from './utils.js'
 import { isRemoteExtensionKey } from './relay-state.js'
 import { getChromium, type Browser } from './playwright-import.js'
 import { readLocalProfileNames } from './profile-labels.js'
@@ -118,11 +118,7 @@ export async function getExtensionStatus(
   const opts = typeof portOrOptions === 'number' ? { port: portOrOptions } : portOrOptions
   const port = opts.port ?? RELAY_PORT
   const host = opts.host
-  const baseUrl = host
-    ? host.startsWith('http://') || host.startsWith('https://')
-      ? host.replace(/\/+$/, '')
-      : `http://${host}:${port}`
-    : `http://127.0.0.1:${port}`
+  const baseUrl = host ? parseRelayHost(host, port).httpBaseUrl : `http://127.0.0.1:${port}`
   const headers: Record<string, string> = {}
   const effectiveToken = resolveClientRelayToken({ token: opts.token, host, port })
   if (effectiveToken) {
@@ -465,11 +461,15 @@ async function ensureRelayServerImpl(options: EnsureRelayServerOptions = {}): Pr
     ? path.resolve(__dirname, './start-relay-server.ts')
     : path.resolve(__dirname, './start-relay-server.js')
 
-  const serverProcess = spawn(isRunningFromSource ? 'tsx' : process.execPath, [scriptPath], {
-    detached: true,
-    stdio: 'ignore',
-    env: { ...process.env, ...additionalEnv },
-  })
+  const serverProcess = spawn(
+    process.execPath,
+    isRunningFromSource ? ['--import', 'tsx', scriptPath] : [scriptPath],
+    {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...additionalEnv },
+    },
+  )
 
   serverProcess.unref()
 

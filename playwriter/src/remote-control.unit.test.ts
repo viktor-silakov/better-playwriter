@@ -13,6 +13,8 @@ import {
   getRemoteCdpCommandRejection,
   getRemoteDialRetryMs,
   getRemoteExtensionMethodRejection,
+  isRemoteTabGroupKey,
+  isTabVisibleToRemoteControl,
   parseRemoteControlUrl,
   REMOTE_EXTENSION_NOT_CONNECTED_ERROR,
   shouldDropRemoteTunnelFrame,
@@ -296,5 +298,129 @@ describe('remote-control', () => {
         },
       }
     `)
+  })
+
+  test('identifies remote-namespaced tab group keys', () => {
+    expect(isRemoteTabGroupKey('remote:1')).toBe(true)
+    expect(isRemoteTabGroupKey('remote:uuid:2')).toBe(true)
+    expect(isRemoteTabGroupKey('uuid:1')).toBe(false)
+    expect(isRemoteTabGroupKey(undefined)).toBe(false)
+    expect(isRemoteTabGroupKey('')).toBe(false)
+  })
+
+  test('isolates local session-owned and assigned tabs from remote control', () => {
+    const remoteTabIds = new Set([20])
+
+    // Manually toggled shared tabs (no groupKey) are visible
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 1,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(true)
+
+    // Anchor tab is visible unless extension page or locally assigned
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 10,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(true)
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 10,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: true,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(false)
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 10,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: true,
+      }),
+    ).toBe(false)
+
+    // Remote-created tabs (via remote: groupKey or remoteTabIds) are visible
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 2,
+        groupKey: 'remote:uuid:1',
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(true)
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 20,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(true)
+
+    // Local CLI/MCP session-owned tabs are hidden
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 3,
+        groupKey: 'uuid:1',
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(false)
+
+    // Locally assigned tabs are hidden
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 4,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: true,
+      }),
+    ).toBe(false)
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 20,
+        groupKey: 'remote:uuid:1',
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: false,
+        isAssignedToLocalSession: true,
+      }),
+    ).toBe(false)
+
+    // User-approved extension pages are hidden
+    expect(
+      isTabVisibleToRemoteControl({
+        tabId: 5,
+        groupKey: undefined,
+        anchorTabId: 10,
+        remoteTabIds,
+        isExtensionPage: true,
+        isAssignedToLocalSession: false,
+      }),
+    ).toBe(false)
   })
 })

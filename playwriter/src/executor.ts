@@ -701,7 +701,11 @@ export class PlaywrightExecutor {
     this.patchright = options.patchright ?? false
     // ScopedFS expects an array of allowed directories. If cwd is provided, use it; otherwise use defaults.
     this.scopedFs = new ScopedFS(
-      this.sessionCwd ? [this.sessionCwd, '/tmp', os.tmpdir()] : undefined,
+      this.sessionCwd
+        ? process.platform === 'win32'
+          ? [this.sessionCwd, os.tmpdir()]
+          : [this.sessionCwd, '/tmp', os.tmpdir()]
+        : undefined,
       this.sessionCwd || undefined,
     )
     this.sandboxedRequire = this.createSandboxedRequire(require)

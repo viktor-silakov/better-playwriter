@@ -14,16 +14,27 @@ import type { TabGroupColor } from './protocol.js'
  *   "https://my-machine-tunnel.traforo.dev" → https://my-machine-tunnel.traforo.dev, wss://my-machine-tunnel.traforo.dev
  */
 export function parseRelayHost(host: string, port: number = getRelayPort()): { httpBaseUrl: string; wsBaseUrl: string } {
-  if (host.startsWith('https://') || host.startsWith('http://')) {
-    const url = new URL(host)
+  const trimmed = host.trim()
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    const url = new URL(trimmed)
     const httpBaseUrl = url.origin
     const wsProtocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     const wsBaseUrl = `${wsProtocol}//${url.host}`
     return { httpBaseUrl, wsBaseUrl }
   }
+  let authority: string
+  if (trimmed.startsWith('[')) {
+    authority = /^\[[^\]]+\]:\d+$/.test(trimmed) ? trimmed : `${trimmed}:${port}`
+  } else if ((trimmed.match(/:/g)?.length ?? 0) >= 2) {
+    authority = `[${trimmed}]:${port}`
+  } else if (/^[^:]+:\d+$/.test(trimmed)) {
+    authority = trimmed
+  } else {
+    authority = `${trimmed}:${port}`
+  }
   return {
-    httpBaseUrl: `http://${host}:${port}`,
-    wsBaseUrl: `ws://${host}:${port}`,
+    httpBaseUrl: `http://${authority}`,
+    wsBaseUrl: `ws://${authority}`,
   }
 }
 
