@@ -2,7 +2,6 @@ import {
   diagnosticFailure, observeToolMethods, toolHelpers, toolTiming,
   type ExecuteTerminalStage, type BrowserAction,
 } from './local-diagnostics.js'
-import { readEnv, getRelayPort } from './runtime-config.js'
 /**
  * PlaywrightExecutor - Manages browser connection and code execution per session.
  * Used by both MCP and CLI to execute Playwright code with persistent state.
@@ -19,11 +18,9 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createSmartDiff } from './diff-utils.js'
-import { getCdpUrl, parseRelayHost, sleep } from './utils.js'
+import { sleep } from './utils.js'
 import type { TabGroupColor } from './protocol.js'
-import { isRemoteExtensionKey } from './relay-state.js'
-import { REMOTE_EXTENSION_NOT_CONNECTED_ERROR } from './remote-control.js'
-import { EXTENSION_NOT_CONNECTED_ERROR, getExtensionOutdatedWarning } from './relay-client.js'
+import { getExtensionOutdatedWarning } from './relay-client.js'
 import { waitForPageLoad, WaitForPageLoadOptions, WaitForPageLoadResult } from './wait-for-page-load.js'
 import { getLatestRequests, getNetworkActivity, observeRequests, type RecentRequestsOptions } from './network-requests.js'
 import { ICDPSession, getCDPSessionForPage } from './cdp-session.js'
@@ -136,6 +133,12 @@ import {
   probeSnapshotPage,
 } from './executor/dom-probes.js'
 import { createListHelpers } from './executor/list-helpers.js'
+import {
+  closeSharedHeadlessBrowser,
+  connectToBrowser,
+  releaseHeadlessContext,
+} from './executor/browser-connection.js'
+import { BaseExecutorManager } from './executor/manager.js'
 
 export {
   CodeExecutionTimeoutError,
@@ -775,17 +778,6 @@ export class PlaywrightExecutor {
     sandboxedRequire.main = originalRequire.main
 
     return sandboxedRequire
-  }
-
-  private async setDeviceScaleFactorForMacOS(context: BrowserContext): Promise<void> {
-    if (os.platform() !== 'darwin') {
-      return
-    }
-    const options = (context as any)._options
-    if (!options || options.deviceScaleFactor === 2) {
-      return
-    }
-    options.deviceScaleFactor = 2
   }
 
   private clearExecutionState() {
@@ -1623,251 +1615,20 @@ export class PlaywrightExecutor {
       })
   }
 
-  private async checkExtensionStatus(): Promise<{
-    connected: boolean
-    activeTargets: number
-    playwriterVersion: string | null
-  }> {
-    const { host = '127.0.0.1', port = getRelayPort(), extensionId, token } = this.cdpConfig
-    const { httpBaseUrl } = parseRelayHost(host, port)
-    const notConnected = { connected: false, activeTargets: 0, playwriterVersion: null }
-    const headers: Record<string, string> = {}
-    const effectiveToken = token || readEnv('TOKEN')
-    if (effectiveToken) {
-      headers['Authorization'] = `Bearer ${effectiveToken}`
-    }
-    try {
-      if (extensionId) {
-        const response = await fetch(`${httpBaseUrl}/extensions/status`, {
-          signal: AbortSignal.timeout(2000),
-          headers,
-        })
-        if (!response.ok) {
-          const fallback = await fetch(`${httpBaseUrl}/extension/status`, {
-            signal: AbortSignal.timeout(2000),
-            headers,
-          })
-          if (!fallback.ok) {
-            return notConnected
-          }
-          return (await fallback.json()) as {
-            connected: boolean
-            activeTargets: number
-            playwriterVersion: string | null
-          }
-        }
-        const data = (await response.json()) as {
-          extensions: Array<{
-            extensionId: string
-            stableKey?: string
-            activeTargets: number
-            playwriterVersion?: string | null
-          }>
-        }
-        const extension = data.extensions.find((item) => {
-          return item.extensionId === extensionId || item.stableKey === extensionId
-        })
-        if (!extension) {
-          return notConnected
-        }
-        return {
-          connected: true,
-          activeTargets: extension.activeTargets,
-          playwriterVersion: extension?.playwriterVersion || null,
-        }
-      }
-
-      const response = await fetch(`${httpBaseUrl}/extension/status`, {
-        signal: AbortSignal.timeout(2000),
-        headers,
-      })
-      if (!response.ok) {
-        return notConnected
-      }
-      return (await response.json()) as { connected: boolean; activeTargets: number; playwriterVersion: string | null }
-    } catch {
-      return notConnected
-    }
-  }
-
-  /** Remote dials drop and retry; wait instead of showing the local-extension error. */
-  private async requireConnectedExtension(): Promise<{
-    connected: boolean
-    activeTargets: number
-    playwriterVersion: string | null
-  }> {
-    let status = await this.checkExtensionStatus()
-    const remote = isRemoteExtensionKey(this.cdpConfig.extensionId || '')
-    if (!status.connected && remote) {
-      const deadline = Date.now() + 8000
-      while (!status.connected && Date.now() < deadline) {
-        await sleep(200)
-        status = await this.checkExtensionStatus()
-      }
-    }
-    if (!status.connected) {
-      throw new Error(remote ? REMOTE_EXTENSION_NOT_CONNECTED_ERROR : EXTENSION_NOT_CONNECTED_ERROR)
-    }
-    return status
-  }
-
-  private isDirectCdpMode(): boolean {
-    return !!this.cdpConfig.directCdpUrl
-  }
-
   isHeadlessMode(): boolean {
     return !!this.cdpConfig.headless
   }
 
-  /**
-   * Connect to Chrome and set up the context. Shared by ensureConnection and reset.
-   * Never opens a tab: the sandbox has no default page, code creates or picks its own.
-   * In headless mode, launches Chrome via chromium.launch().
-   * In direct CDP mode, connects straight to Chrome's WebSocket.
-   * In extension mode, checks extension status then connects via relay.
-   */
-  private async connectToBrowser(): Promise<{ browser: Browser; context: BrowserContext }> {
-    // Headless mode: launch Chrome directly via Playwright (no extension, no relay CDP routing)
-    if (this.isHeadlessMode()) {
-      return this.connectHeadlessBrowser()
-    }
-
-    if (this.isDirectCdpMode()) {
-      // Direct CDP: connect straight to Chrome, no relay or extension needed
-      const chromium = await getChromium({ patchright: this.patchright })
-      const browser = await chromium.connectOverCDP(this.cdpConfig.directCdpUrl!)
-
-      browser.on('disconnected', () => {
-        this.logger.log('Browser disconnected, clearing connection state')
-        this.clearConnectionState()
-      })
-
-      const contexts = browser.contexts()
-      const context = contexts.length > 0 ? contexts[0] : await browser.newContext()
-
-      context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
-      context.setDefaultNavigationTimeout(10000)
-
-      context.on('page', (page) => {
-        this.setupPageListeners(page)
-      })
-
-      context.pages().forEach((p) => this.setupPageListeners(p))
-
-      await this.setDeviceScaleFactorForMacOS(context)
-
-      return { browser, context }
-    }
-
-    // Extension mode: check status first for better error messages
-    const extensionStatus = await this.requireConnectedExtension()
-    this.warnIfExtensionOutdated(extensionStatus.playwriterVersion)
-
-    const cdpUrl = getCdpUrl({ ...this.cdpConfig, patchright: this.patchright })
-    const chromium = await getChromium({ patchright: this.patchright })
-    const browser = await chromium.connectOverCDP(cdpUrl)
-
-    browser.on('disconnected', () => {
-      this.logger.log('Browser disconnected, clearing connection state')
-      this.clearConnectionState()
+  private connectToBrowser(): Promise<{ browser: Browser; context: BrowserContext }> {
+    return connectToBrowser({
+      owner: this,
+      cdpConfig: this.cdpConfig,
+      patchright: this.patchright,
+      logger: this.logger,
+      setupPageListeners: (page) => this.setupPageListeners(page),
+      onDisconnected: () => this.clearConnectionState(),
+      onExtensionVersion: (playwriterVersion) => this.warnIfExtensionOutdated(playwriterVersion),
     })
-
-    const contexts = browser.contexts()
-    const context = contexts.length > 0 ? contexts[0] : await browser.newContext()
-
-    // Action timeout (click, fill, hover, etc.) is longer to tolerate slower
-    // SPA/Turbo navigations and post-click settling on real sites.
-    // Navigation timeout (goto, reload) remains separate.
-    context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
-    context.setDefaultNavigationTimeout(10000)
-
-    context.on('page', (page) => {
-      this.setupPageListeners(page)
-    })
-
-    context.pages().forEach((p) => this.setupPageListeners(p))
-
-    await this.setDeviceScaleFactorForMacOS(context)
-
-    return { browser, context }
-  }
-
-  /**
-   * Launch a headless Chrome via chromium.launch(). No extension, no relay CDP routing.
-   * Reuses an existing shared browser if one was already launched for headless mode.
-   * Does NOT add per-session disconnect listeners to avoid accumulation on the shared
-   * browser; instead, ensureConnection checks browser.isConnected() on each call.
-   */
-  private async connectHeadlessBrowser(): Promise<{ browser: Browser; context: BrowserContext }> {
-    const browser = await PlaywrightExecutor.getOrLaunchHeadlessBrowser()
-
-    const context = await browser.newContext()
-    try {
-      context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
-      context.setDefaultNavigationTimeout(10000)
-
-      context.on('page', (page) => {
-        this.setupPageListeners(page)
-      })
-
-      await this.setDeviceScaleFactorForMacOS(context)
-
-      PlaywrightExecutor._headlessExecutors.add(this)
-      return { browser, context }
-    } catch (e) {
-      await context.close().catch(() => {})
-      throw e
-    }
-  }
-
-  private static _sharedHeadlessBrowser: Browser | null = null
-  private static _sharedHeadlessBrowserPromise: Promise<Browser> | null = null
-  private static _headlessExecutors = new Set<PlaywrightExecutor>()
-
-  private static async getOrLaunchHeadlessBrowser(): Promise<Browser> {
-    if (PlaywrightExecutor._sharedHeadlessBrowser?.isConnected()) {
-      return PlaywrightExecutor._sharedHeadlessBrowser
-    }
-
-    if (PlaywrightExecutor._sharedHeadlessBrowserPromise) {
-      return PlaywrightExecutor._sharedHeadlessBrowserPromise
-    }
-
-    const launchPromise = (async () => {
-      const chromium = await getChromium()
-      const { resolveBrowserExecutablePath } = await import('./browser-config.js')
-      const executablePath = resolveBrowserExecutablePath()
-
-      const browser = await chromium.launch({
-        headless: true,
-        // Playwright passes --no-sandbox unless chromiumSandbox is true.
-        // Agents browse untrusted pages, so keep the Chromium sandbox on,
-        // except as root on Linux (Docker), where Chromium cannot start sandboxed.
-        chromiumSandbox: !(process.platform === 'linux' && process.getuid?.() === 0),
-        executablePath,
-      })
-
-      browser.on('disconnected', () => {
-        if (PlaywrightExecutor._sharedHeadlessBrowser !== browser) {
-          return
-        }
-        PlaywrightExecutor._sharedHeadlessBrowser = null
-        PlaywrightExecutor._sharedHeadlessBrowserPromise = null
-        PlaywrightExecutor._headlessExecutors.clear()
-      })
-
-      PlaywrightExecutor._sharedHeadlessBrowser = browser
-      PlaywrightExecutor._sharedHeadlessBrowserPromise = null
-      return browser
-    })()
-
-    PlaywrightExecutor._sharedHeadlessBrowserPromise = launchPromise
-    try {
-      return await launchPromise
-    } catch (error) {
-      PlaywrightExecutor._sharedHeadlessBrowserPromise = null
-      throw error
-    }
   }
 
   async closeHeadlessContext(): Promise<void> {
@@ -1876,26 +1637,11 @@ export class PlaywrightExecutor {
     }
     const context = this.context
     this.clearConnectionState()
-
-    if (context) {
-      await context.close().catch((e) => {
-        this.logger.error('Error closing headless context:', e)
-      })
-    }
-
-    const wasTracked = PlaywrightExecutor._headlessExecutors.delete(this)
-    if (wasTracked && PlaywrightExecutor._headlessExecutors.size === 0) {
-      await PlaywrightExecutor.closeSharedHeadlessBrowser()
-    }
+    await releaseHeadlessContext({ owner: this, context, logger: this.logger })
   }
 
   static async closeSharedHeadlessBrowser(): Promise<void> {
-    const browser = PlaywrightExecutor._sharedHeadlessBrowser
-    if (browser) {
-      PlaywrightExecutor._sharedHeadlessBrowser = null
-      PlaywrightExecutor._sharedHeadlessBrowserPromise = null
-      await browser.close().catch(() => {})
-    }
+    await closeSharedHeadlessBrowser()
   }
 
   private async ensureConnection(): Promise<{ browser: Browser; context: BrowserContext }> {
@@ -3438,103 +3184,11 @@ export class PlaywrightExecutor {
 /**
  * Session manager for multiple executors, keyed by session ID.
  */
-export class ExecutorManager {
-  private executors = new Map<string, PlaywrightExecutor>()
-  private cdpConfig: CdpConfig | ((sessionId: string) => CdpConfig)
-  private logger: ExecutorLogger
-
+export class ExecutorManager extends BaseExecutorManager<PlaywrightExecutor> {
   constructor(options: { cdpConfig: CdpConfig | ((sessionId: string) => CdpConfig); logger?: ExecutorLogger }) {
-    this.cdpConfig = options.cdpConfig
-    this.logger = options.logger || { log: console.log, error: console.error }
-  }
-
-  getExecutor(options: {
-    sessionId: string
-    cwd?: string
-    sessionMetadata?: SessionMetadata
-    /** Override cdpConfig for this session (e.g. direct CDP connection) */
-    cdpConfig?: CdpConfig
-    /** Tab group title new tabs of this session join (extension mode only) */
-    tabGroup?: string
-    /** Explicit tab group color (extension mode only) */
-    tabGroupColor?: TabGroupColor
-    /** Connect with Patchright instead of Playwright */
-    patchright?: boolean
-  }): PlaywrightExecutor {
-    const { sessionId, cwd, sessionMetadata } = options
-    let executor = this.executors.get(sessionId)
-    if (!executor) {
-      const cdpConfig = (() => {
-        // Per-session override takes priority (used for direct CDP sessions)
-        if (options.cdpConfig) {
-          return options.cdpConfig
-        }
-        const baseConfig: CdpConfig = {
-          ...(typeof this.cdpConfig === 'function' ? this.cdpConfig(sessionId) : this.cdpConfig),
-          sessionId,
-          tabGroup: options.tabGroup || undefined,
-          tabGroupColor: options.tabGroupColor || undefined,
-        }
-        if (sessionMetadata?.extensionId) {
-          return { ...baseConfig, extensionId: sessionMetadata.extensionId }
-        }
-        return baseConfig
-      })()
-      executor = new PlaywrightExecutor({
-        cdpConfig,
-        sessionMetadata,
-        logger: this.logger,
-        cwd,
-        patchright: options.patchright,
-      })
-      this.executors.set(sessionId, executor)
-    }
-    return executor
-  }
-
-  async deleteExecutor(sessionId: string): Promise<boolean> {
-    const executor = this.executors.get(sessionId)
-    if (!executor) {
-      return false
-    }
-    this.executors.delete(sessionId)
-    await executor.dispose()
-    return true
-  }
-
-  /** Delete headless sessions idle longer than idleTimeoutMs. The shared headless
-   *  Chrome closes with the last headless session. Returns the deleted session IDs. */
-  async deleteIdleHeadlessSessions({ idleTimeoutMs }: { idleTimeoutMs: number }): Promise<string[]> {
-    const deleted: string[] = []
-    for (const [sessionId, executor] of [...this.executors]) {
-      // Re-check per session: deleting earlier ones awaits, and new executes may start meanwhile
-      if (!executor.isHeadlessMode() || executor.idleMs() <= idleTimeoutMs) {
-        continue
-      }
-      if (await this.deleteExecutor(sessionId)) {
-        deleted.push(sessionId)
-      }
-    }
-    return deleted
-  }
-
-  async disposeAll(): Promise<void> {
-    const executors = [...this.executors.values()]
-    this.executors.clear()
-    await Promise.all(
-      executors.map((executor) => {
-        return executor.dispose()
-      }),
-    )
-  }
-
-  getSession(sessionId: string): PlaywrightExecutor | null {
-    return this.executors.get(sessionId) || null
-  }
-
-  listSessions(): SessionInfo[] {
-    return [...this.executors.entries()].map(([id, executor]) => {
-      return executor.getSessionInfo({ id })
+    super({
+      ...options,
+      createExecutor: (executorOptions) => new PlaywrightExecutor(executorOptions),
     })
   }
 }
