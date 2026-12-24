@@ -77,16 +77,13 @@ const RELAY_PORT = Number(process.env.PLAYWRITER_PORT) || DEFAULT_RELAY_PORT
 // frozen/hibernated (e.g. Ghost Browser suspended tabs), chrome.debugger.sendCommand
 // hangs forever. These commands get a 10s timeout so frozen tabs fail fast instead of
 // blocking the entire Playwright connection setup for 30s per command.
-// CDP commands that should return near-instantly on a healthy tab. If a tab is
-// frozen/hibernated (e.g. Ghost Browser suspended tabs), chrome.debugger.sendCommand
-// hangs forever. These commands get a 10s timeout so frozen tabs fail fast instead of
-// blocking the entire Playwright connection setup for 30s per command.
 // Note: Page.addScriptToEvaluateOnNewDocument is NOT included because user-provided
 // scripts with runImmediately:true can legitimately take longer than 10s.
 const FAST_CDP_COMMAND_TIMEOUT_MS = new Map<string, number>([
   ['Browser.getWindowForTarget', 10000],
   ['Page.enable', 10000],
   ['Page.getFrameTree', 10000],
+  ['Page.getNavigationHistory', 10000],
   ['Page.setLifecycleEventsEnabled', 10000],
   ['Page.createIsolatedWorld', 10000],
   ['Page.setDownloadBehavior', 10000],
@@ -95,6 +92,7 @@ const FAST_CDP_COMMAND_TIMEOUT_MS = new Map<string, number>([
   ['Emulation.setFocusEmulationEnabled', 10000],
   ['Emulation.setEmulatedMedia', 10000],
   ['Runtime.runIfWaitingForDebugger', 10000],
+  ['Target.getTargetInfo', 10000],
   ['Target.setAutoAttach', 10000],
 ])
 
@@ -621,11 +619,11 @@ class ConnectionManager {
 
     const isExtensionReplaced = reason === 'Extension Replaced' || code === 4001
     const isExtensionInUse = reason === 'Extension Already In Use' || code === 4002
-    this.preserveTabsOnDetach = !(isExtensionReplaced || isExtensionInUse)
 
     // With Remote control on, the tunnel still consumes every attached tab:
     // remote agents keep driving them without any local playwriter.
     const keepTabsForRemote = remoteTunnel !== null
+    this.preserveTabsOnDetach = !(isExtensionReplaced || isExtensionInUse) && !keepTabsForRemote
     if (!keepTabsForRemote) {
       detachAllTabDebuggers()
     }
@@ -1891,15 +1889,19 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
     return
   }
 
-  if (connectionManager.preserveTabsOnDetach && remoteTunnel === null) {
+  const tab = store.getState().tabs.get(tabId)
+  if (
+    pendingDebuggerDetaches.has(tabId) ||
+    (connectionManager.preserveTabsOnDetach && remoteTunnel === null && tab?.state === 'connecting')
+  ) {
     logger.debug('Ignoring debugger detach during relay reconnect:', tabId, reason)
     return
   }
 
   const dropTab = () => {
-    const tab = store.getState().tabs.get(tabId)
-    if (tab) {
-      detachTabFromPlaywright(tabId, tab)
+    const currentTab = store.getState().tabs.get(tabId)
+    if (currentTab) {
+      detachTabFromPlaywright(tabId, currentTab)
     }
     store.setState((state) => {
       const newTabs = new Map(state.tabs)
@@ -1909,7 +1911,6 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
     forgetRemoteTab(tabId)
   }
 
-  const tab = store.getState().tabs.get(tabId)
   if (reason === chrome.debugger.DetachReason.TARGET_CLOSED && tab?.state === 'connected') {
     const reattach = reattachTab({ tabId, tab })
       .then((reattached) => {
@@ -1963,9 +1964,11 @@ async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Pro
       throw new Error(`targetId changed after reattach: ${targetId} -> ${targetInfo.targetId}`)
     }
 
-    const { frameTree } = (await chrome.debugger.sendCommand(
+    const { frameTree } = (await sendCommandWithTimeout(
       { tabId },
       'Page.getFrameTree',
+      undefined,
+      10000,
     )) as Protocol.Page.GetFrameTreeResponse
     takeRemovedFrameIds({ tabId, frameTree }).forEach((frameId) => {
       sendMessage({
@@ -2077,9 +2080,11 @@ async function removeExtensionPagesFromHistory(debuggee: chrome.debugger.Debugge
   if (debuggee.tabId !== undefined && userApprovedExtensionPageTabs.has(debuggee.tabId)) {
     return
   }
-  const { currentIndex, entries } = (await chrome.debugger.sendCommand(
+  const { currentIndex, entries } = (await sendCommandWithTimeout(
     debuggee,
     'Page.getNavigationHistory',
+    undefined,
+    10000,
   )) as Protocol.Page.GetNavigationHistoryResponse
   const isExtensionPage = (entry: Protocol.Page.NavigationEntry) => {
     return entry.url.startsWith('chrome-extension://')
@@ -2090,7 +2095,7 @@ async function removeExtensionPagesFromHistory(debuggee: chrome.debugger.Debugge
   }
   if (entries.some(isExtensionPage)) {
     logger.warn('Clearing tab history that contains an extension page:', debuggee.tabId)
-    await chrome.debugger.sendCommand(debuggee, 'Page.resetNavigationHistory')
+    await sendCommandWithTimeout(debuggee, 'Page.resetNavigationHistory', undefined, 10000)
   }
 }
 
@@ -2148,21 +2153,23 @@ async function attachTabDebugger(
     signal.throwIfAborted()
     logger.debug('Debugger attached successfully to tab:', tabId)
 
-    await chrome.debugger.sendCommand(debuggee, 'Page.enable')
+    await sendCommandWithTimeout(debuggee, 'Page.enable', undefined, 10000)
     await removeExtensionPagesFromHistory(debuggee)
 
     // Reapply cached auto-attach for new tabs so OOPIF targets are reported immediately.
     if (autoAttachParams) {
       try {
-        await chrome.debugger.sendCommand(debuggee, 'Target.setAutoAttach', autoAttachParams)
+        await sendCommandWithTimeout(debuggee, 'Target.setAutoAttach', autoAttachParams, 10000)
       } catch (error) {
         logger.debug('Failed to apply auto-attach for tab:', tabId, error)
       }
     }
 
-    const result = (await chrome.debugger.sendCommand(
+    const result = (await sendCommandWithTimeout(
       debuggee,
       'Target.getTargetInfo',
+      undefined,
+      10000,
     )) as Protocol.Target.GetTargetInfoResponse
     signal.throwIfAborted()
 
@@ -2664,9 +2671,11 @@ async function announceConnectedTabs({
       continue
     }
     try {
-      const result = (await chrome.debugger.sendCommand(
+      const result = (await sendCommandWithTimeout(
         { tabId },
         'Target.getTargetInfo',
+        undefined,
+        3000,
       )) as Protocol.Target.GetTargetInfoResponse
       send({
         method: 'forwardCDPEvent',

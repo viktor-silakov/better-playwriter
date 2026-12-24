@@ -38,11 +38,13 @@ export interface ICDPSession {
  */
 export class PlaywrightCDPSessionAdapter implements ICDPSession {
   private _playwrightSession: PlaywrightCDPSession
+  private _onDetach?: () => void
   domainKey?: string
 
-  constructor(playwrightSession: PlaywrightCDPSession, domainKey?: string) {
+  constructor(playwrightSession: PlaywrightCDPSession, domainKey?: string, onDetach?: () => void) {
     this._playwrightSession = playwrightSession
     this.domainKey = domainKey
+    this._onDetach = onDetach
   }
 
   async send<K extends keyof ProtocolMapping.Commands>(
@@ -66,6 +68,7 @@ export class PlaywrightCDPSessionAdapter implements ICDPSession {
   }
 
   async detach(): Promise<void> {
+    this._onDetach?.()
     await this._playwrightSession.detach()
   }
 }
@@ -79,12 +82,23 @@ export async function getCDPSessionForPage({ page }: { page: Page }): Promise<Pl
   // Cached: every getExistingCDPSession call chains one more event forwarder onto the page session for good.
   let session = cdpSessions.get(page)
   if (!session) {
-    session = page
+    const created = page
       .context()
       .getExistingCDPSession(page)
-      .then((playwrightSession) => new PlaywrightCDPSessionAdapter(playwrightSession, targetKey(page)))
-    cdpSessions.set(page, session)
-    session.catch(() => cdpSessions.delete(page))
+      .then((playwrightSession) => {
+        return new PlaywrightCDPSessionAdapter(playwrightSession, targetKey(page), () => {
+          if (cdpSessions.get(page) === created) {
+            cdpSessions.delete(page)
+          }
+        })
+      })
+    session = created
+    cdpSessions.set(page, created)
+    created.catch(() => {
+      if (cdpSessions.get(page) === created) {
+        cdpSessions.delete(page)
+      }
+    })
   }
   return await session
 }
@@ -114,17 +128,25 @@ export async function getCDPSessionForFrame(frame: Frame): Promise<PlaywrightCDP
     const owner = child
     let session = frameSessions.get(owner)
     if (!session) {
-      session = page.context().getExistingCDPSession(owner).then(
-        (cdp) => new PlaywrightCDPSessionAdapter(cdp, targetKey(page, owner)),
+      const created = page.context().getExistingCDPSession(owner).then(
+        (cdp) =>
+          new PlaywrightCDPSessionAdapter(cdp, targetKey(page, owner), () => {
+            if (frameSessions.get(owner) === created) {
+              frameSessions.delete(owner)
+            }
+          }),
         (error) => {
           if (!String(error).includes('does not have a separate CDP session')) {
-            frameSessions.delete(owner)
+            if (frameSessions.get(owner) === created) {
+              frameSessions.delete(owner)
+            }
             throw error
           }
           return null
         },
       )
-      frameSessions.set(owner, session)
+      session = created
+      frameSessions.set(owner, created)
     }
     const resolved = await session
     if (resolved) return resolved

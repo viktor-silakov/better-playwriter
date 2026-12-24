@@ -411,6 +411,47 @@ export function createHumanInput({ log }: { log?: (message: string) => void } = 
       return run
     },
 
+    /**
+     * Serializes pacing and forwarding of a paced input command on the same per-tab queue,
+     * so concurrent WS messages cannot interleave between pacing and Chrome receiving the input.
+     */
+    runInput<T>({
+      extensionId,
+      sessionId,
+      input,
+      root,
+      send,
+      forward,
+      onPacingError,
+    }: {
+      extensionId: string
+      sessionId: string
+      input: PacedInput
+      root: boolean
+      send: Send
+      forward: () => Promise<T>
+      onPacingError?: (error: unknown) => void
+    }): Promise<T> {
+      const tab = tabState({ extensionId, sessionId })
+      const run = tab.queue.then(async () => {
+        if (!(input.method === 'DOM.scrollIntoViewIfNeeded' && !root)) {
+          try {
+            if (input.method === 'Input.dispatchKeyEvent') await paceKey({ tab, params: input.params })
+            else if (input.method === 'DOM.scrollIntoViewIfNeeded') await scrollToward({ tab, params: input.params, send })
+            else await paceMouse({ tab, params: input.params, send, root })
+          } catch (error) {
+            onPacingError?.(error)
+          }
+        }
+        return await forward()
+      })
+      tab.queue = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    },
+
     /** Records a DOM.getContentQuads answer: Playwright measures an element right before it clicks it. */
     rememberQuads({ extensionId, sessionId, quads }: { extensionId: string; sessionId: string; quads: number[][] }) {
       const tab = tabState({ extensionId, sessionId })

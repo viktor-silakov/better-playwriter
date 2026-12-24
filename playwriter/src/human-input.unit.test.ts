@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from 'vitest'
-import { aimOffset, shouldHumanizeInput } from './human-input.js'
+import { aimOffset, createHumanInput, shouldHumanizeInput } from './human-input.js'
 
 test('input is humanized by the session and its browser, never by the site', () => {
   // A browser with a window holds a person's sign-ins; an old extension does not say, and counts as one
@@ -34,5 +34,49 @@ describe('aimOffset', () => {
       expect(Math.abs(offset.x * across.x + offset.y * across.y)).toBeLessThanOrEqual(0.8 + 1e-9)
     }
     expect(aimOffset({ point: { x: 310, y: 300 }, quads: [quad] })).toEqual({ x: 0, y: 0 })
+  })
+})
+
+describe('createHumanInput.runInput', () => {
+  it('serializes forwarding of back-to-back inputs on the same tab', async () => {
+    const humanInput = createHumanInput({})
+    const events: string[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+
+    const first = humanInput.runInput({
+      extensionId: 'ext-1',
+      sessionId: 'tab-1',
+      input: { method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', text: 'a' } },
+      root: true,
+      send: async () => undefined,
+      forward: async () => {
+        events.push('first:start')
+        await firstGate
+        events.push('first:end')
+        return 'first'
+      },
+    })
+
+    const second = humanInput.runInput({
+      extensionId: 'ext-1',
+      sessionId: 'tab-1',
+      input: { method: 'Input.dispatchKeyEvent', params: { type: 'keyUp', text: 'a' } },
+      root: true,
+      send: async () => undefined,
+      forward: async () => {
+        events.push('second:start')
+        return 'second'
+      },
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events).toEqual(['first:start'])
+    releaseFirst()
+
+    expect(await Promise.all([first, second])).toEqual(['first', 'second'])
+    expect(events).toEqual(['first:start', 'first:end', 'second:start'])
   })
 })

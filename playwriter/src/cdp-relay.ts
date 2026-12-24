@@ -222,6 +222,8 @@ export async function startPlayWriterCDPRelayServer({
   let stopping = false
   const timeouts = { ...DEFAULT_EXTENSION_TIMEOUTS, ...extensionTimeouts }
   const humanInput = createHumanInput({ log: (message) => logger?.log(message) })
+  // Serialize Page.captureScreenshot per target so concurrent captures do not interleave HIDE/SHOW UI.
+  const screenshotQueues = new Map<string, Promise<unknown>>()
   const emitter = new EventEmitter()
   // Lets a client tell this relay apart from one that replaced it on the same port. Also part of tab ownership keys.
   const relayInstanceId = crypto.randomUUID()
@@ -1143,25 +1145,41 @@ export async function startPlayWriterCDPRelayServer({
             params: { sessionId, method: cdpMethod, params: cdpParams, source },
           })
         }
-        const frameId = sessionId ? connectedTargets.get(sessionId)?.targetInfo.targetId : undefined
-        const world = frameId
-          ? ((await sendCommand('Page.createIsolatedWorld', { frameId, worldName: PLAYWRITER_WORLD_NAME }).catch(
-              () => undefined,
-            )) as Protocol.Page.CreateIsolatedWorldResponse | undefined)
-          : undefined
-        const evaluateInWorld = async (expression: string) => {
-          if (world?.executionContextId === undefined) {
-            return
+        const capture = async () => {
+          const frameId = sessionId ? connectedTargets.get(sessionId)?.targetInfo.targetId : undefined
+          const world = frameId
+            ? ((await sendCommand('Page.createIsolatedWorld', { frameId, worldName: PLAYWRITER_WORLD_NAME }).catch(
+                () => undefined,
+              )) as Protocol.Page.CreateIsolatedWorldResponse | undefined)
+            : undefined
+          const evaluateInWorld = async (expression: string) => {
+            if (world?.executionContextId === undefined) {
+              return
+            }
+            await sendCommand('Runtime.evaluate', { expression, contextId: world.executionContextId })
           }
-          await sendCommand('Runtime.evaluate', { expression, contextId: world.executionContextId })
+          try {
+            await evaluateInWorld(HIDE_UI_FOR_SCREENSHOT).catch(() => {})
+            return await sendCommand(method, params)
+          } finally {
+            // Also after a failed capture, so the page UI is not left hidden. A cleanup error must not replace the result.
+            await evaluateInWorld(SHOW_UI_AFTER_SCREENSHOT).catch(() => {})
+          }
         }
-        try {
-          await evaluateInWorld(HIDE_UI_FOR_SCREENSHOT).catch(() => {})
-          return await sendCommand(method, params)
-        } finally {
-          // Also after a failed capture, so the page UI is not left hidden. A cleanup error must not replace the result.
-          await evaluateInWorld(SHOW_UI_AFTER_SCREENSHOT).catch(() => {})
-        }
+        const screenshotKey = `${resolvedExtensionId}\0${sessionId ?? ''}`
+        const previous = screenshotQueues.get(screenshotKey) ?? Promise.resolve()
+        const run = previous.then(capture, capture)
+        const settled = run.then(
+          () => undefined,
+          () => undefined,
+        )
+        screenshotQueues.set(screenshotKey, settled)
+        void settled.finally(() => {
+          if (screenshotQueues.get(screenshotKey) === settled) {
+            screenshotQueues.delete(screenshotKey)
+          }
+        })
+        return await run
       }
 
       case 'Page.startScreencast':
@@ -1285,8 +1303,22 @@ export async function startPlayWriterCDPRelayServer({
       }
     }
 
+    const awaitsPromise =
+      (method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn') &&
+      !!params &&
+      typeof params === 'object' &&
+      'awaitPromise' in params &&
+      params.awaitPromise === true
+    const forwardCommand = () =>
+      sendToExtension({
+        extensionId: resolvedExtensionId,
+        method: 'forwardCDPCommand',
+        params: { sessionId, method, params, source },
+        timeout: awaitsPromise ? timeouts.awaitPromise : timeouts.command,
+      })
+
     const input = { method, params }
-    if (
+    const result =
       sessionId &&
       resolvedExtensionId &&
       isPacedInput(input) &&
@@ -1295,38 +1327,24 @@ export async function startPlayWriterCDPRelayServer({
         humanInput: client?.sessionId ? humanInputBySession.get(client.sessionId) : undefined,
         headless: getExtensionConnection(resolvedExtensionId)?.info.headless,
       })
-    ) {
-      await humanInput
-        .beforeInput({
-          extensionId: resolvedExtensionId,
-          sessionId,
-          input,
-          root: connectedTargets.get(sessionId)?.targetInfo.type === 'page',
-          send: (extraMethod, extraParams) => {
-            return sendToExtension({
-              extensionId: resolvedExtensionId,
-              method: 'forwardCDPCommand',
-              params: { sessionId, method: extraMethod, params: extraParams, source },
-            })
-          },
-        })
-        .catch((error) => {
-          logger?.log(pc.yellow(`[HumanInput] ${method} pacing failed: ${String(error)}`))
-        })
-    }
-
-    const awaitsPromise =
-      (method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn') &&
-      !!params &&
-      typeof params === 'object' &&
-      'awaitPromise' in params &&
-      params.awaitPromise === true
-    const result = await sendToExtension({
-      extensionId: resolvedExtensionId,
-      method: 'forwardCDPCommand',
-      params: { sessionId, method, params, source },
-      timeout: awaitsPromise ? timeouts.awaitPromise : timeouts.command,
-    })
+        ? await humanInput.runInput({
+            extensionId: resolvedExtensionId,
+            sessionId,
+            input,
+            root: connectedTargets.get(sessionId)?.targetInfo.type === 'page',
+            send: (extraMethod, extraParams) => {
+              return sendToExtension({
+                extensionId: resolvedExtensionId,
+                method: 'forwardCDPCommand',
+                params: { sessionId, method: extraMethod, params: extraParams, source },
+              })
+            },
+            forward: forwardCommand,
+            onPacingError: (error) => {
+              logger?.log(pc.yellow(`[HumanInput] ${method} pacing failed: ${String(error)}`))
+            },
+          })
+        : await forwardCommand()
     if (method === 'DOM.getContentQuads' && sessionId && resolvedExtensionId) {
       const { quads } = result as Partial<Protocol.DOM.GetContentQuadsResponse>
       if (quads) {

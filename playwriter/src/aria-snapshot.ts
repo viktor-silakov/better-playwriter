@@ -2069,9 +2069,7 @@ async function getLabelBoxesForRefs({
     )
     return labels.filter(isTruthy)
   } finally {
-    if (!cdp) {
-      await session.detach()
-    }
+    // getCDPSessionForPage returns a shared cached session for the page; do not detach it.
   }
 }
 
@@ -2183,7 +2181,7 @@ export async function showAriaRefLabels({
 
     return { snapshot, labelCount, refToLocator }
   } finally {
-    await cdp.detach()
+    // getCDPSessionForPage returns a shared cached session for the page; do not detach it.
   }
 }
 
