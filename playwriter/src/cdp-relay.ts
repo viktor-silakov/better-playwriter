@@ -453,7 +453,7 @@ export async function startPlayWriterCDPRelayServer({
       })
     }
 
-    const messageStr = JSON.stringify(messageToSend)
+    let messageStr: string | undefined
 
     // Helper to safely send to a WebSocket, catching errors from closing connections.
     // When a Playwright client closes its WebSocket, there's a race window where:
@@ -488,6 +488,7 @@ export async function startPlayWriterCDPRelayServer({
         return
       }
       try {
+        messageStr ??= JSON.stringify(messageToSend)
         client.ws.send(messageStr)
       } catch (e) {
         // WebSocket might be closing/closed - this is expected during disconnect
@@ -502,14 +503,31 @@ export async function startPlayWriterCDPRelayServer({
       }
     } else {
       const { playwrightClients, extensions } = store.getState()
+      if (playwrightClients.size === 0) {
+        return
+      }
+      const sharedTargets = extensionId ? extensions.get(extensionId)?.connectedTargets : undefined
+      const sharedTarget = sharedTargets
+        ? targetSessionId
+          ? sharedTargets.get(targetSessionId)
+          : 'method' in message
+            ? findEventTarget({ message, connectedTargets: sharedTargets })
+            : undefined
+        : undefined
       for (const client of playwrightClients.values()) {
         if (extensionId && client.extensionId !== extensionId) {
           continue
         }
-        const connectedTargets = client.extensionId ? extensions.get(client.extensionId)?.connectedTargets : undefined
-        const target = targetSessionId
-          ? connectedTargets?.get(targetSessionId)
-          : 'method' in message && connectedTargets ? findEventTarget({ message, connectedTargets }) : undefined
+        const target = extensionId
+          ? sharedTarget
+          : (() => {
+              const connectedTargets = client.extensionId ? extensions.get(client.extensionId)?.connectedTargets : undefined
+              return targetSessionId
+                ? connectedTargets?.get(targetSessionId)
+                : 'method' in message && connectedTargets
+                  ? findEventTarget({ message, connectedTargets })
+                  : undefined
+            })()
         if (target && !canClientSeeTarget({ client, target })) {
           continue
         }
@@ -2130,6 +2148,7 @@ export async function startPlayWriterCDPRelayServer({
         },
 
         onClose() {
+          scopedRecorderClients.delete(clientId)
           releaseClientScreencasts(clientId)
           releaseClientRecordings(clientId)
           releaseClientRuntimes(clientId)
@@ -2813,6 +2832,7 @@ export async function startPlayWriterCDPRelayServer({
             : undefined
 
           forgetExtensionRuntimes(connectionId)
+          extensionDownloadBehavior.delete(connectionId)
           humanInput.forget({ extensionId: connectionId })
 
           // Chrome-side screencasts end with this connection's debugger sessions

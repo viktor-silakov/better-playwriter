@@ -86,6 +86,15 @@ export function createCdpLogger({
   maxEntries,
 }: { logFilePath?: string; maxStringLength?: number; maxEntries?: number } = {}): CdpLogger {
   const resolvedLogFilePath = logFilePath || LOG_CDP_FILE_PATH
+  // Preserve the previous run's CDP log across relay restarts.
+  try {
+    fs.renameSync(resolvedLogFilePath, `${resolvedLogFilePath}.1`)
+    fs.chmodSync(`${resolvedLogFilePath}.1`, PRIVATE_FILE_MODE)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
   preparePrivateLogFile(resolvedLogFilePath)
 
   let queue: Promise<void> = Promise.resolve()
