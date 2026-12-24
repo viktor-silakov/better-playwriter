@@ -144,7 +144,7 @@ describe('Relay Core Tests', () => {
       }
 
       await expect.poll(getActiveBadge, { timeout: 5000 }).not.toMatch(/^(RUN|WAIT)$/)
-      expect(await fetch(statusUrl).then((response) => response.json())).toEqual({ executionId, state: 'cancelled' })
+      expect(await fetch(statusUrl).then((response) => response.json())).toEqual({ executionId, executionOutcome: 'unknown', state: 'cancelled' })
       const lateDuplicate = await execute('state.count += 100').then((response) => response.json())
       expect(lateDuplicate).toMatchObject({ execution: { executionId, state: 'cancelled' } })
       expect((await execute('state.count += 100', createExecutionId(randomUUID()))).status).toBe(409)
@@ -2033,7 +2033,8 @@ describe('Relay Core Tests', () => {
     // the call log retry lines depend on timing, keep the message and check the reason
     const text = (result.content as any)[0].text as string
     expect(text.slice(0, text.indexOf('Call log:'))).toMatchInlineSnapshot(`
-      "
+      "[executionOutcome=unknown] Actions may already have taken effect. Do not repeat them blindly. First read the page without changing it to verify the result.
+
       Error executing code: page.click: Timeout 1000ms exceeded. Element is not visible — it may be hidden by CSS, inside a collapsed <details>, inactive tab, or closed accordion. Try: interact with the page to reveal it first, or use { force: true } to skip visibility checks
       "
     `)
@@ -2072,7 +2073,8 @@ describe('Relay Core Tests', () => {
     // stack trace has machine-specific paths, keep only the message
     const text = (result.content as any)[0].text as string
     expect(text.slice(0, text.indexOf('Call log:'))).toMatchInlineSnapshot(`
-      "
+      "[executionOutcome=unknown] Actions may already have taken effect. Do not repeat them blindly. First read the page without changing it to verify the result.
+
       Error executing code: locator.click: Error: strict mode violation: locator('[role=dialog] button') resolved to 3 elements:
           1) <button>From</button> aka getByRole('button', { name: 'From' })
           2) <button>Send</button> aka getByRole('button', { name: 'Send' })
@@ -2112,7 +2114,8 @@ describe('Relay Core Tests', () => {
     // the call log retry lines depend on timing, keep the message and check the reason
     const text = (result.content as any)[0].text as string
     expect(text.slice(0, text.indexOf('Call log:'))).toMatchInlineSnapshot(`
-      "
+      "[executionOutcome=unknown] Actions may already have taken effect. Do not repeat them blindly. First read the page without changing it to verify the result.
+
       Error executing code: page.click: Timeout 1000ms exceeded. <div id="overlay">Overlay</div> intercepts pointer events
       "
     `)
@@ -2144,7 +2147,8 @@ describe('Relay Core Tests', () => {
     // the call log retry lines depend on timing, keep the message and check the reason
     const text = (result.content as any)[0].text as string
     expect(text.slice(0, text.indexOf('Call log:'))).toMatchInlineSnapshot(`
-      "
+      "[executionOutcome=unknown] Actions may already have taken effect. Do not repeat them blindly. First read the page without changing it to verify the result.
+
       Error executing code: page.click: Timeout 1000ms exceeded. Element is not visible — it may be hidden by CSS, inside a collapsed <details>, inactive tab, or closed accordion. Try: interact with the page to reveal it first, or use { force: true } to skip visibility checks
       "
     `)
