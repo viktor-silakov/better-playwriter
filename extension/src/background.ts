@@ -244,7 +244,10 @@ self.addEventListener('unhandledrejection', (event) => {
 })
 
 async function toggleExtensionForActiveTab(): Promise<{ isConnected: boolean; state: ExtensionState }> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: 'normal' })
+  if (tabs.length === 0) {
+    tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  }
   const tab = tabs[0]
   if (!tab?.id) throw new Error('No active tab found')
 
@@ -292,6 +295,11 @@ async function onTabRemoved(tabId: number): Promise<void> {
 }
 
 async function onTabActivated(activeInfo: chrome.tabs.TabActiveInfo): Promise<void> {
+  const win = await chrome.windows.get(activeInfo.windowId).catch(() => undefined)
+  if (win && win.type !== 'normal') {
+    store.setState({ currentTabId: activeInfo.tabId })
+    return
+  }
   store.setState({ currentTabId: activeInfo.tabId, preferredWindowId: activeInfo.windowId })
 }
 
@@ -332,9 +340,11 @@ async function onActionClicked(tab: chrome.tabs.Tab): Promise<void> {
     return
   }
 
-  if (tab.windowId !== undefined) {
-    store.setState({ currentTabId: tab.id, preferredWindowId: tab.windowId })
-  }
+  const win = tab.windowId !== undefined ? await chrome.windows.get(tab.windowId).catch(() => undefined) : undefined
+  store.setState({
+    currentTabId: tab.id,
+    ...(tab.windowId !== undefined && (!win || win.type === 'normal') ? { preferredWindowId: tab.windowId } : {}),
+  })
 
   if (isRestrictedUrl(tab.url) && !isOwnExtensionPage(tab.url)) {
     logger.debug('Cannot attach to restricted URL:', tab.url)

@@ -407,7 +407,10 @@ export async function restoreRemoteTunnelAfterRestart(): Promise<void> {
 }
 
 export async function startRemoteControlForActiveTab(): Promise<{ url: string }> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: 'normal' })
+  if (tabs.length === 0) {
+    tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  }
   const tab = tabs[0]
   if (!tab?.id) throw new Error('No active tab found')
   return await startRemoteControl(tab.id)

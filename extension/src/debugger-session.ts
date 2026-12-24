@@ -318,36 +318,75 @@ function getTabForCommand(msg: ExtensionCommandMessage): { tabId: number; tab: T
   return undefined
 }
 
-async function getPreferredWindowId(): Promise<number | undefined> {
-  const { preferredWindowId, currentTabId } = store.getState()
-  if (preferredWindowId !== undefined) {
-    try {
-      await chrome.windows.get(preferredWindowId)
-      return preferredWindowId
-    } catch {
-      store.setState({ preferredWindowId: undefined })
+async function isNormalWindow(windowId: number | undefined): Promise<boolean> {
+  if (windowId === undefined) return false
+  const win = await chrome.windows.get(windowId).catch(() => undefined)
+  return win?.type === 'normal'
+}
+
+async function getPreferredWindowId(
+  options: { groupKey?: string; groupTitle?: string } = {},
+): Promise<number | undefined> {
+  const { preferredWindowId, currentTabId, tabs } = store.getState()
+
+  const hasSessionAffinity = Boolean(
+    options.groupKey || (options.groupTitle && options.groupTitle !== DEFAULT_TAB_GROUP_TITLE),
+  )
+  if (hasSessionAffinity) {
+    const matches = Array.from(tabs.entries()).filter(([_, info]) =>
+      options.groupKey ? info.groupKey === options.groupKey : info.groupTitle === options.groupTitle,
+    )
+    matches.sort((a, b) => {
+      const rank = (state: TabInfo['state']) => (state === 'connected' ? 0 : state === 'connecting' ? 1 : 2)
+      return rank(a[1].state) - rank(b[1].state)
+    })
+    for (const [existingTabId] of matches) {
+      const existingTab = await chrome.tabs.get(existingTabId).catch(() => undefined)
+      if (await isNormalWindow(existingTab?.windowId)) {
+        return existingTab!.windowId
+      }
     }
   }
 
+  if (preferredWindowId !== undefined) {
+    if (await isNormalWindow(preferredWindowId)) {
+      return preferredWindowId
+    }
+    store.setState({ preferredWindowId: undefined })
+  }
+
   if (currentTabId !== undefined) {
-    try {
-      const tab = await chrome.tabs.get(currentTabId)
-      if (tab.windowId !== undefined) {
-        return tab.windowId
-      }
-    } catch {}
+    const tab = await chrome.tabs.get(currentTabId).catch(() => undefined)
+    if (await isNormalWindow(tab?.windowId)) {
+      return tab!.windowId
+    }
   }
 
   try {
-    const focusedWindow = await chrome.windows.getLastFocused({ populate: false })
-    return focusedWindow.id
+    const focusedWindow = await chrome.windows.getLastFocused({ populate: false, windowTypes: ['normal'] })
+    if (focusedWindow?.type === 'normal' && focusedWindow.id !== undefined) {
+      return focusedWindow.id
+    }
+  } catch {}
+
+  try {
+    const [firstNormal] = await chrome.windows.getAll({ populate: false, windowTypes: ['normal'] })
+    return firstNormal?.id
   } catch {
     return undefined
   }
 }
 
-async function createTabInPreferredWindow(options: { url: string; active: boolean }): Promise<chrome.tabs.Tab> {
-  const windowId = await getPreferredWindowId()
+async function createTabInPreferredWindow(options: {
+  url: string
+  active: boolean
+  groupKey?: string
+  groupTitle?: string
+}): Promise<chrome.tabs.Tab> {
+  const windowId = await getPreferredWindowId({
+    groupKey: options.groupKey,
+    groupTitle: options.groupTitle,
+  })
   const createProperties: chrome.tabs.CreateProperties = {
     url: options.url,
     active: options.active,
@@ -378,7 +417,7 @@ export async function createAttachedTab({
   skipAttachedEvent?: boolean
 }): Promise<AttachTabResult & { tabId: number }> {
   const signal = debuggerCancellation.signal
-  const { id: tabId } = await createTabInPreferredWindow({ url, active: false })
+  const { id: tabId } = await createTabInPreferredWindow({ url, active: false, groupKey, groupTitle })
   if (tabId === undefined) throw new Error('Failed to create tab - no tab ID returned')
 
   try {

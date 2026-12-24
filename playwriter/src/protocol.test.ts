@@ -325,4 +325,64 @@ describe('computeTabGroupSyncPlan', () => {
       }
     `)
   })
+
+  test('keeps same-title tabs separated per windowId when creating new groups', () => {
+    expect(
+      computeTabGroupSyncPlan({
+        desiredTabs: [
+          { tabId: 1, title: 'playwriter', windowId: 100 },
+          { tabId: 2, title: 'playwriter', windowId: 200 },
+          { tabId: 3, title: 'playwriter', windowId: 200 },
+        ],
+        groups: [],
+        ownedTabIds: [1, 2, 3],
+      }),
+    ).toEqual({
+      groupOps: [
+        { title: 'playwriter', windowId: 100, tabIds: [1] },
+        { title: 'playwriter', windowId: 200, tabIds: [2, 3] },
+      ],
+      ungroupTabIds: [],
+      updateOps: [],
+    })
+  })
+
+  test('never pulls a tab from window 200 into an existing keeper group in window 100', () => {
+    expect(
+      computeTabGroupSyncPlan({
+        desiredTabs: [
+          { tabId: 1, title: 'playwriter', windowId: 100 },
+          { tabId: 2, title: 'playwriter', windowId: 200 },
+        ],
+        groups: [{ groupId: 10, title: 'playwriter', windowId: 100, tabIds: [1] }],
+        ownedTabIds: [1, 2],
+      }),
+    ).toEqual({
+      groupOps: [{ title: 'playwriter', windowId: 200, tabIds: [2] }],
+      ungroupTabIds: [],
+      updateOps: [{ groupId: 10, title: 'playwriter' }],
+    })
+  })
+
+  test("drains duplicate same-title groups within the same window while leaving another window's group untouched", () => {
+    expect(
+      computeTabGroupSyncPlan({
+        desiredTabs: [
+          { tabId: 1, title: 'docs', windowId: 100 },
+          { tabId: 2, title: 'docs', windowId: 100 },
+          { tabId: 3, title: 'docs', windowId: 200 },
+        ],
+        groups: [
+          { groupId: 10, title: 'docs', windowId: 100, tabIds: [1] },
+          { groupId: 11, title: 'docs', windowId: 100, tabIds: [2, 9] },
+          { groupId: 20, title: 'docs', windowId: 200, tabIds: [3] },
+        ],
+        ownedTabIds: [1, 2, 3, 9],
+      }),
+    ).toEqual({
+      groupOps: [{ title: 'docs', groupId: 10, windowId: 100, tabIds: [2] }],
+      ungroupTabIds: [9],
+      updateOps: [{ groupId: 20, title: 'docs' }],
+    })
+  })
 })

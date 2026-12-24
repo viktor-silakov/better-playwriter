@@ -431,7 +431,10 @@ export async function runMenuAction(info: chrome.contextMenus.OnClickData, tab: 
 
 // Tests cannot click native Chrome menus, so they call the same handler directly.
 export async function runMenuItemForActiveTab(menuItemId: string): Promise<void> {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  let [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: 'normal' })
+  if (!tab) {
+    ;[tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  }
   if (!tab) {
     throw new Error('No active tab')
   }

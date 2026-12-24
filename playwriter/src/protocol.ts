@@ -119,11 +119,11 @@ export function shouldUpdateTabGroupForTab({
 }
 
 export type TabGroupSyncInput = {
-  /** Desired grouping: connected tab id → resolved group title */
-  desiredTabs: Array<{ tabId: number; title: string }>
-  /** Live Chrome groups whose title is playwriter-managed, with member tab ids.
-   *  Order matters: the first group per title is kept, later ones are duplicates. */
-  groups: Array<{ groupId: number; title: string; tabIds: number[] }>
+  /** Desired grouping: connected tab id → resolved group title (and optional windowId) */
+  desiredTabs: Array<{ tabId: number; title: string; windowId?: number }>
+  /** Live Chrome groups whose title is playwriter-managed, with member tab ids (and optional windowId).
+   *  Order matters: the first group per (windowId, title) is kept, later ones are duplicates. */
+  groups: Array<{ groupId: number; title: string; tabIds: number[]; windowId?: number }>
   /** Tab ids playwriter ever grouped (tracked + persisted from previous syncs).
    *  Only these may be ungrouped — a user group whose title collides with a
    *  session's group name must never lose the user's own tabs. */
@@ -133,10 +133,10 @@ export type TabGroupSyncInput = {
 export type TabGroupSyncPlan = {
   /** Tabs to remove from managed groups (disconnected leftovers) */
   ungroupTabIds: number[]
-  /** Group these tabs under the title. groupId set = add to existing group
-   *  (Chrome moves tabs out of their old group/window automatically),
-   *  groupId undefined = create a new group. */
-  groupOps: Array<{ title: string; tabIds: number[]; groupId?: number }>
+  /** Group these tabs under the title within a single window.
+   *  groupId set = add to existing group in that window,
+   *  groupId undefined = create a new group (in windowId when provided). */
+  groupOps: Array<{ title: string; tabIds: number[]; groupId?: number; windowId?: number }>
   /** Existing groups that need their title/color enforced (Chrome can reset them) */
   updateOps: Array<{ groupId: number; title: string }>
 }
@@ -147,42 +147,48 @@ export type TabGroupSyncPlan = {
  * - Never touches tabs outside the provided managed groups.
  * - Never ungroups tabs playwriter didn't group itself (ownedTabIds) so user
  *   groups with a colliding title keep their own tabs.
- * - Duplicate groups with the same title are drained (first group wins).
+ * - Scopes groups by (windowId, title) when windowId is provided so tabs are
+ *   never yanked across Chrome windows into another window's group.
+ * - Duplicate groups with the same (windowId, title) are drained (first group wins).
  * - A tab desired under title A but sitting in managed group B is moved via a
  *   single group op (no intermediate ungroup, avoids flicker).
  * - Execute groupOps BEFORE ungroupTabIds: ungrouping first can empty the
  *   keeper group, Chrome deletes it, and the group op fails on a dead id.
  */
 export function computeTabGroupSyncPlan(input: TabGroupSyncInput): TabGroupSyncPlan {
+  const scopeKey = (title: string, windowId?: number): string => `${windowId ?? ''}\0${title}`
   const ownedTabIds = new Set(input.ownedTabIds)
-  const desiredByTitle = new Map<string, number[]>()
-  const desiredTitleByTab = new Map<number, string>()
-  for (const { tabId, title } of input.desiredTabs) {
-    desiredTitleByTab.set(tabId, title)
-    desiredByTitle.set(title, [...(desiredByTitle.get(title) || []), tabId])
+  const desiredByScope = new Map<string, { title: string; windowId?: number; tabIds: number[] }>()
+  const desiredScopeByTab = new Map<number, string>()
+  for (const { tabId, title, windowId } of input.desiredTabs) {
+    const scope = scopeKey(title, windowId)
+    desiredScopeByTab.set(tabId, scope)
+    const entry = desiredByScope.get(scope)
+    if (entry) {
+      entry.tabIds.push(tabId)
+    } else {
+      desiredByScope.set(scope, { title, windowId, tabIds: [tabId] })
+    }
   }
 
-  const keeperByTitle = new Map<string, { groupId: number; tabIds: number[] }>()
+  const keeperByScope = new Map<string, { groupId: number; tabIds: number[] }>()
   const ungroupTabIds: number[] = []
   for (const group of input.groups) {
-    const keeper = keeperByTitle.get(group.title)
+    const groupScope = scopeKey(group.title, group.windowId)
+    const keeper = keeperByScope.get(groupScope)
     const isDuplicate = keeper !== undefined
     if (!isDuplicate) {
-      keeperByTitle.set(group.title, { groupId: group.groupId, tabIds: group.tabIds })
+      keeperByScope.set(groupScope, { groupId: group.groupId, tabIds: group.tabIds })
     }
     for (const tabId of group.tabIds) {
-      const desiredTitle = desiredTitleByTab.get(tabId)
-      // Tab desired in this exact group: keep it (unless it sits in a duplicate,
+      const desiredScope = desiredScopeByTab.get(tabId)
+      // Tab desired in this exact window+title group: keep it (unless it sits in a duplicate,
       // then the group op below moves it into the keeper).
-      if (desiredTitle === group.title && !isDuplicate) {
+      if (desiredScope === groupScope && !isDuplicate) {
         continue
       }
-      // Tab desired under another managed title: the group op for that title moves it.
-      if (desiredTitle !== undefined && desiredTitle !== group.title) {
-        continue
-      }
-      // Duplicate-group member desired under the same title: moved by the group op.
-      if (desiredTitle === group.title && isDuplicate) {
+      // Tab desired under another managed group (or in its window's keeper): the group op moves it.
+      if (desiredScope !== undefined) {
         continue
       }
       // A user's own tab in a colliding group: hands off.
@@ -196,14 +202,19 @@ export function computeTabGroupSyncPlan(input: TabGroupSyncInput): TabGroupSyncP
 
   const groupOps: TabGroupSyncPlan['groupOps'] = []
   const updateOps: TabGroupSyncPlan['updateOps'] = []
-  for (const [title, tabIds] of desiredByTitle) {
-    const keeper = keeperByTitle.get(title)
+  for (const [scope, { title, windowId, tabIds }] of desiredByScope) {
+    const keeper = keeperByScope.get(scope)
     const alreadyInKeeper = new Set(keeper?.tabIds || [])
     const toAdd = tabIds.filter((tabId) => {
       return !alreadyInKeeper.has(tabId)
     })
     if (toAdd.length > 0) {
-      groupOps.push({ title, tabIds: toAdd, ...(keeper ? { groupId: keeper.groupId } : {}) })
+      groupOps.push({
+        title,
+        tabIds: toAdd,
+        ...(keeper ? { groupId: keeper.groupId } : {}),
+        ...(windowId !== undefined ? { windowId } : {}),
+      })
     } else if (keeper) {
       updateOps.push({ groupId: keeper.groupId, title })
     }

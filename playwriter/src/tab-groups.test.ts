@@ -666,4 +666,81 @@ describe('Session tab groups', () => {
       }
     })
   }, 60000)
+
+  it('keeps tabs grouped per window and creates new tabs in normal windows even when a popup is focused', async () => {
+    const serviceWorker = await getExtensionServiceWorker(testCtx!.browserContext)
+    const createdWindowIds: number[] = []
+    let sessionId: string | undefined
+    try {
+      const secondWin = await serviceWorker.evaluate(async () => {
+        const [firstNormal] = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] })
+        const win2 = await chrome.windows.create({ type: 'normal', url: 'about:blank', focused: true })
+        const win2TabId = win2.tabs?.[0]?.id
+        return { firstWindowId: firstNormal?.id, secondWindowId: win2.id!, secondTabId: win2TabId! }
+      })
+      createdWindowIds.push(secondWin.secondWindowId)
+
+      await serviceWorker.evaluate(async () => {
+        await globalThis.toggleExtensionForActiveTab()
+      })
+
+      await expect
+        .poll(async () => {
+          return serviceWorker.evaluate(async (tabId) => {
+            const tab = await chrome.tabs.get(tabId)
+            const group = tab.groupId !== -1 ? await chrome.tabGroups.get(tab.groupId) : null
+            return { windowId: tab.windowId, groupTitle: group?.title ?? null, groupWindowId: group?.windowId ?? null }
+          }, secondWin.secondTabId)
+        }, { timeout: 10000 })
+        .toEqual({
+          windowId: secondWin.secondWindowId,
+          groupTitle: 'playwriter',
+          groupWindowId: secondWin.secondWindowId,
+        })
+
+      // Focus an unattached popup window and verify context.newPage() still picks a normal window.
+      const popupWinId = await serviceWorker.evaluate(async () => {
+        const popup = await chrome.windows.create({ type: 'popup', url: 'about:blank', focused: true })
+        return popup.id!
+      })
+      createdWindowIds.push(popupWinId)
+
+      const createResponse = await fetch(`${SERVER_URL}/cli/session/new`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ tabGroup: 'multi-win' }),
+      })
+      sessionId = ((await createResponse.json()) as { id: string }).id
+      const created = await executeCli({
+        sessionId,
+        code: js`
+          state.p = await context.newPage();
+          await state.p.goto('about:blank');
+          return 'ok';
+        `,
+      })
+      expect(created.isError, created.text).toBeFalsy()
+
+      const newTabWindowType = await serviceWorker.evaluate(async () => {
+        const groups = await chrome.tabGroups.query({ title: 'multi-win' })
+        if (groups.length === 0) return null
+        const win = await chrome.windows.get(groups[0].windowId)
+        return win.type
+      })
+      expect(newTabWindowType).toBe('normal')
+    } finally {
+      if (sessionId) {
+        await fetch(`${SERVER_URL}/cli/session/delete`, {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ sessionId, closeCreatedTabs: true }),
+        }).catch(() => {})
+      }
+      await serviceWorker.evaluate(async (winIds) => {
+        for (const id of winIds) {
+          await chrome.windows.remove(id).catch(() => {})
+        }
+      }, createdWindowIds)
+    }
+  }, 60000)
 })

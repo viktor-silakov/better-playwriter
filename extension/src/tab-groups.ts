@@ -180,7 +180,7 @@ export async function syncTabGroup(): Promise<void> {
     // after reconnect cannot detach tabs that are already back in a playwriter group.
     const { connectionState } = store.getState()
     const isRelayConnected = connectionState === 'connected'
-    const desiredTabs = Array.from(store.getState().tabs.entries())
+    const rawDesiredTabs = Array.from(store.getState().tabs.entries())
       .filter(
         ([_, info]) => !info.skipGroup && (info.state === 'connected' || (info.state === 'connecting' && isRelayConnected)),
       )
@@ -210,14 +210,30 @@ export async function syncTabGroup(): Promise<void> {
     // title is managed are ever touched; user-created groups are left alone.
     const allGroups = await chrome.tabGroups.query({})
     const managedGroups = allGroups.filter((group) => group.title && managedTitles.has(group.title))
-    // One query for all groups instead of one per group
-    const allTabs = managedGroups.length > 0 ? await chrome.tabs.query({}) : []
-    const groups: Array<{ groupId: number; title: string; tabIds: number[] }> = managedGroups.map((group) => {
-      const tabIds = allTabs
+    // One query for all normal-window tabs instead of one per group
+    const normalTabs =
+      rawDesiredTabs.length > 0 || managedGroups.length > 0 ? await chrome.tabs.query({ windowType: 'normal' }) : []
+    const normalTabById = new Map<number, chrome.tabs.Tab>()
+    for (const t of normalTabs) {
+      if (t.id !== undefined) {
+        normalTabById.set(t.id, t)
+      }
+    }
+
+    const desiredTabs = rawDesiredTabs.flatMap(({ tabId, title }) => {
+      const liveTab = normalTabById.get(tabId)
+      if (!liveTab || liveTab.windowId === undefined) {
+        return []
+      }
+      return [{ tabId, title, windowId: liveTab.windowId }]
+    })
+
+    const groups: Array<{ groupId: number; title: string; tabIds: number[]; windowId: number }> = managedGroups.map((group) => {
+      const tabIds = normalTabs
         .filter((t) => t.groupId === group.id)
         .map((t) => t.id)
         .filter(isTruthy)
-      return { groupId: group.id, title: group.title!, tabIds }
+      return { groupId: group.id, title: group.title!, tabIds, windowId: group.windowId }
     })
 
     const plan = computeTabGroupSyncPlan({ desiredTabs, groups, ownedTabIds: Array.from(ownedTabIds) })
@@ -234,14 +250,16 @@ export async function syncTabGroup(): Promise<void> {
       const color = resolveGroupColor(op.title)
       try {
         if (op.groupId === undefined) {
-          const newGroupId = await chrome.tabs.group({ tabIds: op.tabIds })
+          const newGroupId = await chrome.tabs.group({
+            tabIds: op.tabIds as [number, ...number[]],
+            ...(op.windowId !== undefined ? { createProperties: { windowId: op.windowId } } : {}),
+          })
           await chrome.tabGroups.update(newGroupId, { title: op.title, color })
           logger.debug('Created tab group:', op.title, newGroupId, 'with tabs:', op.tabIds)
         } else {
-          // chrome.tabs.group moves tabs out of their old group (and across
-          // windows) automatically, so a group parked in a minimized or other
-          // window receives new session tabs there.
-          await chrome.tabs.group({ tabIds: op.tabIds, groupId: op.groupId })
+          // computeTabGroupSyncPlan already scopes keepers by windowId, so tabs
+          // stay in their own browser window when added to an existing group.
+          await chrome.tabs.group({ tabIds: op.tabIds as [number, ...number[]], groupId: op.groupId })
           if (!foreignGroupIds.has(op.groupId)) {
             await chrome.tabGroups.update(op.groupId, { title: op.title, color })
           }
