@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import util from 'node:util'
 import { createAdaptorServer } from '@hono/node-server'
+import { getConnInfo } from '@hono/node-server/conninfo'
 import { createNodeWebSocket } from '@hono/node-ws'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
@@ -86,6 +87,7 @@ export async function startPlayWriterCDPRelayServer({
   const emitter = new EventEmitter()
   // Lets a client tell this relay apart from one that replaced it on the same port. Also part of tab ownership keys.
   const relayInstanceId = crypto.randomUUID()
+  const extensionRecorderToken = crypto.randomBytes(24).toString('base64url')
   const store = relayState.createRelayStore()
   // A dedicated recorder client sees only the tab explicitly selected in Chrome and its frames/workers.
   const scopedRecorderClients = new Map<string, ScopedRecorderClient>()
@@ -281,6 +283,14 @@ export async function startPlayWriterCDPRelayServer({
     extensionId?: string | null
     targetSessionId?: string
   }) {
+    const targetClient = clientId ? store.getState().playwrightClients.get(clientId) : undefined
+    if (clientId) {
+      if (!targetClient) {
+        return
+      }
+    } else if (store.getState().playwrightClients.size === 0) {
+      return
+    }
     const messageToSend = source === 'server' && 'method' in message ? { ...message, __serverGenerated: true } : message
 
     // Noisy events are skipped here too: serializing each one for cdp.jsonl doubles the work per event.
@@ -343,11 +353,8 @@ export async function startPlayWriterCDPRelayServer({
       }
     }
 
-    if (clientId) {
-      const client = store.getState().playwrightClients.get(clientId)
-      if (client) {
-        safeSend(client)
-      }
+    if (targetClient) {
+      safeSend(targetClient)
     } else {
       const { playwrightClients, extensions } = store.getState()
       if (playwrightClients.size === 0) {
@@ -420,6 +427,7 @@ export async function startPlayWriterCDPRelayServer({
     store,
     emitter,
     timeouts,
+    extensionRecorderToken,
     labels,
     labelKey,
     diagnostics,
@@ -502,7 +510,7 @@ export async function startPlayWriterCDPRelayServer({
     requireTokenWhenConfigured,
     hostValidationMiddleware,
     privilegedRouteMiddleware,
-  } = createAuthMiddleware({ token, logger })
+  } = createAuthMiddleware({ token, extensionRecorderToken, store, getConnInfo, logger })
 
   const isTokenEqual = (candidate: string | null): boolean => isTokenEqualWithExpected(token, candidate)
 
@@ -629,6 +637,8 @@ export async function startPlayWriterCDPRelayServer({
         (await sessionStore.getCurrentExecutorManager()?.deleteIdleHeadlessSessions({ idleTimeoutMs: HEADLESS_IDLE_TIMEOUT_MS })) ?? []
       for (const sessionId of deleted) {
         cliRoutes.executionRuns.deleteSession(sessionId)
+        sessionStore.humanInputBySession.delete(sessionId)
+        sessionStore.sharedTabSessionIds.delete(sessionId)
         sessionStore.rememberEndedSession(sessionId, 'deleted after 30 minutes without use')
         logger?.log(pc.yellow(`[Headless] Deleted idle session ${sessionId} (idle > 30 min)`))
       }
@@ -636,6 +646,7 @@ export async function startPlayWriterCDPRelayServer({
       logger?.error('[Headless] Idle cleanup failed:', error)
     }
   }, 60_000)
+  headlessIdleInterval.unref()
 
   const relayServer: RelayServer = {
     async close() {

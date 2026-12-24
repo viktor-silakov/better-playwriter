@@ -3,6 +3,7 @@ import { CDPEventFor, ProtocolMapping } from './cdp-types.js'
 export const VERSION = 1
 
 export const INVENTORY_READY_CAPABILITY = 'inventory-ready-v1'
+export const RECORDER_AUTH_CAPABILITY = 'recorder-auth'
 
 // Browser WebSocket.close() only allows 1000 or 3000-4999. 1011 throws InvalidAccessError.
 export const EXTENSION_INVENTORY_TIMEOUT_CLOSE = 4005

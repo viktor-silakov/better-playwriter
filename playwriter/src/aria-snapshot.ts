@@ -1806,7 +1806,10 @@ export async function getAriaSnapshot({
     const renderedRefs = refs.filter((entry) => visibleRefs.has(entry.ref))
     const shortRefMap = buildShortRefMap({ refs: renderedRefs })
     const references = new Map<string, string>()
-    const documentId = axNodes.find((node) => getAxRole(node) === 'rootwebarea')?.backendDOMNodeId?.toString()
+    const documentId = (
+      axNodes.find((node) => getAxRole(node) === 'rootwebarea') ??
+      axNodes.find((node) => getAxRole(node) === 'webarea')
+    )?.backendDOMNodeId?.toString()
     if (reference && documentId && mode !== 'full') {
       for (const entry of renderedRefs) {
         if (entry.backendNodeId !== undefined) {

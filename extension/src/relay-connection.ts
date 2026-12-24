@@ -8,6 +8,7 @@ import {
   EXTENSION_INVENTORY_FAILED_CLOSE,
   EXTENSION_INVENTORY_TIMEOUT_CLOSE,
   INVENTORY_READY_CAPABILITY,
+  RECORDER_AUTH_CAPABILITY,
   REMOVED_GHOST_BROWSER_RESULT,
   TAB_ASSIGNMENT_CAPABILITY,
   normalizeTabGroupColor,
@@ -25,7 +26,7 @@ import {
   toastTab,
   updateContextMenuVisibility,
 } from './context-menus'
-import { skillRecordings, updateTabRecorderToolbar } from './toolbar-bridge'
+import { setRecorderAuthToken, skillRecordings, updateTabRecorderToolbar } from './toolbar-bridge'
 import { RELAY_HOST, RELAY_PORT, getExtensionIdentity, logger, profileInfoPromise, sendCommandWithTimeout, sleep, store } from './runtime-state'
 import {
   handleCloseTabsForKey,
@@ -278,6 +279,13 @@ export async function dispatchRelayMessage(message: any, sink: RelayMessageSink)
     return
   }
 
+  if (message.method === 'recorderAuth') {
+    if (sink.local) {
+      setRecorderAuthToken(typeof message.params?.token === 'string' ? message.params.token : null)
+    }
+    return
+  }
+
   // Tunneled relays cannot close session tabs or use Ghost Browser APIs.
   if (sink.remoteRuntime) {
     const rejection = getRemoteExtensionMethodRejection(message.method)
@@ -404,17 +412,21 @@ export class ConnectionManager {
     }
 
     // Wrap connect() with a global timeout to ensure it never hangs forever.
-    // This protects against edge cases where individual timeouts don't fire
-    // (e.g., DNS resolution hangs, AbortSignal doesn't work, etc.)
-    const GLOBAL_TIMEOUT_MS = 15000
+    // Exceeds the phase sum (5s HEAD loop + 2s identity + 5s WS open + 15s inventory handshake = 27s)
+    // so it acts purely as an outer watchdog.
+    const GLOBAL_TIMEOUT_MS = 30000
+    const attemptAbort = new AbortController()
     let globalTimeoutId: ReturnType<typeof setTimeout> | undefined
     this.connectionPromise = Promise.race([
-      this.connect(),
+      this.connect(attemptAbort.signal),
       new Promise<never>((_, reject) => {
         globalTimeoutId = setTimeout(() => {
-          // Supersede the losing connect() so its late onopen cannot clobber this.ws.
+          // Supersede and abort the losing connect() so its late onopen cannot clobber this.ws
+          // and any in-flight fetch/WebSocket closes cleanly.
           this.currentAttemptId += 1
-          reject(new Error('Connection timeout (global)'))
+          const timeoutError = new Error('Connection timeout (global)')
+          attemptAbort.abort(timeoutError)
+          reject(timeoutError)
         }, GLOBAL_TIMEOUT_MS)
       }),
     ])
@@ -429,7 +441,7 @@ export class ConnectionManager {
     }
   }
 
-  private async connect(): Promise<void> {
+  private async connect(signal: AbortSignal): Promise<void> {
     const attemptId = ++this.currentAttemptId
     logger.debug(`Waiting for server at http://${RELAY_HOST}:${RELAY_PORT}...`)
 
@@ -437,11 +449,18 @@ export class ConnectionManager {
     // Using fewer attempts since maintainLoop retries every 3 seconds anyway
     const maxAttempts = 5
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      signal.throwIfAborted()
       try {
-        await fetch(`http://${RELAY_HOST}:${RELAY_PORT}`, { method: 'HEAD', signal: AbortSignal.timeout(2000) })
+        await fetch(`http://${RELAY_HOST}:${RELAY_PORT}`, {
+          method: 'HEAD',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+        })
         logger.debug('Server is available')
         break
       } catch {
+        if (signal.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error('Connection aborted')
+        }
         if (attempt === maxAttempts - 1) {
           throw new Error('Server not available')
         }
@@ -451,6 +470,7 @@ export class ConnectionManager {
     }
 
     const identity = await getExtensionIdentity()
+    signal.throwIfAborted()
     const relayUrl = new URL(`ws://${RELAY_HOST}:${RELAY_PORT}/extension`)
     if (identity.browser) {
       relayUrl.searchParams.set('browser', identity.browser)
@@ -473,7 +493,7 @@ export class ConnectionManager {
     }
     relayUrl.searchParams.set(
       'capabilities',
-      [INVENTORY_READY_CAPABILITY, EXECUTION_BADGE_CAPABILITY, TAB_ASSIGNMENT_CAPABILITY].join(','),
+      [INVENTORY_READY_CAPABILITY, EXECUTION_BADGE_CAPABILITY, TAB_ASSIGNMENT_CAPABILITY, RECORDER_AUTH_CAPABILITY].join(','),
     )
     logger.debug('Creating WebSocket connection to:', relayUrl)
     const socket = new WebSocket(relayUrl.toString())
@@ -481,25 +501,43 @@ export class ConnectionManager {
     await new Promise<void>((resolve, reject) => {
       let settled = false
       let handshakeTimeout: ReturnType<typeof setTimeout> | null = null
-      const openTimeout = setTimeout(() => {
-        if (settled) return
-        settled = true
-        logger.debug('WebSocket connection TIMEOUT after 5 seconds')
-        try {
-          socket.close()
-        } catch {}
-        reject(new Error('Connection timeout'))
-      }, 5000)
 
-      const rejectConnection = (error: Error): void => {
-        if (settled) return
-        settled = true
+      const onAbort = () => {
+        rejectConnection(signal.reason instanceof Error ? signal.reason : new Error('Connection aborted'))
+        try {
+          socket.close(EXTENSION_INVENTORY_TIMEOUT_CLOSE, 'Connection timeout')
+        } catch {}
+      }
+
+      const cleanupTimersAndListeners = (): void => {
         clearTimeout(openTimeout)
         if (handshakeTimeout) {
           clearTimeout(handshakeTimeout)
         }
+        signal.removeEventListener('abort', onAbort)
+      }
+
+      const rejectConnection = (error: Error): void => {
+        if (settled) return
+        settled = true
+        cleanupTimersAndListeners()
         reject(error)
       }
+
+      const openTimeout = setTimeout(() => {
+        if (settled) return
+        logger.debug('WebSocket connection TIMEOUT after 5 seconds')
+        rejectConnection(new Error('Connection timeout'))
+        try {
+          socket.close()
+        } catch {}
+      }, 5000)
+
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
 
       socket.onmessage = async (event: MessageEvent) => {
         if (this.ws === socket) {
@@ -537,7 +575,7 @@ export class ConnectionManager {
             ? new Error('Extension Already In Use')
             : new Error(`WebSocket closed: ${event.reason || event.code}`)
         rejectConnection(error)
-        if (this.ws === socket && attemptId === this.currentAttemptId) {
+        if (this.ws === socket) {
           requestAssignmentResetOnSnapshot()
           // Recordings live in the relay, so they end with it.
           const recordingTargets = [...skillRecordings.keys()]
@@ -553,7 +591,7 @@ export class ConnectionManager {
         if (settled) return
         // A superseded attempt (its global timeout already fired and a newer connect()
         // started) must not install its socket as the live connection. Close and go inert.
-        if (attemptId !== this.currentAttemptId) {
+        if (attemptId !== this.currentAttemptId || signal.aborted) {
           try {
             socket.close()
           } catch {}
@@ -573,7 +611,7 @@ export class ConnectionManager {
         void completeLocalRelayHandshake(socket).then(
           () => {
             if (settled) return
-            if (attemptId !== this.currentAttemptId) {
+            if (attemptId !== this.currentAttemptId || signal.aborted) {
               try {
                 socket.close()
               } catch {}
@@ -581,9 +619,7 @@ export class ConnectionManager {
             }
             settled = true
             logger.debug('WebSocket connected')
-            if (handshakeTimeout) {
-              clearTimeout(handshakeTimeout)
-            }
+            cleanupTimersAndListeners()
             resolve()
           },
           (error) => {
@@ -598,6 +634,7 @@ export class ConnectionManager {
   }
 
   private handleClose(reason: string, code: number): void {
+    setRecorderAuthToken(null)
     clearAllExecutionBadges()
     updateContextMenuVisibility()
     // Log memory at disconnect time to help diagnose memory-related terminations

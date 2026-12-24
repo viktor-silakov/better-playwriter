@@ -325,7 +325,7 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
         if (sessionId || (conn && relayState.isRemoteExtension(conn))) {
           break
         }
-        const tab = Array.from(connectedTargets.values()).find((target) => {
+        const tab = visibleTargets().find((target) => {
           return target.targetInfo.type === 'page' && !isRestrictedTarget(target.targetInfo)
         })
         if (!tab) {

@@ -15,7 +15,7 @@ import {
   type DiagnosticRecorder,
   type ExtensionLabel,
 } from '../local-diagnostics.js'
-import { TAB_ASSIGNMENT_CAPABILITY, type ExtensionMessage } from '../protocol.js'
+import { RECORDER_AUTH_CAPABILITY, TAB_ASSIGNMENT_CAPABILITY, type ExtensionMessage } from '../protocol.js'
 import * as relayState from '../relay-state.js'
 import type { RemoteHelloMessage } from '../remote-control.js'
 import { trackEvent } from '../telemetry.js'
@@ -95,6 +95,7 @@ export type RelayExtensionSocketDeps = {
   store: ReturnType<typeof relayState.createRelayStore>
   emitter: EventEmitter
   timeouts: RelayTimeouts
+  extensionRecorderToken?: string
   labels: Map<string, ExtensionLabel>
   labelKey?: Buffer
   diagnostics?: DiagnosticRecorder
@@ -130,6 +131,7 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
     store,
     emitter,
     timeouts,
+    extensionRecorderToken,
     labels,
     labelKey,
     diagnostics,
@@ -417,6 +419,19 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
           }
         }
         startExtensionPing(connectionId)
+        const ext = store.getState().extensions.get(connectionId)
+        if (
+          ext &&
+          !relayState.isRemoteExtension(ext) &&
+          ext.capabilities.has(RECORDER_AUTH_CAPABILITY) &&
+          extensionRecorderToken
+        ) {
+          try {
+            ws.send(JSON.stringify({ method: 'recorderAuth', params: { token: extensionRecorderToken } }))
+          } catch (error) {
+            logger?.log(pc.yellow(`[Server] Failed to send recorderAuth to extension ${connectionId}: ${String(error)}`))
+          }
+        }
         logger?.log(`Extension connected (${connectionId})${initialInfo.headless ? ' (headless browser: fast input)' : ''}`)
         trackEvent('extension_connected', {
           browser: initialInfo.browser || 'unknown',

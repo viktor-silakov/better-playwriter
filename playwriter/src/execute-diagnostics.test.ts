@@ -244,6 +244,51 @@ describe('relay execute timeout attribution with a synthetic driver', () => {
     ])
   })
 
+  it('aborts a hanging connectOverCDP on execute timeout without wedging operationTail and closes late abandoned browsers', async () => {
+    const abandoned = Promise.withResolvers<{
+      on: (event: string, cb: () => void) => void
+      contexts: () => Array<typeof context>
+      close: () => Promise<void>
+    }>()
+    let onDisconnected: (() => void) | undefined
+    const abandonedClose = vi.fn(async () => {
+      onDisconnected?.()
+    })
+    fixture.connectOverCDP.mockImplementationOnce(() => abandoned.promise)
+    const sessionId = await newSession()
+
+    expect(await execute({ sessionId, code: 'return 1', timeout: 50 })).toMatchObject({
+      isError: true, executionOutcome: 'not_sent', execution: { state: 'failed', executionOutcome: 'not_sent' },
+    })
+    expect(await recentProblems()).toMatchObject([
+      { op: 'execute', outcome: 'timeout', terminalStage: 'connection', requestedTimeoutBucket: '<10s' },
+    ])
+
+    // Subsequent execute runs cleanly through operationTail once connectOverCDP works again.
+    expect(await execute({ sessionId, code: 'return 2' })).toMatchObject({
+      isError: false,
+      text: '[return value] 2',
+      execution: { state: 'completed' },
+    })
+
+    abandoned.resolve({
+      on: (event, cb) => {
+        if (event === 'disconnected') onDisconnected = cb
+      },
+      contexts: () => [context],
+      close: abandonedClose,
+    })
+    await vi.waitFor(() => expect(abandonedClose).toHaveBeenCalledTimes(1))
+
+    // Late close of the abandoned browser must not clear the active session connection.
+    expect(await execute({ sessionId, code: 'return 3' })).toMatchObject({
+      isError: false,
+      text: '[return value] 3',
+      execution: { state: 'completed' },
+    })
+    expect(fixture.connectOverCDP).toHaveBeenCalledTimes(2)
+  })
+
   it('uses the configured default and gives an explicit client budget precedence', async () => {
     vi.stubEnv('BETTER_PLAYWRITER_EXEC_TIMEOUT', '90000')
     fixture.connectOverCDP.mockRejectedValueOnce(timeoutError()).mockRejectedValueOnce(timeoutError())

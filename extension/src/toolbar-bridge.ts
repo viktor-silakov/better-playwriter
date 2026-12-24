@@ -22,6 +22,11 @@ export function configureToolbarBridge(nextDeps: ToolbarBridgeDeps): void {
 // The toolbar controls only the recording it started in this tab.
 export const skillRecordings = new Map<string, string>()
 export const skillRecordingStarts = new Set<string>()
+let recorderAuthToken: string | null = null
+
+export function setRecorderAuthToken(token: string | null): void {
+  recorderAuthToken = token
+}
 
 // Inject the in-page toolbar into the ISOLATED world (best-effort: silently
 // fails on restricted pages like chrome:// or about:blank)
@@ -121,7 +126,10 @@ export async function startSkillRecording(tabId: number): Promise<void> {
     const { installId } = await getExtensionIdentity()
     const response = await fetch(`http://${RELAY_HOST}:${RELAY_PORT}/recorder/tab/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(recorderAuthToken ? { Authorization: `Bearer ${recorderAuthToken}` } : {}),
+      },
       body: JSON.stringify({ installId, targetId }),
     })
     const result = (await response.json().catch(() => {
@@ -154,7 +162,10 @@ export async function stopSkillRecording(tabId: number): Promise<void> {
     const { installId } = await getExtensionIdentity()
     const response = await fetch(`http://${RELAY_HOST}:${RELAY_PORT}/recorder/tab/stop`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(recorderAuthToken ? { Authorization: `Bearer ${recorderAuthToken}` } : {}),
+      },
       body: JSON.stringify({ installId, targetId, recordingId }),
     })
     const result = (await response.json()) as { recordingId?: string; error?: string }

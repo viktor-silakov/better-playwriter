@@ -1619,15 +1619,27 @@ export class PlaywrightExecutor {
     return !!this.cdpConfig.headless
   }
 
-  private connectToBrowser(): Promise<{ browser: Browser; context: BrowserContext }> {
+  private connectToBrowser({
+    timeout,
+    signal,
+    onDisconnected,
+    onExtensionVersion,
+  }: {
+    timeout?: number
+    signal?: AbortSignal
+    onDisconnected?: () => void
+    onExtensionVersion?: (playwriterVersion: string | null) => void
+  } = {}): Promise<{ browser: Browser; context: BrowserContext }> {
     return connectToBrowser({
       owner: this,
       cdpConfig: this.cdpConfig,
       patchright: this.patchright,
       logger: this.logger,
       setupPageListeners: (page) => this.setupPageListeners(page),
-      onDisconnected: () => this.clearConnectionState(),
-      onExtensionVersion: (playwriterVersion) => this.warnIfExtensionOutdated(playwriterVersion),
+      onDisconnected: onDisconnected ?? (() => this.clearConnectionState()),
+      onExtensionVersion: onExtensionVersion ?? ((playwriterVersion) => this.warnIfExtensionOutdated(playwriterVersion)),
+      timeout,
+      signal,
     })
   }
 
@@ -1644,19 +1656,104 @@ export class PlaywrightExecutor {
     await closeSharedHeadlessBrowser()
   }
 
-  private async ensureConnection(): Promise<{ browser: Browser; context: BrowserContext }> {
+  private async ensureConnection({
+    timeout,
+    signal,
+  }: {
+    timeout?: number
+    signal?: AbortSignal
+  } = {}): Promise<{ browser: Browser; context: BrowserContext }> {
     // In headless mode, check that this session's browser is still alive.
     const browserAlive = this.isHeadlessMode() ? this.browser?.isConnected() : true
     if (this.isConnected && this.browser && this.context && browserAlive) {
       return { browser: this.browser, context: this.context }
     }
 
-    const { browser, context } = await this.connectToBrowser()
-    this.browser = browser
-    this.context = context
-    this.isConnected = true
+    if (signal?.aborted) {
+      throw new ExecuteCancelledError()
+    }
 
-    return { browser, context }
+    let abandoned = false
+    const attemptController = new AbortController()
+    let onCallerAbort: (() => void) | undefined
+    if (signal) {
+      onCallerAbort = () => attemptController.abort(signal.reason)
+      signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+
+    const connectPromise = this.connectToBrowser({
+      timeout,
+      signal: attemptController.signal,
+      onDisconnected: () => {
+        if (!abandoned) {
+          this.clearConnectionState()
+        }
+      },
+      onExtensionVersion: (playwriterVersion) => {
+        if (!abandoned) {
+          this.warnIfExtensionOutdated(playwriterVersion)
+        }
+      },
+    })
+    // Prevent unhandledRejection if connectPromise rejects after losing the race.
+    connectPromise.catch(() => {})
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onRaceAbort: (() => void) | undefined
+    try {
+      const { browser, context } = await Promise.race([
+        connectPromise,
+        new Promise<never>((_, reject) => {
+          if (timeout !== undefined) {
+            timer = setTimeout(() => {
+              reject(new CodeExecutionTimeoutError(timeout))
+            }, Math.max(1, timeout))
+          }
+          if (signal) {
+            onRaceAbort = () => {
+              reject(new ExecuteCancelledError())
+            }
+            if (signal.aborted) {
+              onRaceAbort()
+              return
+            }
+            signal.addEventListener('abort', onRaceAbort, { once: true })
+          }
+        }),
+      ])
+
+      this.browser = browser
+      this.context = context
+      this.isConnected = true
+
+      return { browser, context }
+    } catch (error) {
+      abandoned = true
+      attemptController.abort(error instanceof Error ? error : new Error(String(error)))
+      void connectPromise.then(
+        ({ browser, context }) => {
+          if (this.isHeadlessMode()) {
+            // If a newer execute already re-established a headless context on this owner,
+            // only close the abandoned context so we do not remove the live owner.
+            if (this.isConnected && this.context) {
+              return context.close().catch(() => {})
+            }
+            return releaseHeadlessContext({ owner: this, context, logger: this.logger }).catch(() => {})
+          }
+          return browser.close().catch(() => {})
+        },
+        () => {},
+      )
+      throw error
+    } finally {
+      clearTimeout(timer)
+      if (onCallerAbort) {
+        signal?.removeEventListener('abort', onCallerAbort)
+      }
+      if (onRaceAbort) {
+        signal?.removeEventListener('abort', onRaceAbort)
+      }
+    }
   }
 
   /** Used by the action recorder (`better-playwriter recorder`) to attach
@@ -1769,9 +1866,10 @@ export class PlaywrightExecutor {
     let scriptStarted = false
     const timing = diagnostics && { record: diagnostics.record, actionTimeouts: new WeakMap<object, BrowserAction>() }
     let scriptStartedAt = 0
+    let remainingTimeout = Math.max(1, timeout)
     // Bot challenge checks use what is left of the execute timeout, so they never extend a successful call.
     const challengeDeadline = () => {
-      return Math.min(scriptStartedAt + timeout, Date.now() + MAX_CHALLENGE_WAIT_MS)
+      return Math.min(scriptStartedAt + remainingTimeout, Date.now() + MAX_CHALLENGE_WAIT_MS)
     }
 
     try {
@@ -1782,11 +1880,13 @@ export class PlaywrightExecutor {
       phase = undefined
       onStart?.()
       phase = 'connection'
-      const { context } = await this.ensureConnection()
+      const connectStartedAt = Date.now()
+      const { context } = await this.ensureConnection({ timeout: Math.max(1, timeout), signal })
       phase = undefined
       if (signal?.aborted) {
         throw new ExecuteCancelledError()
       }
+      remainingTimeout = Math.max(1, timeout - (Date.now() - connectStartedAt))
       context.setDefaultTimeout(actionTimeoutFor(timeout))
       context.setDefaultNavigationTimeout(navigationTimeoutFor(timeout))
       this.logger.log('Executing code:', code)
@@ -2726,7 +2826,7 @@ export class PlaywrightExecutor {
             run: () => {
               scriptStarted = true
               try {
-                return script.runInContext(vmContext, { timeout, displayErrors: true })
+                return script.runInContext(vmContext, { timeout: remainingTimeout, displayErrors: true })
               } catch (error) {
                 // The VM's synchronous deadline throws here. Script rejections arrive through its Promise.
                 synchronousVmError = error
@@ -2748,7 +2848,7 @@ export class PlaywrightExecutor {
                 const error = new CodeExecutionTimeoutError(timeout)
                 scriptWatchdogError = error
                 stop(error)
-              }, timeout)
+              }, remainingTimeout)
               onCallerAbort = () => {
                 stop(new ExecuteCancelledError())
               }

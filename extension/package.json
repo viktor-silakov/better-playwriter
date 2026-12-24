@@ -11,7 +11,7 @@
   },
   "license": "Apache-2.0",
   "scripts": {
-    "build": "tsc --project . && vite build --config vite.config.mts && tsx scripts/download-prism.ts",
+    "build": "tsc --project . && vite build --config vite.config.mts",
     "reload": "bun run build && open -a 'Google Chrome' 'chrome://extensions/'",
     "watch": "vite build --watch --config vite.config.mts",
     "clean": "rm -rf dist"

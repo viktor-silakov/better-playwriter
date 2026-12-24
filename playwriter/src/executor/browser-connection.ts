@@ -23,6 +23,8 @@ export interface ConnectToBrowserDeps {
   setupPageListeners: (page: Page) => void
   onDisconnected: () => void
   onExtensionVersion: (playwriterVersion: string | null) => void
+  timeout?: number
+  signal?: AbortSignal
 }
 
 let sharedHeadlessBrowser: Browser | null = null
@@ -40,7 +42,7 @@ async function setDeviceScaleFactorForMacOS(context: BrowserContext): Promise<vo
   options.deviceScaleFactor = 2
 }
 
-async function checkExtensionStatus(cdpConfig: CdpConfig): Promise<ExtensionStatus> {
+async function checkExtensionStatus(cdpConfig: CdpConfig, signal?: AbortSignal): Promise<ExtensionStatus> {
   const { host = '127.0.0.1', port = getRelayPort(), extensionId, token } = cdpConfig
   const { httpBaseUrl } = parseRelayHost(host, port)
   const notConnected: ExtensionStatus = { connected: false, activeTargets: 0, playwriterVersion: null }
@@ -49,15 +51,16 @@ async function checkExtensionStatus(cdpConfig: CdpConfig): Promise<ExtensionStat
   if (effectiveToken) {
     headers['Authorization'] = `Bearer ${effectiveToken}`
   }
+  const requestSignal = () => (signal ? AbortSignal.any([AbortSignal.timeout(2000), signal]) : AbortSignal.timeout(2000))
   try {
     if (extensionId) {
       const response = await fetch(`${httpBaseUrl}/extensions/status`, {
-        signal: AbortSignal.timeout(2000),
+        signal: requestSignal(),
         headers,
       })
       if (!response.ok) {
         const fallback = await fetch(`${httpBaseUrl}/extension/status`, {
-          signal: AbortSignal.timeout(2000),
+          signal: requestSignal(),
           headers,
         })
         if (!fallback.ok) {
@@ -87,7 +90,7 @@ async function checkExtensionStatus(cdpConfig: CdpConfig): Promise<ExtensionStat
     }
 
     const response = await fetch(`${httpBaseUrl}/extension/status`, {
-      signal: AbortSignal.timeout(2000),
+      signal: requestSignal(),
       headers,
     })
     if (!response.ok) {
@@ -99,30 +102,69 @@ async function checkExtensionStatus(cdpConfig: CdpConfig): Promise<ExtensionStat
   }
 }
 
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return sleep(ms)
+  }
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** Remote dials drop and retry; wait instead of showing the local-extension error. */
-async function requireConnectedExtension(cdpConfig: CdpConfig): Promise<ExtensionStatus> {
-  let status = await checkExtensionStatus(cdpConfig)
+async function requireConnectedExtension(
+  cdpConfig: CdpConfig,
+  { timeout, signal }: { timeout?: number; signal?: AbortSignal } = {},
+): Promise<ExtensionStatus> {
+  signal?.throwIfAborted()
+  let status = await checkExtensionStatus(cdpConfig, signal)
+  signal?.throwIfAborted()
   const remote = isRemoteExtensionKey(cdpConfig.extensionId || '')
   if (!status.connected && remote) {
-    const deadline = Date.now() + 8000
+    const deadline = Date.now() + Math.min(8000, timeout ?? 8000)
     while (!status.connected && Date.now() < deadline) {
-      await sleep(200)
-      status = await checkExtensionStatus(cdpConfig)
+      signal?.throwIfAborted()
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        break
+      }
+      await sleepWithSignal(Math.min(200, remaining), signal)
+      signal?.throwIfAborted()
+      status = await checkExtensionStatus(cdpConfig, signal)
     }
   }
+  signal?.throwIfAborted()
   if (!status.connected) {
     throw new Error(remote ? REMOTE_EXTENSION_NOT_CONNECTED_ERROR : EXTENSION_NOT_CONNECTED_ERROR)
   }
   return status
 }
 
-async function getOrLaunchHeadlessBrowser(): Promise<Browser> {
+async function getOrLaunchHeadlessBrowser({
+  timeout,
+  signal,
+}: {
+  timeout?: number
+  signal?: AbortSignal
+} = {}): Promise<Browser> {
+  signal?.throwIfAborted()
   if (sharedHeadlessBrowser?.isConnected()) {
     return sharedHeadlessBrowser
   }
 
   if (sharedHeadlessBrowserPromise) {
-    return sharedHeadlessBrowserPromise
+    const browser = await sharedHeadlessBrowserPromise
+    signal?.throwIfAborted()
+    return browser
   }
 
   const launchPromise = (async () => {
@@ -137,6 +179,7 @@ async function getOrLaunchHeadlessBrowser(): Promise<Browser> {
       // except as root on Linux (Docker), where Chromium cannot start sandboxed.
       chromiumSandbox: !(process.platform === 'linux' && process.getuid?.() === 0),
       executablePath,
+      ...(timeout !== undefined ? { timeout } : {}),
     })
 
     browser.on('disconnected', () => {
@@ -155,7 +198,9 @@ async function getOrLaunchHeadlessBrowser(): Promise<Browser> {
 
   sharedHeadlessBrowserPromise = launchPromise
   try {
-    return await launchPromise
+    const browser = await launchPromise
+    signal?.throwIfAborted()
+    return browser
   } catch (error) {
     sharedHeadlessBrowserPromise = null
     throw error
@@ -180,14 +225,21 @@ export async function closeSharedHeadlessBrowser(): Promise<void> {
 export async function connectHeadlessBrowser({
   owner,
   setupPageListeners,
+  timeout,
+  signal,
 }: {
   owner: object
   setupPageListeners: (page: Page) => void
+  timeout?: number
+  signal?: AbortSignal
 }): Promise<{ browser: Browser; context: BrowserContext }> {
-  const browser = await getOrLaunchHeadlessBrowser()
+  signal?.throwIfAborted()
+  const browser = await getOrLaunchHeadlessBrowser({ timeout, signal })
+  signal?.throwIfAborted()
 
   const context = await browser.newContext()
   try {
+    signal?.throwIfAborted()
     context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
     context.setDefaultNavigationTimeout(10000)
 
@@ -196,6 +248,7 @@ export async function connectHeadlessBrowser({
     })
 
     await setDeviceScaleFactorForMacOS(context)
+    signal?.throwIfAborted()
 
     headlessOwners.add(owner)
     return { browser, context }
@@ -226,6 +279,57 @@ export async function releaseHeadlessContext({
   }
 }
 
+async function attachConnectedBrowser({
+  browser,
+  logger,
+  setupPageListeners,
+  onDisconnected,
+  signal,
+}: {
+  browser: Browser
+  logger: ExecutorLogger
+  setupPageListeners: (page: Page) => void
+  onDisconnected: () => void
+  signal?: AbortSignal
+}): Promise<{ browser: Browser; context: BrowserContext }> {
+  if (signal?.aborted) {
+    await browser.close().catch(() => {})
+    signal.throwIfAborted()
+  }
+
+  browser.on('disconnected', () => {
+    logger.log('Browser disconnected, clearing connection state')
+    onDisconnected()
+  })
+
+  const contexts = browser.contexts()
+  const context = contexts.length > 0 ? contexts[0] : await browser.newContext()
+  if (signal?.aborted) {
+    await browser.close().catch(() => {})
+    signal.throwIfAborted()
+  }
+
+  // Action timeout (click, fill, hover, etc.) is longer to tolerate slower
+  // SPA/Turbo navigations and post-click settling on real sites.
+  // Navigation timeout (goto, reload) remains separate.
+  context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
+  context.setDefaultNavigationTimeout(10000)
+
+  context.on('page', (page) => {
+    setupPageListeners(page)
+  })
+
+  context.pages().forEach((p) => setupPageListeners(p))
+
+  await setDeviceScaleFactorForMacOS(context)
+  if (signal?.aborted) {
+    await browser.close().catch(() => {})
+    signal.throwIfAborted()
+  }
+
+  return { browser, context }
+}
+
 /**
  * Connect to Chrome and set up the context. Shared by ensureConnection and reset.
  * Never opens a tab: the sandbox has no default page, code creates or picks its own.
@@ -241,68 +345,38 @@ export async function connectToBrowser({
   setupPageListeners,
   onDisconnected,
   onExtensionVersion,
+  timeout,
+  signal,
 }: ConnectToBrowserDeps): Promise<{ browser: Browser; context: BrowserContext }> {
+  signal?.throwIfAborted()
+
   // Headless mode: launch Chrome directly via Playwright (no extension, no relay CDP routing)
   if (cdpConfig.headless) {
-    return connectHeadlessBrowser({ owner, setupPageListeners })
+    return connectHeadlessBrowser({ owner, setupPageListeners, timeout, signal })
   }
 
   if (cdpConfig.directCdpUrl) {
     // Direct CDP: connect straight to Chrome, no relay or extension needed
     const chromium = await getChromium({ patchright })
-    const browser = await chromium.connectOverCDP(cdpConfig.directCdpUrl)
-
-    browser.on('disconnected', () => {
-      logger.log('Browser disconnected, clearing connection state')
-      onDisconnected()
-    })
-
-    const contexts = browser.contexts()
-    const context = contexts.length > 0 ? contexts[0] : await browser.newContext()
-
-    context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
-    context.setDefaultNavigationTimeout(10000)
-
-    context.on('page', (page) => {
-      setupPageListeners(page)
-    })
-
-    context.pages().forEach((p) => setupPageListeners(p))
-
-    await setDeviceScaleFactorForMacOS(context)
-
-    return { browser, context }
+    signal?.throwIfAborted()
+    const browser =
+      timeout !== undefined
+        ? await chromium.connectOverCDP(cdpConfig.directCdpUrl, { timeout })
+        : await chromium.connectOverCDP(cdpConfig.directCdpUrl)
+    return attachConnectedBrowser({ browser, logger, setupPageListeners, onDisconnected, signal })
   }
 
   // Extension mode: check status first for better error messages
-  const extensionStatus = await requireConnectedExtension(cdpConfig)
+  const extensionStatus = await requireConnectedExtension(cdpConfig, { timeout, signal })
+  signal?.throwIfAborted()
   onExtensionVersion(extensionStatus.playwriterVersion)
 
   const cdpUrl = getCdpUrl({ ...cdpConfig, patchright })
   const chromium = await getChromium({ patchright })
-  const browser = await chromium.connectOverCDP(cdpUrl)
-
-  browser.on('disconnected', () => {
-    logger.log('Browser disconnected, clearing connection state')
-    onDisconnected()
-  })
-
-  const contexts = browser.contexts()
-  const context = contexts.length > 0 ? contexts[0] : await browser.newContext()
-
-  // Action timeout (click, fill, hover, etc.) is longer to tolerate slower
-  // SPA/Turbo navigations and post-click settling on real sites.
-  // Navigation timeout (goto, reload) remains separate.
-  context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
-  context.setDefaultNavigationTimeout(10000)
-
-  context.on('page', (page) => {
-    setupPageListeners(page)
-  })
-
-  context.pages().forEach((p) => setupPageListeners(p))
-
-  await setDeviceScaleFactorForMacOS(context)
-
-  return { browser, context }
+  signal?.throwIfAborted()
+  const browser =
+    timeout !== undefined
+      ? await chromium.connectOverCDP(cdpUrl, { timeout })
+      : await chromium.connectOverCDP(cdpUrl)
+  return attachConnectedBrowser({ browser, logger, setupPageListeners, onDisconnected, signal })
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import type { Hono, MiddlewareHandler } from 'hono'
+import type { GetConnInfo } from 'hono/conninfo'
 import pc from 'picocolors'
 import type {
   DiagnosticOutcome,
@@ -7,6 +8,7 @@ import type {
   ExecuteDiagnosticFields,
   ExtensionLabel,
 } from '../local-diagnostics.js'
+import { RECORDER_AUTH_CAPABILITY } from '../protocol.js'
 import * as relayState from '../relay-state.js'
 import { EXTENSION_IDS, VERSION } from '../utils.js'
 
@@ -99,9 +101,15 @@ export function hasValidToken(
 
 export function createAuthMiddleware({
   token,
+  extensionRecorderToken,
+  store,
+  getConnInfo,
   logger,
 }: {
   token?: string
+  extensionRecorderToken?: string
+  store?: ReturnType<typeof relayState.createRelayStore>
+  getConnInfo?: GetConnInfo
   logger?: { log(...args: any[]): void; error(...args: any[]): void }
 }) {
   const requireTokenWhenConfigured: MiddlewareHandler<RelayAppEnv> = async (c, next) => {
@@ -185,6 +193,38 @@ export function createAuthMiddleware({
     // attach the token themselves — they read PLAYWRITER_TOKEN from env, which
     // the `serve` command sets at startup.
     if (token && !hasValidToken(token, c)) {
+      const isTabRecorderToggle = c.req.path === '/recorder/tab/start' || c.req.path === '/recorder/tab/stop'
+      if (isTabRecorderToggle && isOurExtensionOrigin(c.req.header('origin'))) {
+        if (extensionRecorderToken && hasValidToken(extensionRecorderToken, c)) {
+          return next()
+        }
+        const hostAllowed = ALLOWED_HOSTS.has(parseHostname(c.req.header('host')) ?? '')
+        let remoteAddress: string | undefined
+        try {
+          remoteAddress = getConnInfo?.(c)?.remote?.address
+        } catch {
+          remoteAddress = undefined
+        }
+        const isLoopback = remoteAddress === '127.0.0.1' || remoteAddress === '::1'
+        const hasForwardingHeaders = Boolean(
+          c.req.header('x-forwarded-for') ||
+            c.req.header('x-forwarded-host') ||
+            c.req.header('forwarded') ||
+            c.req.header('cf-connecting-ip'),
+        )
+        if (hostAllowed && isLoopback && !hasForwardingHeaders && store) {
+          const body = (await c.req.raw.clone().json().catch(() => null)) as { installId?: unknown } | null
+          const installId = typeof body?.installId === 'string' && body.installId ? body.installId : null
+          const matchedExt = installId
+            ? relayState
+                .getLocalExtensions(store.getState())
+                .find((entry) => entry.info.installId === installId && entry.ws)
+            : undefined
+          if (matchedExt && !matchedExt.capabilities.has(RECORDER_AUTH_CAPABILITY)) {
+            return next()
+          }
+        }
+      }
       logger?.log(pc.red(`Rejecting ${c.req.path}: invalid or missing token`))
       return c.text('Unauthorized', 401)
     }

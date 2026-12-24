@@ -153,7 +153,8 @@ export function createRelayVirtualization({
   // contexts tracked from events, replayed to them only.
   // holders: clients that enabled Runtime and did not disable it. Runtime.disable reaches
   // Chrome only from the last holder (Patchright turns Runtime on only to read logs).
-  // Disconnected clients stop holding it, but Runtime stays on until someone disables it.
+  // Disconnected clients stop holding it, and when the last holder disconnects,
+  // Runtime.disable is sent to Chrome.
   const runtimes = new Map<
     string,
     {
@@ -221,8 +222,26 @@ export function createRelayVirtualization({
   }
 
   function releaseClientRuntimes(clientId: string): void {
-    for (const runtime of runtimes.values()) {
-      runtime.holders.delete(clientId)
+    for (const [key, runtime] of runtimes.entries()) {
+      if (!runtime.holders.delete(clientId) || runtime.holders.size > 0) {
+        continue
+      }
+      runtimes.delete(key)
+      const [extensionId, sessionId] = key.split('\0')
+      runtime.enabled
+        .then(() => {
+          if (runtimes.has(key)) {
+            return
+          }
+          return sendToExtension({
+            extensionId,
+            method: 'forwardCDPCommand',
+            params: { sessionId, method: 'Runtime.disable', params: {} },
+          })
+        })
+        .catch((error) => {
+          logger?.log(pc.yellow(`[Server] Failed to disable Runtime for ${sessionId}: ${String(error)}`))
+        })
     }
   }
 

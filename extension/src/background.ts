@@ -3,7 +3,7 @@
 declare const __PLAYWRITER_OPEN_WELCOME_PAGE__: boolean
 
 import type { ExtensionState } from './types'
-import { autoAttachMaskForUrl, readAutoAttachSettings } from 'better-playwriter/src/auto-attach-rules'
+import { readAutoAttachSettings } from 'better-playwriter/src/auto-attach-rules'
 import { buildRemoteControlPrompt } from 'better-playwriter/src/remote-control'
 import { tabSessionIds, endTabSession } from './session-reattach'
 import { clearExecutionBadge, pruneExecutionBadges, updateAllIcons, updateIconsForStoreChange, updateTabIcon } from './icons'
@@ -19,6 +19,7 @@ import {
   pausedAutoAttachTabs,
   refreshAutomaticTabs,
   saveAutoAttachPauses,
+  shouldCheckAutoAttachForUrl,
   syncAutomaticTab,
   updateAutoAttachSettings,
 } from './auto-attach'
@@ -511,7 +512,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     !isRemoteActive() &&
     !tab.incognito &&
     (changeInfo.status === 'complete' || urlChanged) &&
-    (automatic || (!store.getState().tabs.has(tabId) && !isRestrictedUrl(tab.url) && autoAttachMaskForUrl(tab.url)))
+    (automatic || (!store.getState().tabs.has(tabId) && shouldCheckAutoAttachForUrl(tab.url)))
   ) {
     void Promise.all([debuggerStartup, autoAttachPausesReady])
       .then(async () => syncAutomaticTab(tabId, await loadAutoAttachSettings()))

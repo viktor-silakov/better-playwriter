@@ -41,17 +41,45 @@ export const autoAttachPausesReady = withTimeout(chrome.storage.session.get(AUTO
     }
   })
 export let autoAttachSettingsQueue: Promise<void> = Promise.resolve()
+let cachedAutoAttachSettings: AutoAttachSettings | null = null
+
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName === 'local' && AUTO_ATTACH_STORAGE_KEY in changes) {
+    cachedAutoAttachSettings = readAutoAttachSettings(changes[AUTO_ATTACH_STORAGE_KEY]?.newValue)
+  }
+})
 
 export async function loadAutoAttachSettings(): Promise<AutoAttachSettings> {
+  if (cachedAutoAttachSettings !== null) {
+    return cachedAutoAttachSettings
+  }
   const values = await chrome.storage.local.get(AUTO_ATTACH_STORAGE_KEY)
-  return readAutoAttachSettings(values[AUTO_ATTACH_STORAGE_KEY])
+  const parsed = readAutoAttachSettings(values[AUTO_ATTACH_STORAGE_KEY])
+  if (cachedAutoAttachSettings === null) {
+    cachedAutoAttachSettings = parsed
+  }
+  return cachedAutoAttachSettings
+}
+
+export function shouldCheckAutoAttachForUrl(url?: string): boolean {
+  if (!url || isRestrictedUrl(url)) return false
+  if (cachedAutoAttachSettings === null) return Boolean(autoAttachMaskForUrl(url))
+  return matchesAutoAttachMask(url, cachedAutoAttachSettings.masks)
 }
 
 export function updateAutoAttachSettings(update: (settings: AutoAttachSettings) => AutoAttachSettings): Promise<void> {
   const write = autoAttachSettingsQueue.then(async () => {
     const current = await loadAutoAttachSettings()
     const next = update(current)
-    if (next !== current) await chrome.storage.local.set({ [AUTO_ATTACH_STORAGE_KEY]: next })
+    if (next !== current) {
+      try {
+        await chrome.storage.local.set({ [AUTO_ATTACH_STORAGE_KEY]: next })
+        cachedAutoAttachSettings = next
+      } catch (error) {
+        cachedAutoAttachSettings = null
+        throw error
+      }
+    }
   })
   autoAttachSettingsQueue = write.catch(() => {})
   return write

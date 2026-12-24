@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import type { Page } from '@xmorse/playwright-core'
 import type { Protocol } from 'devtools-protocol'
+import type { ICDPSession } from './cdp-session.js'
 import {
   buildRawSnapshotTree,
   buildSnapshotLines,
@@ -7,6 +9,7 @@ import {
   filterInteractiveSnapshotTree,
   collapseLongOptionLists,
   finalizeSnapshotOutput,
+  getAriaSnapshot,
   mergeAdjacentText,
   type SnapshotNode,
 } from './aria-snapshot.js'
@@ -753,5 +756,94 @@ describe('snapshot text and option lists', () => {
     ])
     const short: SnapshotNode[] = options.slice(0, 5)
     expect(collapseLongOptionLists([{ role: 'combobox', name: 'Size', children: short }])[0]!.children).toHaveLength(5)
+  })
+
+  it('emits @eN short refs when the AX document root has role WebArea (child frame)', async () => {
+    const mainFrame = {
+      frameId: () => 'frame-1',
+      page: () => page,
+    }
+    const page = {
+      mainFrame: () => mainFrame,
+    } as unknown as Page
+
+    const cdp: ICDPSession = {
+      send: vi.fn(async (method: string) => {
+        if (method === 'Page.createIsolatedWorld') {
+          return { executionContextId: 1 }
+        }
+        if (method === 'Runtime.evaluate') {
+          return { result: { type: 'undefined' } }
+        }
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [
+              {
+                nodeId: '1',
+                ignored: false,
+                role: roleValue('WebArea'),
+                backendDOMNodeId: 100 as Protocol.DOM.BackendNodeId,
+                childIds: ['2'],
+              },
+              {
+                nodeId: '2',
+                parentId: '1',
+                ignored: false,
+                role: roleValue('button'),
+                name: nameValue('Submit'),
+                backendDOMNodeId: 101 as Protocol.DOM.BackendNodeId,
+              },
+            ],
+          }
+        }
+        if (method === 'DOM.getFlattenedDocument') {
+          return {
+            nodes: [
+              {
+                nodeId: 1 as Protocol.DOM.NodeId,
+                backendNodeId: 100 as Protocol.DOM.BackendNodeId,
+                nodeType: 9,
+                nodeName: '#document',
+                localName: '',
+                nodeValue: '',
+              },
+              {
+                nodeId: 2 as Protocol.DOM.NodeId,
+                parentId: 1 as Protocol.DOM.NodeId,
+                backendNodeId: 101 as Protocol.DOM.BackendNodeId,
+                nodeType: 1,
+                nodeName: 'BUTTON',
+                localName: 'button',
+                nodeValue: '',
+                attributes: [],
+              },
+            ],
+          }
+        }
+        return {}
+      }) as ICDPSession['send'],
+      on: vi.fn(),
+      off: vi.fn(),
+      detach: vi.fn(async () => {}),
+    }
+
+    const reference = vi.fn(() => 'e1')
+    const result = await getAriaSnapshot({
+      page,
+      mode: 'interactive',
+      reference,
+      cdp,
+    })
+
+    expect(reference).toHaveBeenCalledTimes(1)
+    expect(reference).toHaveBeenCalledWith(
+      expect.objectContaining({
+        frame: mainFrame,
+        documentId: '100',
+        backendNodeId: 101,
+      }),
+    )
+    expect(result.snapshot).toContain('@e1')
+    expect(result.refs[0]?.shortRef).toBe('e1')
   })
 })
