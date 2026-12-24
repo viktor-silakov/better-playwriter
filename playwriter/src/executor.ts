@@ -1279,8 +1279,7 @@ function describeBarChanges(before: Record<string, string>, after: Record<string
 
 /** What an action can change that the agent would check next: the address, dialogs, status lines, focus. */
 async function capturePageActionState(page: Page): Promise<PageActionState> {
-  const styles = evaluateIsolated({ target: page, fn: readInlineStyles }).catch(() => undefined) as Promise<Record<string, string> | undefined>
-  const state = (await evaluateIsolated({
+  return (await evaluateIsolated({
     target: page,
     fn: () => {
       const doc = (globalThis as any).document
@@ -1346,14 +1345,38 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
       let shadowText = 0
       let count = 0
       let frameText = 0
-      const visit = (root: any) => {
+      const styles: Record<string, string> = {}
+      const seenStyles = new Map<string, number>()
+      let stylesLeft = 400
+      const styleName = (el: any) => {
+        const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : ''
+        return el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls)
+      }
+      const hashDigitsFolded = (raw: string, limit: number, seed: number) => {
+        let h = seed
+        const end = Math.min(raw.length, limit)
+        for (let index = 0; index < end; index++) {
+          const ch = raw.charCodeAt(index)
+          h = (h * 31 + (ch >= 48 && ch <= 57 ? 48 : ch)) | 0
+        }
+        return h
+      }
+      const visit = (root: any, stylePrefix: string, collectStyles: boolean) => {
         // The tool's own elements (the ghost cursor moves with every click) are not the page's change.
         const own = [...root.querySelectorAll('[id^="__playwriter"]')]
         for (const element of root.querySelectorAll('*') as any) {
-          if (own.some((node: any) => node.contains(element))) continue
+          if (own.length && own.some((node: any) => node.contains(element))) continue
           count++
           if (typeof element.className === 'string') classes += element.className.length
-          let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (element.getAttribute('style')?.length ?? 0) * 4
+          const styleAttr = element.getAttribute('style')
+          if (collectStyles && styleAttr !== null && stylesLeft > 0) {
+            stylesLeft--
+            const base = stylePrefix + styleName(element)
+            const n = seenStyles.get(base) ?? 0
+            seenStyles.set(base, n + 1)
+            styles[n ? `${base}[${n}]` : base] = String(styleAttr).trim().slice(0, 120)
+          }
+          let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (styleAttr?.length ?? 0) * 4
           // With no attributes and a zero mark, each step below would still produce zero.
           if (mark || element.hasAttributes()) {
             for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) {
@@ -1363,7 +1386,7 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
           marks = (marks * 31 + mark) % 2147483647
           if (element.shadowRoot) {
             shadowText += element.shadowRoot.textContent?.length ?? 0
-            visit(element.shadowRoot)
+            visit(element.shadowRoot, collectStyles ? `${stylePrefix}${styleName(element)} shadow > ` : '', collectStyles)
           }
           // A frame from the same site: a click inside it changes its document, not the page's.
           if (element.tagName === 'IFRAME') {
@@ -1372,20 +1395,18 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
               inner = element.contentDocument
             } catch {}
             if (inner?.body) {
-              const frameBody = String(inner.body.textContent ?? '').slice(0, 100000).replace(/\d/g, '0')
-              for (let index = 0; index < frameBody.length; index++) frameText = (frameText * 31 + frameBody.charCodeAt(index)) | 0
-              visit(inner)
+              frameText = hashDigitsFolded(String(inner.body.textContent ?? ''), 100000, frameText)
+              visit(inner, '', false)
             }
           }
         }
       }
-      visit(doc)
+      visit(doc, '', true)
       // The text itself, not only its length: a table sorted by a click has the same text in another order.
       // Digits count as one: a clock or a running timer changes them every second without any action.
-      let text = 0
-      const body = String(doc.body?.textContent ?? '').slice(0, 400000).replace(/\d/g, '0')
-      for (let index = 0; index < body.length; index++) text = (text * 31 + body.charCodeAt(index)) | 0
-      const signature = `${text}:${count}:${doc.body?.textContent?.length ?? 0}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}:${frameText}`
+      const bodyRaw = String(doc.body?.textContent ?? '')
+      const text = hashDigitsFolded(bodyRaw, 400000, 0)
+      const signature = `${text}:${count}:${bodyRaw.length}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}:${frameText}`
       // A list that opened right under the focused field (suggestions as you type): Enter often does not pick
       // from it, and agents pressed Enter and got their text run together.
       let suggestions = ''
@@ -1402,10 +1423,9 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
           break
         }
       }
-      return { url: String(doc.location.href), dialogs, statuses, hasLiveRegion: liveRegions.length > 0, liveRegionBusy, focus, errors, invalid, signature, suggestions }
+      return { url: String(doc.location.href), dialogs, statuses, hasLiveRegion: liveRegions.length > 0, liveRegionBusy, focus, errors, invalid, signature, suggestions, styles }
     },
   })) as PageActionState
-  return { ...state, styles: await styles }
 }
 
 /** A path segment that is an id, not a word: long, or made of letters, digits and code characters. */
@@ -2444,7 +2464,10 @@ export class PlaywrightExecutor {
         && (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS))
         && before.url === after.url && before.dialogs.join('\n') === after.dialogs.join('\n')
       const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
-      if (remaining > 0 && (confirmStatus || !parts.length)) {
+      // When the DOM signature already changed and neither a live region nor an in-flight request is pending,
+      // the action's effect has already landed; skip sleeping out the rest of the 400ms no-change window.
+      const domAlreadyChanged = Boolean(before.signature && before.signature !== after.signature) && getNetworkActivity(page).inFlight === 0
+      if (remaining > 0 && (confirmStatus || (!parts.length && !domAlreadyChanged))) {
         await sleep(remaining)
         after = await capturePageActionState(page).catch(() => undefined)
         if (!after) continue
