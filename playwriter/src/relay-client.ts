@@ -112,10 +112,23 @@ export async function waitForRelayVersion(options: { port?: number; timeoutMs?: 
 }
 
 export async function getExtensionStatus(
-  port: number = RELAY_PORT,
+  portOrOptions: number | { port?: number; host?: string; token?: string } = RELAY_PORT,
 ): Promise<{ connected: boolean; activeTargets: number; playwriterVersion: string | null } | null> {
+  const opts = typeof portOrOptions === 'number' ? { port: portOrOptions } : portOrOptions
+  const port = opts.port ?? RELAY_PORT
+  const host = opts.host
+  const baseUrl = host
+    ? host.startsWith('http://') || host.startsWith('https://')
+      ? host.replace(/\/+$/, '')
+      : `http://${host}:${port}`
+    : `http://127.0.0.1:${port}`
+  const headers: Record<string, string> = {}
+  if (opts.token) {
+    headers.Authorization = `Bearer ${opts.token}`
+  }
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/extension/status`, {
+    const response = await fetch(`${baseUrl}/extension/status`, {
+      headers,
       signal: AbortSignal.timeout(500),
     })
     if (!response.ok) {

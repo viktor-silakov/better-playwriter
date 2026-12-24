@@ -87,6 +87,7 @@ export async function getCDPSessionForPage({ page }: { page: Page }): Promise<Pl
       .getExistingCDPSession(page)
       .then((playwrightSession) => {
         return new PlaywrightCDPSessionAdapter(playwrightSession, targetKey(page), () => {
+          playwriterWorldContexts.delete(page)
           if (cdpSessions.get(page) === created) {
             cdpSessions.delete(page)
           }
@@ -114,6 +115,8 @@ function targetKey(page: Page, frame?: Frame): string | undefined {
 const cdpSessions = new WeakMap<Page, Promise<PlaywrightCDPSessionAdapter>>()
 const frameSessions = new WeakMap<Frame, Promise<PlaywrightCDPSessionAdapter | null>>()
 const observedPages = new WeakSet<Page>()
+const playwriterWorldContexts = new WeakMap<Page, number>()
+const worldObservedPages = new WeakSet<Page>()
 
 /** Use the renderer that owns this frame, including frames nested inside an OOPIF. */
 export async function getCDPSessionForFrame(frame: Frame): Promise<PlaywrightCDPSessionAdapter> {
@@ -173,17 +176,47 @@ export async function evaluateInPlaywriterWorld<T>({
   awaitPromise?: boolean
 }): Promise<T> {
   const cdp = await getCDPSessionForPage({ page })
-  const { executionContextId } = await cdp.send('Page.createIsolatedWorld', {
-    frameId: page.mainFrame().frameId(),
-    worldName: PLAYWRITER_WORLD_NAME,
-  })
-  const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
-    expression,
-    contextId: executionContextId,
-    returnByValue: true,
-    awaitPromise,
-    silent: true,
-  })
+  if (!worldObservedPages.has(page)) {
+    worldObservedPages.add(page)
+    page.on?.('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) {
+        playwriterWorldContexts.delete(page)
+      }
+    })
+  }
+
+  const getContextId = async (forceRefresh = false): Promise<number> => {
+    if (!forceRefresh) {
+      const cached = playwriterWorldContexts.get(page)
+      if (cached !== undefined) return cached
+    }
+    const { executionContextId } = await cdp.send('Page.createIsolatedWorld', {
+      frameId: page.mainFrame().frameId(),
+      worldName: PLAYWRITER_WORLD_NAME,
+    })
+    playwriterWorldContexts.set(page, executionContextId)
+    return executionContextId
+  }
+
+  const runEval = async (contextId: number) =>
+    await cdp.send('Runtime.evaluate', {
+      expression,
+      contextId,
+      returnByValue: true,
+      awaitPromise,
+      silent: true,
+    })
+
+  let evalResult: Awaited<ReturnType<typeof runEval>>
+  const hadCached = playwriterWorldContexts.has(page)
+  try {
+    evalResult = await runEval(await getContextId(false))
+  } catch (error) {
+    if (!hadCached) throw error
+    playwriterWorldContexts.delete(page)
+    evalResult = await runEval(await getContextId(true))
+  }
+  const { result, exceptionDetails } = evalResult
   if (exceptionDetails) {
     throw new Error(exceptionDetails.exception?.description || exceptionDetails.text)
   }

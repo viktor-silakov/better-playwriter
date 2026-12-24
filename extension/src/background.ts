@@ -394,6 +394,7 @@ class ConnectionManager {
   // clobber `this.ws` of a newer attempt. Every socket callback checks this id and goes
   // inert if it belongs to a superseded attempt. Fixes the connect/disconnect loop (#40).
   private currentAttemptId = 0
+  private lastServerActivityAt = 0
   preserveTabsOnDetach = false
 
   /** Close the relay socket so the maintain loop connects again, for example under a new identity. */
@@ -421,10 +422,13 @@ class ConnectionManager {
     // This protects against edge cases where individual timeouts don't fire
     // (e.g., DNS resolution hangs, AbortSignal doesn't work, etc.)
     const GLOBAL_TIMEOUT_MS = 15000
+    let globalTimeoutId: ReturnType<typeof setTimeout> | undefined
     this.connectionPromise = Promise.race([
       this.connect(),
       new Promise<never>((_, reject) => {
-        setTimeout(() => {
+        globalTimeoutId = setTimeout(() => {
+          // Supersede the losing connect() so its late onopen cannot clobber this.ws.
+          this.currentAttemptId += 1
           reject(new Error('Connection timeout (global)'))
         }, GLOBAL_TIMEOUT_MS)
       }),
@@ -433,6 +437,9 @@ class ConnectionManager {
     try {
       await this.connectionPromise
     } finally {
+      if (globalTimeoutId !== undefined) {
+        clearTimeout(globalTimeoutId)
+      }
       this.connectionPromise = null
     }
   }
@@ -507,6 +514,9 @@ class ConnectionManager {
       }
 
       socket.onmessage = async (event: MessageEvent) => {
+        if (this.ws === socket) {
+          this.lastServerActivityAt = Date.now()
+        }
         let message: any
         try {
           message = JSON.parse(event.data)
@@ -563,6 +573,7 @@ class ConnectionManager {
         }
         clearTimeout(openTimeout)
         this.ws = socket
+        this.lastServerActivityAt = Date.now()
         void profileInfoPromise.then((info) => {
           if (!info || socket.readyState !== WebSocket.OPEN || this.ws !== socket) return
           socket.send(JSON.stringify({ method: 'hello', params: { email: info.email || '', id: info.id || '' } }))
@@ -664,6 +675,12 @@ class ConnectionManager {
   async maintainLoop(): Promise<void> {
     while (true) {
       if (this.ws?.readyState === WebSocket.OPEN) {
+        if (this.lastServerActivityAt > 0 && Date.now() - this.lastServerActivityAt > 30_000) {
+          logger.warn('Local relay heartbeat timed out; closing stale WebSocket')
+          const stale = this.ws
+          this.lastServerActivityAt = 0
+          stale.close(1000, 'Heartbeat timeout')
+        }
         await sleep(1000)
         continue
       }
@@ -2822,6 +2839,9 @@ async function startRemoteControl(
         remoteTunnel.status = status
       }
       logger.debug('Remote tunnel status:', status, detail || '')
+      if (status === 'error' && remoteTunnel?.tunnel === tunnel) {
+        stopRemoteControl()
+      }
     },
     onConnectionOpen: (virtualConn) => {
       const connKey = `${tunnelId}:${virtualConn.id}`
@@ -4158,26 +4178,32 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         }
         // "Move group to new window" fires transient groupId=NONE events while
         // Chrome detaches/reattaches the tabs. Re-check after a short delay with
-        // FRESH group ids (a group can be recreated with a new id meanwhile) and
-        // only disconnect when the tab is still outside every managed group.
-        await sleep(500)
-        const recheckedGroups = await readManagedGroups()
-        const recheckedGroupId = await readCurrentGroupId()
-        const freshInfo = store.getState().tabs.get(tabId)
-        if (freshInfo?.skipGroup) return
-        if (
-          !shouldDisconnectAfterTabGroupChange({
-            currentGroupId: recheckedGroupId,
-            managedGroupIds: recheckedGroups.map((g) => g.id),
-            tabState: freshInfo?.state,
-          })
-        ) {
-          logger.debug('Tab regrouped during recheck, keeping connection:', tabId)
-          return
-        }
-        logger.debug('Tab manually removed from managed groups:', tabId)
-        if (automaticTabs.has(tabId)) pauseAutomaticTab(tabId)
-        await disconnectTab(tabId)
+        // FRESH group ids without holding tabGroupQueue asleep for 500ms.
+        setTimeout(() => {
+          tabGroupQueue = tabGroupQueue
+            .then(async () => {
+              const recheckedGroups = await readManagedGroups()
+              const recheckedGroupId = await readCurrentGroupId()
+              const freshInfo = store.getState().tabs.get(tabId)
+              if (freshInfo?.skipGroup) return
+              if (
+                !shouldDisconnectAfterTabGroupChange({
+                  currentGroupId: recheckedGroupId,
+                  managedGroupIds: recheckedGroups.map((g) => g.id),
+                  tabState: freshInfo?.state,
+                })
+              ) {
+                logger.debug('Tab regrouped during recheck, keeping connection:', tabId)
+                return
+              }
+              logger.debug('Tab manually removed from managed groups:', tabId)
+              if (automaticTabs.has(tabId)) pauseAutomaticTab(tabId)
+              await disconnectTab(tabId)
+            })
+            .catch((e) => {
+              logger.debug('onTabUpdated recheck error:', e)
+            })
+        }, 500)
       })
       .catch((e) => {
         logger.debug('onTabUpdated handler error:', e)

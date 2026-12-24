@@ -188,7 +188,7 @@ const NOISY_LOG_EVENTS = new Set([
 const TEXT_LOG_SKIPPED_EVENTS = new Set(['Log.entryAdded', 'Runtime.consoleAPICalled'])
 
 export type RelayServer = {
-  close(): void
+  close(): Promise<void>
   on<K extends keyof RelayServerEvents>(event: K, listener: RelayServerEvents[K]): void
   off<K extends keyof RelayServerEvents>(event: K, listener: RelayServerEvents[K]): void
 }
@@ -1125,6 +1125,24 @@ export async function startPlayWriterCDPRelayServer({
         }
         throw new Error(
           'context.clearCookies() is not supported: in the user browser it deletes cookies for every site in the profile. Delete cookies by name with Network.deleteCookies on a page CDP session.',
+        )
+      }
+
+      case 'Network.clearBrowserCookies': {
+        if (conn && relayState.isRemoteExtension(conn)) {
+          break
+        }
+        throw new Error(
+          'Network.clearBrowserCookies is not supported: in the user browser it deletes cookies for every site in the profile. Delete cookies by name with Network.deleteCookies instead.',
+        )
+      }
+
+      case 'Network.clearBrowserCache': {
+        if (conn && relayState.isRemoteExtension(conn)) {
+          break
+        }
+        throw new Error(
+          'Network.clearBrowserCache is not supported: in the user browser it clears the browser cache for the whole profile.',
         )
       }
 
@@ -3511,6 +3529,9 @@ export async function startPlayWriterCDPRelayServer({
       if (!sessionId || !code) {
         return c.json({ error: 'sessionId and code are required' }, 400)
       }
+      if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        return c.json({ error: 'timeout must be a positive finite number' }, 400)
+      }
       if (body.executionId !== undefined && !isExecutionId(body.executionId)) {
         return c.json({ error: 'Invalid execution ID' }, 400)
       }
@@ -3625,7 +3646,7 @@ export async function startPlayWriterCDPRelayServer({
 
       const manager = await getExecutorManager()
       const existingExecutor = manager.getSession(sessionId)
-      if (!existingExecutor) {
+      if (!existingExecutor || deletingSessions.has(sessionId)) {
         return c.json({ error: sessionNotFoundMessage(sessionId) }, 404)
       }
       wakeRemoteDialForSession(sessionId)
@@ -3707,6 +3728,8 @@ export async function startPlayWriterCDPRelayServer({
     if (body.client === 'sdk') {
       sharedTabSessionIds.add(sessionId)
     }
+    let sessionCommitted = false
+    try {
     // Resolve cwd with cross-OS awareness: if CLI runs on Windows and relay on
     // Linux (WSL), translate the Windows path to /mnt/<drive>/... so the sandbox
     // can actually reach it. See issue #107.
@@ -3738,6 +3761,7 @@ export async function startPlayWriterCDPRelayServer({
         return c.json({ error: error instanceof Error ? error.message : String(error) }, 500)
       }
       const metadata = executor.getSessionMetadata()
+      sessionCommitted = true
       return c.json({
         id: sessionId,
         mode: 'headless' as const,
@@ -3768,6 +3792,7 @@ export async function startPlayWriterCDPRelayServer({
       })
       const metadata = executor.getSessionMetadata()
 
+      sessionCommitted = true
       return c.json({
         id: sessionId,
         mode: 'direct' as const,
@@ -3833,6 +3858,7 @@ export async function startPlayWriterCDPRelayServer({
         }
       })()
       const warning = [cwdWarning, tabGroupWarning].filter(Boolean).join(' ') || undefined
+      sessionCommitted = true
       return c.json({
         id: sessionId,
         mode: 'remote' as const,
@@ -3902,6 +3928,7 @@ export async function startPlayWriterCDPRelayServer({
       }
     }
     notifyTabAssignments(conn.stableKey)
+    sessionCommitted = true
     return c.json({
       id: sessionId,
       mode: 'extension' as const,
@@ -3917,6 +3944,12 @@ export async function startPlayWriterCDPRelayServer({
       patchright,
       humanInput,
     })
+    } finally {
+      if (!sessionCommitted) {
+        humanInputBySession.delete(sessionId)
+        sharedTabSessionIds.delete(sessionId)
+      }
+    }
   })
 
   // Update a session's driver and/or tab group. patchright switches the executor
@@ -4439,7 +4472,7 @@ export async function startPlayWriterCDPRelayServer({
   }, 60_000)
 
   const relayServer: RelayServer = {
-    close() {
+    async close() {
       if (!stopping) diagnostics?.('relay.stop', 'ok')
       stopping = true
       const { extensions, playwrightClients } = store.getState()
@@ -4456,7 +4489,7 @@ export async function startPlayWriterCDPRelayServer({
         ext.ws?.close(1000, 'Server stopped')
       }
 
-      void executorManager?.disposeAll()
+      const disposePromise = executorManager?.disposeAll()
 
       // Reset store state
       store.setState({
@@ -4466,6 +4499,7 @@ export async function startPlayWriterCDPRelayServer({
       clearInterval(headlessIdleInterval)
       server.close()
       emitter.removeAllListeners()
+      await disposePromise
     },
     on<K extends keyof RelayServerEvents>(event: K, listener: RelayServerEvents[K]) {
       emitter.on(event, listener as (...args: unknown[]) => void)

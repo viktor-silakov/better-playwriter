@@ -15,6 +15,7 @@ import os from 'node:os'
  */
 export class ScopedFS {
   private allowedDirs: string[]
+  private allowedRealDirs: string[]
   private baseDir: string
 
   constructor(allowedDirs?: string[], baseDir?: string) {
@@ -26,15 +27,53 @@ export class ScopedFS {
     // Use provided dirs or defaults, resolve all to absolute paths
     const dirs = allowedDirs ?? defaultDirs
     this.allowedDirs = [...new Set(dirs.map((d) => path.resolve(d)))]
+    this.allowedRealDirs = [
+      ...new Set(
+        this.allowedDirs.map((d) => {
+          try {
+            return fs.realpathSync(d)
+          } catch {
+            return d
+          }
+        }),
+      ),
+    ]
   }
 
   /**
    * Check if a resolved path is within any of the allowed directories.
    */
   private isPathAllowed(resolved: string): boolean {
-    return this.allowedDirs.some((dir) => {
-      return resolved === dir || resolved.startsWith(dir + path.sep)
-    })
+    return (
+      this.allowedDirs.some((dir) => resolved === dir || resolved.startsWith(dir + path.sep)) ||
+      this.allowedRealDirs.some((dir) => resolved === dir || resolved.startsWith(dir + path.sep))
+    )
+  }
+
+  /**
+   * Resolve symlinks on the target or its nearest existing ancestor so symlinks
+   * inside an allowed directory cannot escape the sandbox.
+   */
+  private resolveRealPath(resolved: string): string {
+    const trailing: string[] = []
+    let current = resolved
+    while (true) {
+      try {
+        const real = fs.realpathSync(current)
+        return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          return resolved
+        }
+        const parent = path.dirname(current)
+        if (parent === current) {
+          return resolved
+        }
+        trailing.push(path.basename(current))
+        current = parent
+      }
+    }
   }
 
   /**
@@ -45,8 +84,9 @@ export class ScopedFS {
     // If it's an absolute path, use it directly
     // If it's relative, resolve from the session cwd captured when the sandbox was created.
     const resolved = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(this.baseDir, filePath)
+    const realResolved = this.resolveRealPath(resolved)
 
-    if (!this.isPathAllowed(resolved)) {
+    if (!this.isPathAllowed(resolved) || !this.isPathAllowed(realResolved)) {
       const error = new Error(
         `EPERM: operation not permitted, access outside allowed directories: ${filePath} (allowed: ${this.allowedDirs.join(', ')})`,
       ) as NodeJS.ErrnoException

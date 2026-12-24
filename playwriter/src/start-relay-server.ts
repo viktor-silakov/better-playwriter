@@ -21,8 +21,7 @@ export async function startServer({
   let server: RelayServer | undefined
   const shutdown = async () => {
     console.log('\nShutting down...')
-    server?.close()
-    await Promise.all([flushTelemetry(), diagnostics?.flush()])
+    await Promise.all([server?.close(), flushTelemetry(), diagnostics?.flush()])
     process.exit(0)
   }
   try {

@@ -266,7 +266,7 @@ async function executeCode(options: {
   }
 
   // Warn once if extension is outdated
-  const extensionStatus = await getExtensionStatus()
+  const extensionStatus = await getExtensionStatus({ host: host || readEnv('HOST'), token: token || readEnv('TOKEN') })
   const outdatedWarning = getExtensionOutdatedWarning(extensionStatus?.playwriterVersion)
   if (outdatedWarning) {
     console.error(outdatedWarning)

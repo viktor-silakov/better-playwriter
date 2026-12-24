@@ -154,4 +154,26 @@ describe('ExecutorManager.listSessions', () => {
       fs.rmSync(sessionDir, { recursive: true, force: true })
     }
   })
+
+  test('blocks symlink escapes outside allowed directories for reads and new writes', () => {
+    const allowedDir = createTempDir('scoped-fs-allowed-')
+    const outsideDir = createTempDir('scoped-fs-outside-')
+    try {
+      const secretFile = path.join(outsideDir, 'secret.txt')
+      fs.writeFileSync(secretFile, 'secret')
+
+      const fileLink = path.join(allowedDir, 'leak.txt')
+      fs.symlinkSync(secretFile, fileLink)
+
+      const dirLink = path.join(allowedDir, 'escape-dir')
+      fs.symlinkSync(outsideDir, dirLink)
+
+      const scoped = createScopedFS([allowedDir], allowedDir)
+      expect(() => scoped.readFileSync(fileLink, 'utf8')).toThrow(/EPERM/)
+      expect(() => scoped.writeFileSync(path.join(dirLink, 'new.txt'), 'nope')).toThrow(/EPERM/)
+    } finally {
+      fs.rmSync(allowedDir, { recursive: true, force: true })
+      fs.rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
 })
