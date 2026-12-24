@@ -29,6 +29,8 @@ const browserActions = [
   'waitFor',
   'screenshot',
 ] as const
+export type BrowserAction = (typeof browserActions)[number]
+const knownBrowserActions = new Set<unknown>(browserActions)
 const operations = [
   'relay.start',
   'relay.stop',
@@ -83,13 +85,104 @@ const knownOutcomes = new Set<string>(outcomes)
 type Operation = (typeof operations)[number]
 export type DiagnosticOutcome = (typeof outcomes)[number]
 export type ExtensionLabel = { instance?: string; version?: string }
+const requestedTimeoutBuckets = ['<10s', '10s', '>10s to <60s', '60s to <300s', '300s', '>300s'] as const
+const timeoutStages = ['connection', 'action', 'script_watchdog', 'unknown'] as const
+const knownTimeoutBuckets = new Set<unknown>(requestedTimeoutBuckets)
+const knownTimeoutStages = new Set<unknown>(timeoutStages)
+type RequestedTimeoutBucket = (typeof requestedTimeoutBuckets)[number]
+export type ExecuteTerminalStage = (typeof timeoutStages)[number] | 'queue'
+export type ExecuteDiagnosticFields = {
+  requestedTimeoutBucket?: RequestedTimeoutBucket
+  terminalStage?: ExecuteTerminalStage
+  action?: BrowserAction
+}
+const extensionCommands = [
+  'Browser.getWindowForTarget',
+  'DOM.describeNode', 'DOM.getContentQuads', 'DOM.resolveNode', 'DOM.scrollIntoViewIfNeeded',
+  'Emulation.setEmulatedMedia', 'Emulation.setFocusEmulationEnabled',
+  'Input.dispatchKeyEvent', 'Input.dispatchMouseEvent', 'Input.dispatchTouchEvent', 'Input.insertText',
+  'Log.enable', 'Network.enable', 'Network.getAllCookies', 'Network.setCookies',
+  'Page.addScriptToEvaluateOnNewDocument', 'Page.captureScreenshot', 'Page.createIsolatedWorld',
+  'Page.enable', 'Page.getFrameTree', 'Page.handleJavaScriptDialog', 'Page.navigate',
+  'Page.setDownloadBehavior', 'Page.setLifecycleEventsEnabled',
+  'Page.startScreencast', 'Page.stopScreencast', 'Page.startScreenRecording', 'Page.stopScreenRecording',
+  'Runtime.callFunctionOn', 'Runtime.disable', 'Runtime.enable', 'Runtime.evaluate', 'Runtime.getIsolateId',
+  'Runtime.runIfWaitingForDebugger',
+  'Target.closeTarget', 'Target.createTarget', 'Target.detachFromTarget', 'Target.setAutoAttach',
+  'closeTabsForKey', 'releaseTabsForKey', 'updateTabGroup',
+] as const
+const extensionProtocolCodes = [-32700, -32600, -32601, -32602, -32603, -32000, -32001] as const
+const knownExtensionCommands = new Set<unknown>(extensionCommands)
+const knownExtensionProtocolCodes = new Set<unknown>(extensionProtocolCodes)
+type ExtensionCommand = (typeof extensionCommands)[number] | 'unknown'
+type ExtensionCommandCode = (typeof extensionProtocolCodes)[number] | 'timeout' | 'unknown'
+type DiagnosticFields = ExecuteDiagnosticFields & { command?: unknown; code?: unknown }
+
 export type DiagnosticRecorder = (
   op: Operation,
   outcome: DiagnosticOutcome,
   ms?: number,
   extension?: ExtensionLabel,
+  fields?: DiagnosticFields,
 ) => void
-type Sample = ExtensionLabel & { at: number; op: Operation; outcome: DiagnosticOutcome; ms?: number; dropped?: number }
+type Sample = ExtensionLabel & ExecuteDiagnosticFields & {
+  at: number; op: Operation; outcome: DiagnosticOutcome; ms?: number; dropped?: number
+  command?: ExtensionCommand; code?: ExtensionCommandCode
+}
+
+function isExtensionCommandFailure(op: Operation, outcome: DiagnosticOutcome) {
+  return op === 'extension.command' && (outcome === 'failed' || outcome === 'timeout' || outcome === 'disconnected')
+}
+
+export function extensionCommandDiagnosticFields(command: unknown, code: unknown): {
+  command: ExtensionCommand
+  code: ExtensionCommandCode
+} {
+  return {
+    command: knownExtensionCommands.has(command) ? command as ExtensionCommand : 'unknown',
+    code: code === 'timeout' || knownExtensionProtocolCodes.has(code) ? code as ExtensionCommandCode : 'unknown',
+  }
+}
+
+function sanitizeExtensionCommandFields(op: Operation, outcome: DiagnosticOutcome, fields?: DiagnosticFields) {
+  if (!isExtensionCommandFailure(op, outcome) || (fields?.command === undefined && fields?.code === undefined)) return
+  return extensionCommandDiagnosticFields(fields?.command, outcome === 'timeout' ? 'timeout' : fields?.code)
+}
+
+export function extensionResponseErrorCode(error: unknown): ExtensionCommandCode {
+  if (typeof error === 'string') {
+    // Older extensions send error.message. Recognize the extension's fixed timeout format and
+    // debugger errors encoded as JSON. Ordinary strings carry no trustworthy code.
+    if (/^CDP command timed out after \d+ms: [A-Za-z.]+ \(tab may be frozen\/hibernated\)$/.test(error)) return 'timeout'
+    if (!error.startsWith('{')) return 'unknown'
+    try { error = JSON.parse(error) } catch { return 'unknown' }
+  }
+  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+  return knownExtensionProtocolCodes.has(code) ? code as ExtensionCommandCode : 'unknown'
+}
+
+export function bucketRequestedTimeout(ms: unknown): RequestedTimeoutBucket | undefined {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return
+  if (ms < 10_000) return '<10s'
+  if (ms === 10_000) return '10s'
+  if (ms < 60_000) return '>10s to <60s'
+  if (ms < 300_000) return '60s to <300s'
+  if (ms === 300_000) return '300s'
+  return '>300s'
+}
+
+function sanitizeExecuteFields(op: Operation, outcome: DiagnosticOutcome, fields?: ExecuteDiagnosticFields) {
+  if (op !== 'execute' || !fields) return
+  const { requestedTimeoutBucket, terminalStage, action } = fields
+  const timeout = outcome === 'timeout'
+  const cancelledInQueue = outcome === 'cancelled' && terminalStage === 'queue'
+  if (!timeout && !cancelledInQueue) return
+  return {
+    requestedTimeoutBucket: knownTimeoutBuckets.has(requestedTimeoutBucket) ? requestedTimeoutBucket : undefined,
+    terminalStage: cancelledInQueue || (timeout && knownTimeoutStages.has(terminalStage)) ? terminalStage : undefined,
+    ...(timeout && terminalStage === 'action' && knownBrowserActions.has(action) ? { action } : {}),
+  }
+}
 
 export function diagnosticHttpOutcome(status: number): DiagnosticOutcome {
   switch (status) {
@@ -135,35 +228,41 @@ export function diagnosticFailure(error: unknown): DiagnosticOutcome {
   return 'failed'
 }
 
-export const toolTiming = new AsyncLocalStorage<DiagnosticRecorder>()
+export const toolTiming = new AsyncLocalStorage<{ record: DiagnosticRecorder; actionTimeouts: WeakMap<object, BrowserAction> }>()
 
 /** Wrap only known promise-returning methods. Arguments and results stay with the original method. */
 export function observeToolMethods(
   target: Record<string, any>,
   names: typeof browserActions | typeof toolHelpers = browserActions,
 ) {
+  const isBrowserAction = names === browserActions
   for (const name of names) {
     const original = target[name]
     if (typeof original !== 'function') continue
     target[name] = function (this: unknown, ...args: unknown[]) {
-      const record = toolTiming.getStore()
-      if (!record) return original.apply(this, args)
+      const timing = toolTiming.getStore()
+      if (!timing) return original.apply(this, args)
       const start = performance.now()
-      const finish = (outcome: DiagnosticOutcome) => record(name, outcome, performance.now() - start)
+      const finish = (outcome: DiagnosticOutcome) => timing.record(name, outcome, performance.now() - start)
+      const failed = (error: unknown) => {
+        const outcome = diagnosticFailure(error)
+        if (isBrowserAction && outcome === 'timeout' && typeof error === 'object' && error !== null) {
+          // Keep the first (innermost) observed action if wrappers propagate the same error.
+          if (!timing.actionTimeouts.has(error)) timing.actionTimeouts.set(error, name as BrowserAction)
+        }
+        finish(outcome)
+        throw error
+      }
       try {
         return original.apply(this, args).then(
           (result: unknown) => {
             finish('ok')
             return result
           },
-          (error: unknown) => {
-            finish(diagnosticFailure(error))
-            throw error
-          },
+          failed,
         )
       } catch (error) {
-        finish(diagnosticFailure(error))
-        throw error
+        return failed(error)
       }
     }
   }
@@ -240,13 +339,17 @@ export function createLocalDiagnostics(port: number) {
       /* The normal error report still runs if the journal is unavailable. */
     }
   }
-  const record: DiagnosticRecorder = (op, outcome, ms, extension) => {
+  const record: DiagnosticRecorder = (op, outcome, ms, extension, fields) => {
     if (!knownOperations.has(op) || !knownOutcomes.has(outcome)) return
     if (pending.length >= maxPending) {
       dropped++
       return
     }
-    const sample: Sample = { at: Date.now(), op, outcome }
+    const sample: Sample = {
+      at: Date.now(), op, outcome,
+      ...sanitizeExecuteFields(op, outcome, fields),
+      ...sanitizeExtensionCommandFields(op, outcome, fields),
+    }
     if (isDuration(ms)) sample.ms = Math.round(ms * 10) / 10
     if (isVersion(extension?.version)) sample.version = extension.version
     if (isInstance(extension?.instance)) sample.instance = extension.instance
@@ -276,6 +379,8 @@ function parseSample(line: string): Sample | undefined {
       instance: isInstance(s.instance) ? s.instance : undefined,
       version: isVersion(s.version) ? s.version : undefined,
       dropped: Number.isSafeInteger(s.dropped) && s.dropped > 0 ? s.dropped : undefined,
+      ...sanitizeExecuteFields(s.op, s.outcome, s),
+      ...sanitizeExtensionCommandFields(s.op, s.outcome, s),
     }
   } catch {
     return
@@ -304,11 +409,37 @@ export function readLocalDiagnostics(port: number, hours: number) {
     }
   }
   const groups = new Map<string, Sample[]>()
+  const executeTimeouts = new Map<string, {
+    terminalStage: ExecuteTerminalStage
+    requestedTimeoutBucket?: RequestedTimeoutBucket
+    action?: BrowserAction
+    count: number
+  }>()
+  const extensionCommandErrors = new Map<string, {
+    command: ExtensionCommand
+    code: ExtensionCommandCode
+    outcome: DiagnosticOutcome
+    count: number
+  }>()
   for (const s of samples) {
     const key = [s.op, s.instance ?? '', s.version ?? ''].join('/')
     const group = groups.get(key)
     if (group) group.push(s)
     else groups.set(key, [s])
+    if (isExtensionCommandFailure(s.op, s.outcome)) {
+      const { command = 'unknown', code = s.outcome === 'timeout' ? 'timeout' : 'unknown', outcome } = s
+      const errorKey = [command, code, outcome].join('/')
+      const entry = extensionCommandErrors.get(errorKey)
+      if (entry) entry.count++
+      else extensionCommandErrors.set(errorKey, { command, code, outcome, count: 1 })
+    }
+    if (s.op === 'execute' && s.outcome === 'timeout') {
+      const { requestedTimeoutBucket, terminalStage = 'unknown', action } = s
+      const timeoutKey = [terminalStage, requestedTimeoutBucket, action].join('/')
+      const entry = executeTimeouts.get(timeoutKey)
+      if (entry) entry.count++
+      else executeTimeouts.set(timeoutKey, { terminalStage, requestedTimeoutBucket, ...(action ? { action } : {}), count: 1 })
+    }
   }
   const rows = [...groups.values()]
     .map((group) => {
@@ -341,6 +472,8 @@ export function readLocalDiagnostics(port: number, hours: number) {
     dropped: samples.reduce((n, s) => n + (s.dropped ?? 0), 0),
     invalidLines,
     rows,
+    executeTimeouts: [...executeTimeouts.values()],
+    extensionCommandErrors: [...extensionCommandErrors.values()],
     recentProblems,
   }
 }

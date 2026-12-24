@@ -10,7 +10,7 @@ import { readEnv } from './runtime-config.js'
  */
 
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js'
-import { createExecutionId, getExecutionRelayId, isExecutionId } from './execution-runs.js'
+import { createExecutionId, describeExecutionOutcome, getExecutionRelayId, isExecutionId } from './execution-runs.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import fs from 'node:fs'
@@ -203,12 +203,9 @@ function forgetSession(sessionId: string): void {
   }
 }
 
-function sessionLostResult({ sessionId, explicit }: { sessionId: string; explicit: boolean }) {
+function sessionLostMessage(sessionId: string) {
   forgetSession(sessionId)
-  const next = explicit
-    ? 'Call session_list to see the sessions, or session_new to create one.'
-    : 'Call execute again to create a new default session. Its state starts empty; tabs stay open.'
-  return textResult({ text: `Session ${sessionId} no longer exists (deleted, or the relay restarted). ${next}`, isError: true })
+  return `Session ${sessionId} no longer exists (deleted, or the relay restarted). Call session_list to see the sessions, or session_new to create one.`
 }
 
 const server = new McpServer({
@@ -291,14 +288,21 @@ server.tool(
         relay, sessionId, code, timeout, cwd: process.cwd(), signal: extra.signal, executionId,
         requireExecutionId: requestedId !== undefined,
       })
-      if (result.status === HTTP_NOT_FOUND) {
-        return sessionLostResult({ sessionId, explicit: Boolean(session) })
-      }
-      if (result.status === HTTP_SERVICE_UNAVAILABLE) {
-        return textResult({ text: 'The Better Playwriter relay is restarting to upgrade. Call session_list once it is ready. Restored local extension sessions keep their ID and tabs. JavaScript state starts empty.', isError: true })
-      }
+      const { execution, executionOutcome } = result
+      const outcomeText = executionOutcome ? `${describeExecutionOutcome(executionOutcome)}\n` : ''
+      const structuredContent = execution || executionOutcome
+        ? { sessionId, executionId, ...execution, ...(executionOutcome && { executionOutcome }) }
+        : undefined
       if (result.status !== 200) {
-        return textResult({ text: result.text, isError: true })
+        const message = result.status === HTTP_NOT_FOUND
+          ? sessionLostMessage(sessionId)
+          : result.status === HTTP_SERVICE_UNAVAILABLE && executionOutcome === 'not_sent'
+            ? 'The Better Playwriter relay is restarting to upgrade. Call session_list once it is ready. Restored local extension sessions keep their ID and tabs. JavaScript state starts empty.'
+            : result.text
+        const statusHint = executionOutcome === 'unknown'
+          ? `\nCheck execute_status with session "${sessionId}" and executionId "${executionId}".`
+          : ''
+        return { ...textResult({ text: outcomeText + message + statusHint, isError: true }), structuredContent }
       }
 
       // result.text is already bounded by the relay. Bound only the appended screenshot snapshots.
@@ -307,22 +311,19 @@ server.tool(
           return `\nScreenshot saved to: ${s.path} (image included below, ${s.labelCount} labels)\nAccessibility snapshot:\n${s.snapshot}\n`
         })
         .join('')
-      const content: ToolContent = [{ type: 'text', text: result.text + boundExecuteOutput({ before: '', after: screenshotText }) }]
+      const content: ToolContent = [{ type: 'text', text: outcomeText + result.text + boundExecuteOutput({ before: '', after: screenshotText }) }]
       for (const image of result.images) {
         content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
       }
-      const structuredContent = result.execution ? { sessionId, ...result.execution } : undefined
       return { content, structuredContent, ...(result.isError ? { isError: true } : {}) }
     } catch (error) {
       mcpLogger.error('Error in execute tool:', error instanceof Error ? error.stack : error)
-      if (sessionId) {
-        const message = error instanceof Error ? error.message : String(error)
-        return textResult({
-          text: `${message}\nCheck execute_status with session "${sessionId}" and executionId "${executionId}".`,
-          isError: true,
-        })
+      const executionOutcome = sessionId ? 'unknown' : 'not_sent'
+      const message = error instanceof Error ? error.message : String(error)
+      return {
+        ...textResult({ text: `${describeExecutionOutcome(executionOutcome)}\n${message}`, isError: true }),
+        structuredContent: { sessionId, executionId, executionOutcome },
       }
-      return errorResult(error)
     }
   },
 )
@@ -354,7 +355,8 @@ server.tool(
         relay, sessionId, executionId, signal: AbortSignal.any([extra.signal, AbortSignal.timeout(5000)]),
       })
       return {
-        ...textResult({ text: `Execution ${executionId}: ${status.state}` }),
+        ...textResult({ text: `Execution ${executionId}: ${status.state}` +
+          (status.executionOutcome ? `\n${describeExecutionOutcome(status.executionOutcome)}` : '') }),
         structuredContent: { sessionId, ...status },
       }
     } catch (error) {

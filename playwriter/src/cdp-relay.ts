@@ -1,4 +1,7 @@
-import { diagnosticHttpOutcome, type DiagnosticRecorder, type DiagnosticOutcome, type ExtensionLabel } from './local-diagnostics.js'
+import {
+  bucketRequestedTimeout, diagnosticHttpOutcome, extensionCommandDiagnosticFields, extensionResponseErrorCode,
+  type DiagnosticRecorder, type DiagnosticOutcome, type ExecuteDiagnosticFields, type ExtensionLabel,
+} from './local-diagnostics.js'
 import { DEFAULT_RELAY_PORT } from './brand.js'
 import { readEnv, dataPath, getRelayPort } from './runtime-config.js'
 import { Hono } from 'hono'
@@ -645,7 +648,15 @@ export async function startPlayWriterCDPRelayServer({
     timeout?: number
   }): Promise<unknown> {
     const conn = getExtensionConnection(extensionId)
+    const forwardCdpParams = method === 'forwardCDPCommand' ? getForwardCdpParams(params) : undefined
+    const command = method === 'forwardCDPCommand' ? forwardCdpParams?.method ?? 'unknown' : method
+    const recordFailure = (outcome: 'failed' | 'timeout' | 'disconnected', ms?: number, code?: unknown) => {
+      diagnostics?.('extension.command', outcome, ms, conn ? labels.get(conn.id) : undefined,
+        extensionCommandDiagnosticFields(command, code),
+      )
+    }
     if (!conn) {
+      recordFailure('disconnected')
       throw new Error('Extension not connected')
     }
     const resolvedExtensionId = conn.id
@@ -663,12 +674,12 @@ export async function startPlayWriterCDPRelayServer({
     })
 
     if (!id) {
+      recordFailure('disconnected')
       throw new Error('Extension not connected')
     }
 
     const message = { id, method, params }
 
-    const forwardCdpParams = method === 'forwardCDPCommand' ? getForwardCdpParams(params) : undefined
     if (forwardCdpParams) {
       logCdpJson({
         timestamp: new Date().toISOString(),
@@ -689,17 +700,18 @@ export async function startPlayWriterCDPRelayServer({
             requestId: id,
           }),
         )
-        diagnostics?.('extension.command', 'timeout', timeout, labels.get(resolvedExtensionId))
+        recordFailure('timeout', timeout, 'timeout')
         reject(new Error(`Extension request timeout after ${timeout}ms: ${method}`))
       }, timeout)
 
-      const pendingRequest = {
+      const pendingRequest: relayState.ExtensionPendingRequest = {
         resolve: (result) => {
           clearTimeout(timeoutId)
           resolve(result)
         },
-        reject: (error) => {
+        reject: (error, outcome, code) => {
           clearTimeout(timeoutId)
+          recordFailure(outcome, undefined, code)
           reject(error)
         },
       }
@@ -714,30 +726,27 @@ export async function startPlayWriterCDPRelayServer({
 
       const latestExt = store.getState().extensions.get(resolvedExtensionId)
       if (!latestExt?.ws) {
-        clearTimeout(timeoutId)
         store.setState((s) =>
           relayState.removeExtensionPendingRequest(s, {
             extensionId: resolvedExtensionId,
             requestId: id,
           }),
         )
-        reject(new Error('Extension not connected'))
+        pendingRequest.reject(new Error('Extension not connected'), 'disconnected')
         return
       }
 
       try {
         latestExt.ws.send(JSON.stringify(message))
       } catch (error) {
-        clearTimeout(timeoutId)
         store.setState((s) =>
           relayState.removeExtensionPendingRequest(s, {
             extensionId: resolvedExtensionId,
             requestId: id,
           }),
         )
-        diagnostics?.('extension.command', 'disconnected', undefined, labels.get(resolvedExtensionId))
         const sendError = error instanceof Error ? error : new Error(String(error))
-        reject(new Error(`Extension send failed: ${method}`, { cause: sendError }))
+        pendingRequest.reject(new Error(`Extension send failed: ${method}`, { cause: sendError }), 'disconnected')
       }
     })
   }
@@ -1562,7 +1571,11 @@ export async function startPlayWriterCDPRelayServer({
     return result
   }
 
-  const app = new Hono<{ Variables: { diagnosticOutcome?: DiagnosticOutcome; diagnosticExtension?: ExtensionLabel } }>()
+  const app = new Hono<{ Variables: {
+    diagnosticOutcome?: DiagnosticOutcome
+    diagnosticExtension?: ExtensionLabel
+    diagnosticExecute?: ExecuteDiagnosticFields
+  } }>()
   if (diagnostics) {
     const routes = new Map<string, Parameters<DiagnosticRecorder>[0]>([
       ['/cli/execute', 'execute'], ['/cli/execute/identified', 'execute'], ['/cli/reset', 'session.reset'],
@@ -1579,7 +1592,8 @@ export async function startPlayWriterCDPRelayServer({
       const start = performance.now()
       await next()
       const outcome = c.get('diagnosticOutcome') ?? diagnosticHttpOutcome(c.res.status)
-      diagnostics(op, outcome, performance.now() - start, c.get('diagnosticExtension'))
+      const execute = c.get('diagnosticExecute')
+      diagnostics(op, outcome, performance.now() - start, c.get('diagnosticExtension'), execute)
     })
   }
 
@@ -2455,8 +2469,7 @@ export async function startPlayWriterCDPRelayServer({
             }
 
             if (message.error) {
-              diagnostics?.('extension.command', 'failed', undefined, labels.get(connectionId))
-              pending.reject(new Error(message.error))
+              pending.reject(new Error(message.error), 'failed', diagnostics && extensionResponseErrorCode(message.error))
             } else {
               pending.resolve(message.result)
             }
@@ -2806,7 +2819,6 @@ export async function startPlayWriterCDPRelayServer({
             if (!ready) diagnostics?.('extension.ready', 'not_ready', performance.now() - openedAt, label)
             diagnostics?.('extension.close', event.code === 4001 ? 'replaced' : event.code === 1000 || event.code === 1001 ? 'ok' : 'disconnected', performance.now() - openedAt, label)
           }
-          labels.delete(connectionId)
           logger?.log(`Extension disconnected: code=${event.code} reason=${event.reason || 'none'} (${connectionId})`)
 
           // Reject all pending I/O requests (state cleanup happens in removeExtension below)
@@ -2814,9 +2826,10 @@ export async function startPlayWriterCDPRelayServer({
           if (closingExt) {
             stopExtensionPing(connectionId)
             for (const pending of closingExt.pendingRequests.values()) {
-              pending.reject(new Error('Extension connection closed'))
+              pending.reject(new Error('Extension connection closed'), 'disconnected')
             }
           }
+          labels.delete(connectionId)
 
           const currentRelayState = store.getState()
           const closingExtension = currentRelayState.extensions.get(connectionId)
@@ -3528,6 +3541,7 @@ export async function startPlayWriterCDPRelayServer({
           images: [],
           screenshots: [],
           isError: true,
+          executionOutcome: 'not_sent',
         },
         503,
       )
@@ -3547,26 +3561,32 @@ export async function startPlayWriterCDPRelayServer({
       const { code, timeout = DEFAULT_EXEC_TIMEOUT } = body
 
       if (!sessionId || !code) {
-        return c.json({ error: 'sessionId and code are required' }, 400)
+        return c.json({ error: 'sessionId and code are required', executionOutcome: 'not_sent' }, 400)
       }
       if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
         return c.json({ error: 'timeout must be a positive finite number' }, 400)
       }
       if (body.executionId !== undefined && !isExecutionId(body.executionId)) {
-        return c.json({ error: 'Invalid execution ID' }, 400)
+        return c.json({ error: 'Invalid execution ID', executionOutcome: 'not_sent' }, 400)
       }
       const requestRelayId = body.executionId && getExecutionRelayId(body.executionId)
       if (requestRelayId && requestRelayId !== relayInstanceId) {
         return c.json({ error: 'This execution belongs to an earlier relay instance. Inspect the tab before retrying.' }, 409)
       }
       if (c.req.path === '/cli/execute/identified' && !requestRelayId) {
-        return c.json({ error: 'A relay-bound execution ID is required. Create an ID before starting the run.' }, 400)
+        return c.json({ error: 'A relay-bound execution ID is required. Create an ID before starting the run.', executionOutcome: 'not_sent' }, 400)
       }
 
       const manager = await getExecutorManager()
       const existingExecutor = manager.getSession(sessionId)
       if (!existingExecutor || deletingSessions.has(sessionId)) {
-        return c.json({ text: sessionNotFoundMessage(sessionId), images: [], screenshots: [], isError: true }, 404)
+        return c.json({
+          text: sessionNotFoundMessage(sessionId),
+          images: [],
+          screenshots: [],
+          isError: true,
+          executionOutcome: requestRelayId ? 'unknown' : 'not_sent',
+        }, 404)
       }
       const executionId = body.executionId ?? createExecutionId()
       const entry = executionRuns.begin(sessionId, executionId)
@@ -3581,6 +3601,7 @@ export async function startPlayWriterCDPRelayServer({
           images: [],
           screenshots: [],
           isError: run.state !== 'completed',
+          ...(run.state !== 'completed' && { executionOutcome: run.executionOutcome ?? 'unknown' }),
           execution: executionStatus(run),
         })
       }
@@ -3597,6 +3618,7 @@ export async function startPlayWriterCDPRelayServer({
       const connection = extensionId && getExtensionConnection(extensionId)
       const label = connection ? labels.get(connection.id) : undefined
       if (label) c.set('diagnosticExtension', label)
+      if (diagnostics) c.set('diagnosticExecute', { requestedTimeoutBucket: bucketRequestedTimeout(timeout) })
       const queuedAt = diagnostics ? performance.now() : 0
       let result: Awaited<ReturnType<typeof existingExecutor.execute>>
       startSessionExecute(sessionId)
@@ -3607,7 +3629,10 @@ export async function startPlayWriterCDPRelayServer({
           signal,
           diagnostics: diagnostics && {
             record: (op, outcome, ms) => diagnostics(op, outcome, ms, label),
-            failed: outcome => c.set('diagnosticOutcome', outcome),
+            failed: (outcome, terminalStage, action) => {
+              c.set('diagnosticOutcome', outcome)
+              if (terminalStage) c.set('diagnosticExecute', { ...c.get('diagnosticExecute'), terminalStage, action })
+            },
           },
           onStart: () => {
             diagnostics?.('execute.queue', 'ok', performance.now() - queuedAt, label)
@@ -3629,9 +3654,9 @@ export async function startPlayWriterCDPRelayServer({
           },
         })
         if (result.isError && !c.get('diagnosticOutcome')) c.set('diagnosticOutcome', signal.aborted ? 'cancelled' : 'failed')
-        executionRuns.finish(sessionId, run, result.isError ? (signal.aborted ? 'cancelled' : 'failed') : 'completed')
+        executionRuns.finish(sessionId, run, result.isError ? (signal.aborted ? 'cancelled' : 'failed') : 'completed', result.executionOutcome)
       } catch (error) {
-        executionRuns.finish(sessionId, run, signal.aborted ? 'cancelled' : 'failed')
+        executionRuns.finish(sessionId, run, signal.aborted ? 'cancelled' : 'failed', run.state === 'queued' ? 'not_sent' : 'unknown')
         throw error
       } finally {
         if (run.target) publishExecutionBadge(run.target)

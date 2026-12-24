@@ -8,7 +8,7 @@ import path from 'node:path'
 import util from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { goke, isAgent } from 'goke'
-import { createExecutionId, getExecutionRelayId, isExecutionId } from './execution-runs.js'
+import { createExecutionId, describeExecutionOutcome, getExecutionRelayId, isExecutionId } from './execution-runs.js'
 import { z } from 'zod'
 import pc from 'picocolors'
 
@@ -284,8 +284,12 @@ async function executeCode(options: {
       requireExecutionId: options.executionId !== undefined,
     })
 
+    if (result.executionOutcome) console.error(describeExecutionOutcome(result.executionOutcome))
     if (result.status !== 200) {
       console.error(`Error: ${result.text}`)
+      if (result.executionOutcome === 'unknown') {
+        console.error(`Check the run with: better-playwriter execute status ${sessionId} ${executionId}`)
+      }
       process.exitCode = 1
       return
     }
@@ -378,8 +382,8 @@ cli
         signal: AbortSignal.timeout(5000),
       })
       console.log(options.json ? JSON.stringify(status) : `Execution ${status.executionId}: ${status.state}`)
-      if (status.state === 'unknown' && !options.json) {
-        console.log('The result is unavailable. Inspect the tab before deciding whether to run the command again.')
+      if (status.executionOutcome && !options.json) {
+        console.log(describeExecutionOutcome(status.executionOutcome))
       }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error))
@@ -1312,8 +1316,23 @@ cli
       const timing = row.timed ? `p50=${row.p50Ms}ms p95=${row.p95Ms}ms max=${row.maxMs}ms` : ''
       console.log([row.op, source, outcomes, timing].filter(Boolean).join('  '))
     }
+    for (const group of report.executeTimeouts) {
+      const requestedTimeout = group.requestedTimeoutBucket ?? 'unknown'
+      const action = group.action ? `  action=${group.action}` : ''
+      console.log(`execute timeout  stage=${group.terminalStage}  requestedTimeout=${requestedTimeout}  count=${group.count}${action}`)
+    }
+    for (const group of report.extensionCommandErrors) {
+      console.log(`extension command  command=${group.command}  code=${group.code}  outcome=${group.outcome}  count=${group.count}`)
+    }
     for (const event of report.recentProblems) {
-      console.log(new Date(event.at).toISOString(), event.op, event.outcome, event.instance ?? '')
+      console.log([
+        new Date(event.at).toISOString(), event.op, event.outcome, event.instance,
+        event.terminalStage && `stage=${event.terminalStage}`,
+        event.requestedTimeoutBucket && `requestedTimeout=${event.requestedTimeoutBucket}`,
+        event.action && `action=${event.action}`,
+        event.command && `command=${event.command}`,
+        event.code !== undefined && `code=${event.code}`,
+      ].filter(Boolean).join(' '))
     }
   })
 

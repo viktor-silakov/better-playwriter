@@ -1,5 +1,9 @@
-import { diagnosticFailure, observeToolMethods, toolHelpers, toolTiming, type DiagnosticRecorder, type DiagnosticOutcome } from './local-diagnostics.js'
+import {
+  diagnosticFailure, observeToolMethods, toolHelpers, toolTiming,
+  type DiagnosticRecorder, type DiagnosticOutcome, type ExecuteTerminalStage, type BrowserAction,
+} from './local-diagnostics.js'
 import { readEnv, getRelayPort } from './runtime-config.js'
+import type { ExecutionFailureOutcome } from './execution-runs.js'
 /**
  * PlaywrightExecutor - Manages browser connection and code execution per session.
  * Used by both MCP and CLI to execute Playwright code with persistent state.
@@ -332,13 +336,17 @@ export interface ExecuteScreenshot {
   labelCount: number
 }
 
-type ExecutionDiagnostics = { record: DiagnosticRecorder; failed(outcome: DiagnosticOutcome): void }
+type ExecutionDiagnostics = {
+  record: DiagnosticRecorder
+  failed(outcome: DiagnosticOutcome, terminalStage?: ExecuteTerminalStage, action?: BrowserAction): void
+}
 
 export interface ExecuteResult {
   text: string
   images: Array<{ data: string; mimeType: string }>
   screenshots: ExecuteScreenshot[]
   isError: boolean
+  executionOutcome?: ExecutionFailureOutcome
 }
 
 interface OutputEvent {
@@ -2268,12 +2276,12 @@ export class PlaywrightExecutor {
     return lines.length > 0 ? `${lines.join('\n')}\n` : ''
   }
 
-  /** Invalid fields and error texts on the pages this call acted on, as " It shows …: the step was likely rejected." */
-  private async describeRejectedStep(): Promise<string> {
+  /** Invalid fields and error texts observed after waiting for navigation. */
+  private async describeNavigationMessages(): Promise<string> {
     const pages = [...(this.actionStates?.keys() ?? [])].filter((page) => !page.isClosed()).slice(0, 3)
     const states = await Promise.all(pages.map((page) => capturePageActionState(page).catch(() => undefined)))
     const shown = states.flatMap((state) => [...(state?.invalid ?? []).map((name) => `invalid field "${name}"`), ...(state?.errors ?? []).map((text) => `error "${text}"`)]).slice(0, 3)
-    return shown.length ? ` It shows ${shown.join(', ')}: the step was likely turned down, so the address did not change.` : ''
+    return shown.length ? ` The page shows ${shown.join(', ')}.` : ''
   }
 
   /** A drag done in this call that left Chrome in a drag: input stops reaching the page until the mouse is let go. */
@@ -3742,6 +3750,11 @@ export class PlaywrightExecutor {
     const handoffPages = new Set<Page>()
 
     const abortController = new AbortController()
+    let phase: 'queue' | 'connection' | undefined = 'queue'
+    let scriptWatchdogError: CodeExecutionTimeoutError | undefined
+    let synchronousVmError: unknown
+    let scriptStarted = false
+    const timing = diagnostics && { record: diagnostics.record, actionTimeouts: new WeakMap<object, BrowserAction>() }
     let scriptStartedAt = 0
     // Bot challenge checks use what is left of the execute timeout, so they never extend a successful call.
     const challengeDeadline = () => {
@@ -3753,8 +3766,11 @@ export class PlaywrightExecutor {
       if (signal?.aborted) {
         throw new ExecuteCancelledError()
       }
+      phase = undefined
       onStart?.()
+      phase = 'connection'
       const { context } = await this.ensureConnection()
+      phase = undefined
       if (signal?.aborted) {
         throw new ExecuteCancelledError()
       }
@@ -5036,11 +5052,22 @@ export class PlaywrightExecutor {
             throw new ExecuteCancelledError()
           }
           // Runs in this executor's async context, so a forgotten await becomes a warning in this session.
-          const runScript = () =>
-            runAsFaultOwner({ owner: this, run: () => script.runInContext(vmContext, { timeout, displayErrors: true }) })
+          const runScript = () => runAsFaultOwner({
+            owner: this,
+            run: () => {
+              scriptStarted = true
+              try {
+                return script.runInContext(vmContext, { timeout, displayErrors: true })
+              } catch (error) {
+                // The VM's synchronous deadline throws here. Script rejections arrive through its Promise.
+                synchronousVmError = error
+                throw error
+              }
+            },
+          })
           return await Promise.race([
             chromium.runWithAbortSignal(abortController.signal, () =>
-              scriptSignal.run(abortController.signal, () => scriptActions.run(this.onAgentAction, () => diagnostics ? toolTiming.run(diagnostics.record, runScript) : runScript())),
+              scriptSignal.run(abortController.signal, () => scriptActions.run(this.onAgentAction, () => timing ? toolTiming.run(timing, runScript) : runScript())),
             ),
             new Promise((_, reject) => {
               // The race does not stop the script. Abort it so its running and later Playwright calls fail.
@@ -5049,7 +5076,9 @@ export class PlaywrightExecutor {
                 reject(error)
               }
               timer = setTimeout(() => {
-                stop(new CodeExecutionTimeoutError(timeout))
+                const error = new CodeExecutionTimeoutError(timeout)
+                scriptWatchdogError = error
+                stop(error)
               }, timeout)
               onCallerAbort = () => {
                 stop(new ExecuteCancelledError())
@@ -5114,16 +5143,37 @@ export class PlaywrightExecutor {
 
       return { text: finalText, images, screenshots, isError: false }
     } catch (error: any) {
-      const errorStack = error.stack || error.message
-      const isExecutionTimeout =
-        error instanceof CodeExecutionTimeoutError || error?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+      const executionOutcome = scriptStarted ? 'unknown' : 'not_sent'
+      if (scriptStarted) abortController.abort(error)
+      const errorStack = error?.stack || error?.message || String(error)
+      const isCodeExecutionTimeout = error instanceof CodeExecutionTimeoutError
+      const isVmExecutionTimeout = !isCodeExecutionTimeout && error?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+      const isExecutionTimeout = isCodeExecutionTimeout || isVmExecutionTimeout
       const isTimeoutError =
         isExecutionTimeout ||
         error instanceof ExecuteCancelledError ||
         error?.name === 'TimeoutError' ||
         error?.name === 'AbortError'
 
-      diagnostics?.failed(signal?.aborted || error instanceof ExecuteCancelledError ? 'cancelled' : isExecutionTimeout ? 'timeout' : diagnosticFailure(error))
+      if (diagnostics) {
+        const outcome = signal?.aborted || error instanceof ExecuteCancelledError
+          ? 'cancelled'
+          : isExecutionTimeout ? 'timeout' : diagnosticFailure(error)
+        let terminalStage: ExecuteTerminalStage | undefined
+        let action: BrowserAction | undefined
+        if (outcome === 'timeout') {
+          if (phase === 'connection') terminalStage = 'connection'
+          else if (error === scriptWatchdogError || (isVmExecutionTimeout && error === synchronousVmError)) {
+            terminalStage = 'script_watchdog'
+          } else {
+            action = timing?.actionTimeouts.get(error)
+            terminalStage = action ? 'action' : 'unknown'
+          }
+        } else if (outcome === 'cancelled' && phase === 'queue') {
+          terminalStage = 'queue'
+        }
+        diagnostics.failed(outcome, terminalStage, action)
+      }
       this.logger.error('Error in execute:', errorStack)
 
       if (error instanceof ExecuteCancelledError && handoffPages.size > 0) {
@@ -5145,8 +5195,6 @@ export class PlaywrightExecutor {
       }
 
       const logsText = formatConsoleLogs({ logs: consoleLogs, title: 'Console output (before error)' })
-      // A wait that failed after clicks the page never got: the real cause comes first, not a locator hint.
-      const lostInput = (await this.describeLostInput().catch(() => [] as string[])).join('\n')
       // A step that failed after an earlier one navigated: the agent looked for the old page's element.
       const moved = [...(this.actionStates ?? [])]
         .filter(([page, before]) => before && !page.isClosed() && page.url() !== before.url)
@@ -5170,13 +5218,14 @@ export class PlaywrightExecutor {
         !resolvedThenTimedOut && /Timeout \d+ms exceeded/.test(String(error?.message)) && /waiting for .*locator\('[^\n]*\[[^\n]*=/.test(String(error?.message))
           ? await this.describeAttributeMiss(String(error.message)).catch(() => '')
           : ''
-      // A wait for a new address after a step the page turned down: what the page shows is why it stayed.
-      const rejectedStep = /^page\.(?:waitForURL|waitForNavigation): Timeout/m.test(String(error?.message)) ? await this.describeRejectedStep().catch(() => '') : ''
+      const navigationMessages = /^page\.(?:waitForURL|waitForNavigation): Timeout/m.test(String(error?.message))
+        ? await this.describeNavigationMessages().catch(() => '')
+        : ''
       const resetHint = (() => {
         const message = error instanceof Error ? error.message : String(error)
         const sentBy = this.enterSubmits?.at(-1)
         if (sentBy !== undefined && /is covered by|intercepts pointer events|hides the rest of the page/.test(message)) {
-          return `\n\n[HINT: Enter${sentBy ? ` at line ${sentBy}` : ''} sent the form earlier in this script, so what covers this step is most likely its result. Where Enter was meant to pick an option or confirm a value, click the option or press Tab instead; or close the dialog before this step.]`
+          return `\n\n[HINT: Enter${sentBy ? ` at line ${sentBy}` : ''} sent the form earlier in this script. Inspect the overlay for any result of that submission.]`
         }
         if (/intercepts pointer events/.test(message)) {
           if (coveringDialog === undefined) {
@@ -5189,20 +5238,20 @@ export class PlaywrightExecutor {
             const firstClass = /\bclass="([^"]+)"/.exec(attributes)?.[1]?.trim().split(/\s+/)[0]
             const selector = tag ? (id ? `#${id}` : `${tag}${firstClass && !firstClass.includes('…') ? `.${firstClass}` : ''}`) : undefined
             if (selector && selector !== tag) {
-              return `\n\n[HINT: ${selector} covers the target. If it is a layer over the page, close it with its own control, or remove it: await page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()). If it is part of the same row or label, click it instead. A control that shows only on hover can be used from the keyboard: await element.focus(); await page.keyboard.press('Enter').]`
+              return `\n\n[HINT: ${selector} covers the target. Check the result with a screenshot or snapshot first. If you still need to act and the overlay blocks the target, use its close control or remove it with await page.locator(${JSON.stringify(selector)}).evaluate((el) => el.remove()).]`
             }
             // No dialog: often a control that only shows on hover, such as a message's menu button.
-            return '\n\n[HINT: Another element covers the target and no dialog is open. If the covering element is part of the same row or label, click that element. A control that shows only on hover can be used from the keyboard: await element.focus(); await page.keyboard.press(\'Enter\'). Then take a snapshot to see what opened.]'
+            return '\n\n[HINT: Another element covers the target and no dialog is open. Inspect the covered area with a screenshot.]'
           }
           const dialog = coveringDialog ? `the dialog "${coveringDialog}"` : 'an open dialog'
-          return `\n\n[HINT: The target is covered by ${dialog}. Find it with snapshot({ page, search: /dialog|modal/i }) and close or answer it first.]`
+          return `\n\n[HINT: The target is covered by ${dialog}. Read it with snapshot({ page, search: /dialog|modal/i }).]`
         }
         // Snapshot roles come from Chrome. Playwright computes its own, and the two differ for some elements,
         // such as an editable div without a role.
         // An index past the last match waits like a missing element. A list that keeps only the rows near
         // the viewport in the page is the usual cause.
         if (resolvedThenTimedOut) {
-          return '\n\n[HINT: The locator found the element; the step after the lookup ran out of time. The call log says what it waited for. Keep the locator: on a busy page, run the step again or give it its own timeout.]'
+          return '\n\n[HINT: The locator found the element. The call log shows what timed out after the lookup.]'
         }
         if (/Timeout \d+ms exceeded/.test(message) && /waiting for .*\.nth\([1-9]\d*\)/.test(message)) {
           return '\n\n[HINT: The locator ends with an index. Fewer elements may match than the index needs: check count() first. A long list often keeps only the rows near the viewport in the page; load more with scrollRegion({ locator, by }).]'
@@ -5228,7 +5277,7 @@ export class PlaywrightExecutor {
           // The address the page did reach answers the agent's next question.
           const urls = [...new Set([...(this.actionStates?.keys() ?? []), ...(this.navigatedPages ?? [])].filter((page) => !page.isClosed()).map((page) => page.url()))].slice(0, 3)
           if (urls.length) {
-            return `\n\n[HINT: The page is at ${urls.map((url) => shortenUrlForOutput(url)).join(', ')} now.${rejectedStep} If that is where the action led, match it, or wait for an element of the new page instead of its address.]`
+            return `\n\n[HINT: The page is at ${urls.map((url) => shortenUrlForOutput(url)).join(', ')} now.${navigationMessages} Use a read-only check to verify the result.]`
           }
         }
         if (/strict mode violation: .* resolved to \d+ elements/i.test(message)) {
@@ -5267,7 +5316,7 @@ export class PlaywrightExecutor {
         }
         if (isTimeoutError) return ''
         if (NAVIGATION_RACE_ERROR.test(message)) {
-          return '\n\n[HINT: The page navigated while this ran. Wait for it to load, then run the step again. Do not reset the session.]'
+          return '\n\n[HINT: The page navigated while this ran. Wait for it to load before inspecting the result.]'
         }
         // A child frame read by index right after goto: the page had not attached it yet.
         if (/Cannot read properties of (undefined|null)/.test(message) && /\b(frames|childFrames)\(\)\s*\[|\.frame\(/.test(code)) {
@@ -5284,16 +5333,17 @@ export class PlaywrightExecutor {
       // Playwright dims its call log with ANSI codes: noise when the reader is not a terminal.
       // Frames of this package carry local paths and nothing the agent can act on: keep those of its own code.
       const errorText = shortenCallLog(
-        trimStackForAgent(String(isTimeoutError ? error.message : errorStack).replace(/\u001b\[[0-9;]*m/g, '')),
+        trimStackForAgent(String(isTimeoutError ? error?.message ?? errorStack : errorStack).replace(/\u001b\[[0-9;]*m/g, '')),
       )
       return {
         text: boundExecuteOutput({
           before: outputText + logsText,
-          after: `${lostInput ? `\n${lostInput}` : ''}${moved ? `\n${moved}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.readValuesNote()}${this.lostResultsNote(consoleLogs.length)}`,
+          after: `${moved ? `\n${moved}` : ''}\nError executing code: ${errorText}${resetHint}${describeActionCap(String(error?.message), timeout)}${this.readValuesNote()}${this.lostResultsNote(consoleLogs.length)}`,
         }),
         images: [],
         screenshots: [],
         isError: true,
+        executionOutcome,
       }
     } finally {
       this.navigatedPages = null

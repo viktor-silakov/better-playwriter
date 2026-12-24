@@ -9,6 +9,7 @@ import pc from 'picocolors'
 import dedent from 'string-dedent'
 import { parseRelayHost } from './utils.js'
 import type { TabGroupColor } from './protocol.js'
+import type { ExecutionFailureOutcome, ExecutionStatus } from './execution-runs.js'
 import {
   ensureRelayServer,
   waitForConnectedExtensions,
@@ -684,7 +685,7 @@ export async function resetSession({ relay, sessionId, cwd }: { relay: RelayTarg
   return postRelay<{ pagesCount: number }>({ relay, path: '/cli/reset', body: { sessionId, cwd } })
 }
 
-export type ReportedExecutionStatus = import('./execution-runs.js').ExecutionStatus | { executionId: string; state: 'unknown' }
+export type ReportedExecutionStatus = ExecutionStatus | { executionId: string; state: 'unknown'; executionOutcome: 'unknown' }
 
 export type ExecuteResponse = {
   /** HTTP status. 404: the session does not exist (it ended or the relay restarted) */
@@ -693,7 +694,8 @@ export type ExecuteResponse = {
   images: Array<{ data: string; mimeType: string }>
   screenshots: Array<{ path: string; base64: string; snapshot: string; labelCount: number }>
   isError: boolean
-  execution?: import('./execution-runs.js').ExecutionStatus
+  execution?: ExecutionStatus
+  executionOutcome?: ExecutionFailureOutcome
 }
 
 export async function getExecutionStatus({
@@ -713,7 +715,12 @@ export async function getExecutionStatus({
   )
   if (response.status === 404) throw new Error('This relay does not support execution status. Update the relay.')
   if (!response.ok) throw new Error(await readRelayError(response))
-  return await response.json() as ReportedExecutionStatus
+  const status = await response.json() as ReportedExecutionStatus
+  if (status.state === 'unknown') return { ...status, executionOutcome: 'unknown' }
+  if (status.state === 'failed' || status.state === 'cancelled') {
+    return { ...status, executionOutcome: status.executionOutcome === 'not_sent' ? 'not_sent' : 'unknown' }
+  }
+  return status
 }
 
 export async function getExecutionRelayInstance({
@@ -757,25 +764,49 @@ export async function executeInSession({
   requireExecutionId?: boolean
 }): Promise<ExecuteResponse> {
   const endpoint = requireExecutionId ? '/cli/execute/identified' : '/cli/execute'
-  const { fetch: undiciFetch, dispatcher: executeDispatcher } = await getExecuteClient()
-  const response = await undiciFetch(`${getServerUrl(relay.host)}${endpoint}`, {
-    method: 'POST',
-    headers: buildAuthHeaders({ token: relay.token, json: true }),
-    body: JSON.stringify({ sessionId, code, timeout, cwd, executionId }),
-    dispatcher: executeDispatcher,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(timeout + EXECUTE_RESPONSE_GRACE_MS)]),
+  const failure = (status: number, text: string, outcome: unknown = 'unknown'): ExecuteResponse => ({
+    status, text, images: [], screenshots: [], isError: true,
+    executionOutcome: outcome === 'not_sent' ? 'not_sent' : 'unknown',
   })
-  if (!response.ok) {
-    // 503 while the relay drains for an upgrade and 404 for a lost session carry a readable text
-    const unsupported = requireExecutionId && response.status === 404 && !response.headers.get('content-type')?.startsWith('application/json')
-    return {
-      status: unsupported ? 501 : response.status,
-      text: unsupported ? 'This relay does not support identified executions. Update the relay.' : await readRelayError(response),
-      images: [],
-      screenshots: [],
-      isError: true,
+  let attempted = false
+  try {
+    const { fetch: undiciFetch, dispatcher: executeDispatcher } = await getExecuteClient()
+    const url = `${getServerUrl(relay.host)}${endpoint}`
+    const body = JSON.stringify({ sessionId, code, timeout, cwd, executionId })
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(timeout + EXECUTE_RESPONSE_GRACE_MS)])
+    requestSignal.throwIfAborted()
+    attempted = true
+    const response = await undiciFetch(url, {
+      method: 'POST',
+      headers: buildAuthHeaders({ token: relay.token, json: true }),
+      body,
+      dispatcher: executeDispatcher,
+      // A redirect can replay the POST after the first server ran it.
+      redirect: 'manual',
+      signal: requestSignal,
+    })
+    if (!response.ok) {
+      const unsupported = requireExecutionId && response.status === 404 && !response.headers.get('content-type')?.startsWith('application/json')
+      if (unsupported) return failure(501, 'This relay does not support identified executions. Update the relay.')
+      const text = await response.text()
+      let error: { error?: string; text?: string; executionOutcome?: unknown } | undefined
+      try { error = JSON.parse(text) } catch { /* An old relay or proxy may return plain text. */ }
+      return failure(response.status, error?.error || error?.text || `${response.status} ${text}`, error?.executionOutcome)
     }
+    const result = (await response.json()) as Omit<ExecuteResponse, 'status'>
+    if (typeof result?.isError !== 'boolean' || typeof result.text !== 'string' ||
+        !Array.isArray(result.images) || !Array.isArray(result.screenshots)) {
+      return failure(0, 'The relay returned an invalid execution result.')
+    }
+    return {
+      ...result,
+      status: response.status,
+      executionOutcome: result.isError ? (result.executionOutcome === 'not_sent' ? 'not_sent' : 'unknown') : undefined,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return attempted
+      ? failure(0, `Could not get the execution result from the relay: ${message}`)
+      : failure(0, message, 'not_sent')
   }
-  const result = (await response.json()) as Omit<ExecuteResponse, 'status'>
-  return { ...result, status: response.status }
 }

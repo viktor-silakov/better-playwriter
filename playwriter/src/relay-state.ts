@@ -55,7 +55,7 @@ export type ExtensionInfo = {
 
 export type ExtensionPendingRequest = {
   resolve: (result: unknown) => void
-  reject: (error: Error) => void
+  reject: (error: Error, outcome: 'failed' | 'disconnected', code?: unknown) => void
 }
 
 /**

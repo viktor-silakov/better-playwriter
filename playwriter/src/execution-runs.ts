@@ -5,10 +5,18 @@ const UUID_PATTERN = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const EXECUTION_ID_PATTERN = new RegExp(`^(?:(${UUID_PATTERN})\\.)?(\\d{13})-${UUID_PATTERN}$`)
 
 export type ExecutionState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+export type ExecutionFailureOutcome = 'not_sent' | 'unknown'
 
 export type ExecutionStatus = {
   executionId: string
   state: ExecutionState
+  executionOutcome?: ExecutionFailureOutcome
+}
+
+export function describeExecutionOutcome(outcome: ExecutionFailureOutcome): string {
+  return outcome === 'not_sent'
+    ? '[executionOutcome=not_sent] This request did not start the script or send its actions.'
+    : '[executionOutcome=unknown] Actions may already have taken effect. Do not repeat them blindly. First read the page without changing it to verify the result.'
 }
 
 export function createExecutionId(relayInstanceId?: string): string {
@@ -30,9 +38,7 @@ function getExecutionIssuedAt(executionId: string): number {
 
 type ExecutionTarget = { extensionKey: string; targetId: string }
 
-export type ExecutionRun = {
-  executionId: string
-  state: ExecutionState
+export type ExecutionRun = ExecutionStatus & {
   controller: AbortController
   target?: ExecutionTarget
   waiting?: boolean
@@ -77,8 +83,14 @@ export class ExecutionRuns {
     this.running.set(sessionId, run)
   }
 
-  finish(sessionId: string, run: ExecutionRun, state: 'completed' | 'failed' | 'cancelled'): void {
+  finish(
+    sessionId: string,
+    run: ExecutionRun,
+    state: 'completed' | 'failed' | 'cancelled',
+    executionOutcome?: ExecutionFailureOutcome,
+  ): void {
     run.state = state
+    run.executionOutcome = executionOutcome
     if (this.running.get(sessionId) === run) this.running.delete(sessionId)
   }
 
@@ -113,7 +125,11 @@ export class ExecutionRuns {
 }
 
 export function executionStatus(run: ExecutionRun): ExecutionStatus {
-  return { executionId: run.executionId, state: run.state }
+  return {
+    executionId: run.executionId,
+    state: run.state,
+    ...(run.executionOutcome && { executionOutcome: run.executionOutcome }),
+  }
 }
 
 export function sameExecutionTarget(a: ExecutionTarget | undefined, b: ExecutionTarget): boolean {
