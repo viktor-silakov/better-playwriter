@@ -1,5 +1,6 @@
 import type { Page, Request, Response } from '@xmorse/playwright-core'
 import { types } from 'node:util'
+import { siteOfHost } from './site-host.js'
 
 const MAX_REQUESTS_PER_PAGE = 200
 
@@ -21,11 +22,6 @@ export type RecentRequestsOptions = {
 
 const buffers = new WeakMap<Page, { entries: RecentRequest[]; cursor: number }>()
 
-/** The site of a host: its last two labels ("mail.example.com" → "example.com"). */
-function siteOf(hostname: string): string {
-  return hostname.toLowerCase().split('.').slice(-2).join('.')
-}
-
 /** Request types another site sends without the page waiting on them: pixels, fonts, beacons, the rest. */
 const CROSS_SITE_BACKGROUND_TYPES = new Set(['image', 'font', 'ping', 'other', 'media'])
 
@@ -35,7 +31,7 @@ const CROSS_SITE_BACKGROUND_TYPES = new Set(['image', 'font', 'ping', 'other', '
  */
 export function isCrossSiteBackground(pageUrl: string, url: string, resourceType: string): boolean {
   try {
-    return CROSS_SITE_BACKGROUND_TYPES.has(resourceType) && siteOf(new URL(url).hostname) !== siteOf(new URL(pageUrl).hostname)
+    return CROSS_SITE_BACKGROUND_TYPES.has(resourceType) && siteOfHost(new URL(url).hostname) !== siteOfHost(new URL(pageUrl).hostname)
   } catch {
     return false
   }

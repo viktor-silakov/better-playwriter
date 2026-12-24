@@ -52,7 +52,19 @@ export const probePageScript = () => {
   const scope = globalThis as any
   const location = scope.location
   const navigation = scope.performance.getEntriesByType('navigation')[0] as { responseStatus?: number } | undefined
-  const site = (host: string) => host.toLowerCase().split('.').slice(-2).join('.')
+  const ccSldRe =
+    /^(?:ac|asn|biz|co|com|ed|edu|firm|gen|go|gob|gouv|gov|govt|gr|id|idv|ind|info|k12|lg|ltd|me|med|mi|mil|muni|ne|net|nic|nom|or|org|pe|per|plc|pro|re|res|sch|school|sld|tur|web)$/
+  const site = (hostname: string) => {
+    const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (!clean || clean.includes(':')) return clean
+    const parts = clean.split('.')
+    if (parts.length < 2) return clean
+    const tld = parts[parts.length - 1]!
+    if (/^\d+$/.test(tld)) return clean
+    const sld = parts[parts.length - 2]!
+    const isCcSld = /^[a-z]{2}$/.test(tld) && parts.length >= 3 && ccSldRe.test(sld)
+    return parts.slice(isCcSld ? -3 : -2).join('.')
+  }
   const pageSite = site(location.hostname)
   const widgets: string[] = []
   for (const frame of Array.from(document.querySelectorAll('iframe')) as any[]) {

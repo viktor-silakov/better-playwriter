@@ -35,6 +35,123 @@ export interface WaitForPageLoadResult {
   timedOut: boolean
 }
 
+export function evaluatePageLoadState(arg: {
+  filteredExtensions: string[]
+  stuckThreshold: number
+  slowResourceThreshold: number
+  watchDom: boolean
+  waitId: string
+}): {
+  ready: boolean
+  readyState: string
+  pendingRequests: string[]
+  quietForMs: number
+  resourceQuietForMs: number
+} {
+  const { filteredExtensions, stuckThreshold, slowResourceThreshold, watchDom, waitId } = arg
+  const doc = globalThis.document as { readyState: string }
+  const readyState = doc.readyState
+
+  if (readyState !== 'complete') {
+    return { ready: false, readyState, pendingRequests: [`document.readyState: ${readyState}`], quietForMs: 0, resourceQuietForMs: 0 }
+  }
+
+  const resources = (performance as any).getEntriesByType('resource') as Array<{
+    name: string
+    startTime: number
+    responseEnd: number
+    initiatorType?: string
+  }>
+  const now = (performance as any).now() as number
+  // Another site's pixels, beacons and fonts: told by the request, never by a list of known services.
+  const ccSldRe =
+    /^(?:ac|asn|biz|co|com|ed|edu|firm|gen|go|gob|gouv|gov|govt|gr|id|idv|ind|info|k12|lg|ltd|me|med|mi|mil|muni|ne|net|nic|nom|or|org|pe|per|plc|pro|re|res|sch|school|sld|tur|web)$/
+  const site = (hostname: string) => {
+    const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (!clean || clean.includes(':')) return clean
+    const parts = clean.split('.')
+    if (parts.length < 2) return clean
+    const tld = parts[parts.length - 1]!
+    if (/^\d+$/.test(tld)) return clean
+    const sld = parts[parts.length - 2]!
+    const isCcSld = /^[a-z]{2}$/.test(tld) && parts.length >= 3 && ccSldRe.test(sld)
+    return parts.slice(isCcSld ? -3 : -2).join('.')
+  }
+  const pageSite = site((globalThis as any).location.hostname)
+  const crossSiteBackground = (r: { name: string; initiatorType?: string }) => {
+    try {
+      return ['img', 'image', 'beacon', 'ping', 'other', 'css', 'link'].includes(String(r.initiatorType)) && site(new URL(r.name).hostname) !== pageSite
+    } catch {
+      return false
+    }
+  }
+
+  // Time since the last request that matters finished. Beacons and trackers do not show content.
+  const lastFinished = resources.reduce((latest, r) => {
+    const ignored =
+      r.responseEnd <= 0 ||
+      r.initiatorType === 'beacon' ||
+      r.initiatorType === 'ping' ||
+      crossSiteBackground(r)
+    return ignored ? latest : Math.max(latest, r.responseEnd)
+  }, 0)
+  // Chrome stops recording resources once its buffer is full (250 entries, less than a mail app loads),
+  // so the content arriving in the DOM is the second sign that the page is still building itself.
+  const scope = globalThis as any
+  if (watchDom && !scope.__playwriterDomWatch) {
+    const watch = { last: now, observer: undefined as any, users: {} as Record<string, true> }
+    watch.observer = new scope.MutationObserver(() => {
+      watch.last = (performance as any).now()
+    })
+    watch.observer.observe(globalThis.document, { subtree: true, childList: true, characterData: true })
+    scope.__playwriterDomWatch = watch
+  }
+  // Two waits on one page share the observer: each registers, and the last one out removes it.
+  if (watchDom) {
+    scope.__playwriterDomWatch.users[waitId] = true
+  }
+  const resourceQuietForMs = now - lastFinished
+  const domQuietForMs = scope.__playwriterDomWatch ? now - scope.__playwriterDomWatch.last : Infinity
+  const quietForMs = Math.min(resourceQuietForMs, domQuietForMs)
+
+  const pendingRequests = resources
+    .filter((r) => {
+      if (r.responseEnd > 0) {
+        return false
+      }
+
+      const elapsed = now - r.startTime
+      const url = r.name.toLowerCase()
+
+      if (url.startsWith('data:')) {
+        return false
+      }
+
+      if (crossSiteBackground(r)) {
+        return false
+      }
+
+      if (elapsed > stuckThreshold) {
+        return false
+      }
+
+      if (elapsed > slowResourceThreshold && filteredExtensions.some((ext) => url.includes(ext))) {
+        return false
+      }
+
+      return true
+    })
+    .map((r) => r.name)
+
+  return {
+    ready: pendingRequests.length === 0,
+    readyState,
+    pendingRequests,
+    quietForMs,
+    resourceQuietForMs,
+  }
+}
+
 export async function waitForPageLoad(options: WaitForPageLoadOptions): Promise<WaitForPageLoadResult> {
   const waitId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
   try {
@@ -99,109 +216,7 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
   }> => {
     const result = await evaluateIsolated({
       target: page,
-      fn: ({
-        filteredExtensions,
-        stuckThreshold,
-        slowResourceThreshold,
-        watchDom,
-        waitId,
-      }): {
-        ready: boolean
-        readyState: string
-        pendingRequests: string[]
-        quietForMs: number
-        resourceQuietForMs: number
-      } => {
-        const doc = globalThis.document as { readyState: string }
-        const readyState = doc.readyState
-
-        if (readyState !== 'complete') {
-          return { ready: false, readyState, pendingRequests: [`document.readyState: ${readyState}`], quietForMs: 0, resourceQuietForMs: 0 }
-        }
-
-        const resources = (performance as any).getEntriesByType('resource') as Array<{
-          name: string
-          startTime: number
-          responseEnd: number
-          initiatorType?: string
-        }>
-        const now = (performance as any).now() as number
-        // Another site's pixels, beacons and fonts: told by the request, never by a list of known services.
-        const site = (host: string) => host.toLowerCase().split('.').slice(-2).join('.')
-        const pageSite = site((globalThis as any).location.hostname)
-        const crossSiteBackground = (r: { name: string; initiatorType?: string }) => {
-          try {
-            return ['img', 'image', 'beacon', 'ping', 'other', 'css', 'link'].includes(String(r.initiatorType)) && site(new URL(r.name).hostname) !== pageSite
-          } catch {
-            return false
-          }
-        }
-
-        // Time since the last request that matters finished. Beacons and trackers do not show content.
-        const lastFinished = resources.reduce((latest, r) => {
-          const ignored =
-            r.responseEnd <= 0 ||
-            r.initiatorType === 'beacon' ||
-            r.initiatorType === 'ping' ||
-            crossSiteBackground(r)
-          return ignored ? latest : Math.max(latest, r.responseEnd)
-        }, 0)
-        // Chrome stops recording resources once its buffer is full (250 entries, less than a mail app loads),
-        // so the content arriving in the DOM is the second sign that the page is still building itself.
-        const scope = globalThis as any
-        if (watchDom && !scope.__playwriterDomWatch) {
-          const watch = { last: now, observer: undefined as any, users: {} as Record<string, true> }
-          watch.observer = new scope.MutationObserver(() => {
-            watch.last = (performance as any).now()
-          })
-          watch.observer.observe(globalThis.document, { subtree: true, childList: true, characterData: true })
-          scope.__playwriterDomWatch = watch
-        }
-        // Two waits on one page share the observer: each registers, and the last one out removes it.
-        if (watchDom) {
-          scope.__playwriterDomWatch.users[waitId] = true
-        }
-        const resourceQuietForMs = now - lastFinished
-        const domQuietForMs = scope.__playwriterDomWatch ? now - scope.__playwriterDomWatch.last : Infinity
-        const quietForMs = Math.min(resourceQuietForMs, domQuietForMs)
-
-        const pendingRequests = resources
-          .filter((r) => {
-            if (r.responseEnd > 0) {
-              return false
-            }
-
-            const elapsed = now - r.startTime
-            const url = r.name.toLowerCase()
-
-            if (url.startsWith('data:')) {
-              return false
-            }
-
-            if (crossSiteBackground(r)) {
-              return false
-            }
-
-            if (elapsed > stuckThreshold) {
-              return false
-            }
-
-            if (elapsed > slowResourceThreshold && filteredExtensions.some((ext) => url.includes(ext))) {
-              return false
-            }
-
-            return true
-          })
-          .map((r) => r.name)
-
-        return {
-          ready: pendingRequests.length === 0,
-          readyState,
-          pendingRequests,
-          quietForMs,
-          resourceQuietForMs,
-        }
-      },
+      fn: evaluatePageLoadState,
       arg: {
         filteredExtensions: FILTERED_EXTENSIONS,
         stuckThreshold: 10000,
