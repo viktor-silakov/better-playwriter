@@ -370,11 +370,28 @@ describe('execute output', () => {
   it('splits the budget when both logs and return value are long', () => {
     const out = boundExecuteOutput({ before: 'L'.repeat(500), after: 'R'.repeat(500), maxLength: 200 })
     expect(out).toMatchInlineSnapshot(`
-      "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
-      ... [422 characters of logs omitted] ...
-      LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR
-      [Truncated to 80 of 500 characters. Use snapshot({ search }), or write large data to a file and return a summary]"
+      "LLLLLLLLLLLLLLLLLLL
+      ... [462 characters of logs omitted] ...
+      LLLLLLLLLLLLLLLLLLLRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR
+      [Truncated to 120 of 500 characters. Use snapshot({ search }), or write large data to a file and return a summary]"
     `)
+  })
+
+  it('preserves at least 60% of snapshot output when logs are also noisy at the default limit', () => {
+    const before =
+      'HEAD_LOG_LINE_00001\n' +
+      Array.from({ length: 398 }, (_, i) => `log line ${String(i).padStart(10, '0')}\n`).join('') +
+      'TAIL_LOG_LINE_99999\n'
+    const after = Array.from({ length: 400 }, (_, i) => `- item ${String(i).padStart(12, '0')}\n`).join('')
+    expect(before).toHaveLength(8_000)
+    expect(after).toHaveLength(8_000)
+
+    const out = boundExecuteOutput({ before, after })
+    expect(out).toContain('HEAD_LOG_LINE_00001')
+    expect(out).toContain('TAIL_LOG_LINE_99999')
+    expect(out).toContain('characters of logs omitted')
+    expect(out).toContain(after.slice(0, 6_000))
+    expect(out).toContain('[Truncated to 6000 of 8000 characters.')
   })
 
   it('returns short output unchanged', () => {

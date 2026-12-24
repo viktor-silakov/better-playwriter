@@ -1,8 +1,8 @@
 // Kept apart from executor.ts so the MCP process can bound output without loading the executor and its parsers.
 
 export const MAX_EXECUTE_OUTPUT_LENGTH = 10_000
-// Warnings + logs get at least this share when the return value is also large
-const LOGS_MIN_SHARE = 0.6
+// Return value or error gets at least this share when warnings/logs are also large
+const RETURN_MIN_SHARE = 0.6
 
 /**
  * Join execute output and truncate it once. `before` (warnings, logs) keeps its head
@@ -20,8 +20,8 @@ export function boundExecuteOutput({
   if (before.length + after.length <= maxLength) {
     return before + after
   }
-  const beforeBudget = Math.min(before.length, Math.max(Math.floor(maxLength * LOGS_MIN_SHARE), maxLength - after.length))
-  const afterBudget = maxLength - beforeBudget
+  const afterBudget = Math.min(after.length, Math.max(Math.floor(maxLength * RETURN_MIN_SHARE), maxLength - before.length))
+  const beforeBudget = maxLength - afterBudget
   const truncatedBefore = (() => {
     if (before.length <= beforeBudget) {
       return before

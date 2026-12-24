@@ -456,6 +456,77 @@ async function roleNames(locator: Locator, role: string): Promise<string[]> {
 }
 
 /**
+ * Self-contained browser-side snapshot used by `look()` via `evaluateIsolated`.
+ * Must not reference any module-level helpers, imports, or outer variables because
+ * it is serialized with `fn.toString()` into the page's isolated world.
+ */
+export function computeLookSnapshot(): { signature: string; loading: boolean } {
+  const doc = (globalThis as any).document
+  // A visible loading indicator ("Wait for it…" with a spinner) means the page is on its way, even while its
+  // elements and text hold still: a button renamed when the load ends was stopped as missing.
+  const shown = (element: any) => element.checkVisibility?.() !== false && element.getBoundingClientRect().width > 0
+  // Only what the page declares: class names such as "loading" stay on many pages for good.
+  const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].slice(0, 40)
+
+  const hashFoldedText = (text: string, maxChars: number, seed: number): number => {
+    let h = seed | 0
+    const limit = Math.min(text.length, maxChars)
+    for (let i = 0; i < limit; i++) {
+      const code = text.charCodeAt(i)
+      // Fold ASCII digits 0-9 to '0' so a live clock or countdown timer does not look like page progress
+      const folded = code >= 48 && code <= 57 ? 48 : code
+      h = (Math.imul(h, 31) + folded) | 0
+    }
+    return h >>> 0
+  }
+
+  const MAX_ELEMENTS = 4000
+  const all = doc.getElementsByTagName('*')
+  const step = all.length > MAX_ELEMENTS ? Math.ceil(all.length / MAX_ELEMENTS) : 1
+  let stateHash = 0
+  let shadowCount = 0
+  let shadowTextHash = 0
+  const stateAttrs = [
+    'aria-disabled',
+    'aria-hidden',
+    'aria-expanded',
+    'aria-checked',
+    'aria-selected',
+    'aria-busy',
+    'aria-invalid',
+    'aria-current',
+    'style',
+  ]
+
+  for (let i = 0; i < all.length; i += step) {
+    const el = all[i] as any
+    let mark = (el.hidden ? 1 : 0) | (el.disabled ? 2 : 0) | (el.readOnly ? 4 : 0) | (el.open ? 8 : 0)
+    if (typeof el.hasAttributes === 'function' ? el.hasAttributes() : true) {
+      for (const attr of stateAttrs) {
+        const val = typeof el.getAttribute === 'function' ? el.getAttribute(attr) : null
+        if (val !== null) {
+          mark = (Math.imul(mark, 33) + hashFoldedText(String(val), 80, attr.charCodeAt(5) || 7)) | 0
+        }
+      }
+    }
+    stateHash = (Math.imul(stateHash, 31) + mark + i) | 0
+    if (el.shadowRoot) {
+      const sEls = typeof el.shadowRoot.querySelectorAll === 'function' ? el.shadowRoot.querySelectorAll('*').length : 0
+      shadowCount += sEls
+      shadowTextHash = hashFoldedText(String(el.shadowRoot.textContent ?? ''), 20_000, shadowTextHash)
+    }
+  }
+
+  const bodyText = String(doc.body?.textContent ?? '')
+  const textHash = hashFoldedText(bodyText, 200_000, 0)
+
+  return {
+    signature: `${all.length}:${bodyText.length}:${textHash}:${stateHash >>> 0}:${shadowCount}:${shadowTextHash}`,
+    loading: busy.some(shown),
+  }
+}
+
+/**
  * One look at a missing element. The names of its role are read on each look only when a near name is to be
  * found; otherwise a count of the role is enough until the error is thrown.
  */
@@ -467,19 +538,11 @@ async function look(locator: Locator, role: string | undefined, wantNames: boole
       return { count, signature: '', names: [], roleCount: 0 }
     }
     const frame = lookupFrame(locator)
-    // Element count and text length change with anything the page adds, removes or rewrites. Text length,
-    // not the text: building the whole text as one string costs a large page a lot on every look.
+    // Track element count, digit-folded text hash, control/ARIA state, and open shadow roots so SPA
+    // transitions without tag-count or length changes still register, while ticking clocks settle.
     const { signature, loading } = await evaluateIsolated({
       target: frame,
-      fn: () => {
-        const doc = (globalThis as any).document
-        // A visible loading indicator ("Wait for it…" with a spinner) means the page is on its way, even while its
-        // elements and text hold still: a button renamed when the load ends was stopped as missing.
-        const shown = (element: any) => element.checkVisibility?.() !== false && element.getBoundingClientRect().width > 0
-        // Only what the page declares: class names such as "loading" stay on many pages for good.
-        const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].slice(0, 40)
-        return { signature: `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`, loading: busy.some(shown) }
-      },
+      fn: computeLookSnapshot,
     })
     if (!role) {
       return { count, signature, names: [], roleCount: 0, loading }
