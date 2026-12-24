@@ -6,7 +6,7 @@ type AutoAttachMask = {
   prefix: boolean
 }
 
-export type AutoAttachSettings = { masks: string[]; remember: boolean }
+export type AutoAttachSettings = { masks: string[]; remember: boolean; group: boolean }
 
 function parseHttpUrl(value: string): URL | null {
   if (!/^https?:\/\/[^/\\\s]/i.test(value) || !URL.canParse(value)) return null
@@ -45,8 +45,8 @@ export function matchesAutoAttachMask(value: string | undefined, masks: string[]
 }
 
 export function readAutoAttachSettings(value: unknown): AutoAttachSettings {
-  if (!value || typeof value !== 'object') return { masks: [], remember: true }
-  const settings = value as { masks?: unknown; remember?: unknown }
+  if (!value || typeof value !== 'object') return { masks: [], remember: true, group: true }
+  const settings = value as { masks?: unknown; remember?: unknown; group?: unknown }
   const masks: string[] = []
   if (Array.isArray(settings.masks)) {
     for (const value of settings.masks) {
@@ -54,5 +54,5 @@ export function readAutoAttachSettings(value: unknown): AutoAttachSettings {
       if (mask) masks.push(mask)
     }
   }
-  return { masks: [...new Set(masks)], remember: settings.remember !== false }
+  return { masks: [...new Set(masks)], remember: settings.remember !== false, group: settings.group !== false }
 }

@@ -44,12 +44,13 @@ describe('automatic tab connection URL masks', () => {
     ]) {
       expect(normalizeAutoAttachMask(mask), mask).toBeNull()
     }
-    expect(readAutoAttachSettings(undefined)).toEqual({ masks: [], remember: true })
+    expect(readAutoAttachSettings(undefined)).toEqual({ masks: [], remember: true, group: true })
     expect(
       readAutoAttachSettings({
         masks: [' http://EXAMPLE.test:80/* ', 'http://example.test*', '*', null],
         remember: false,
+        group: false,
       }),
-    ).toEqual({ masks: ['http://example.test*'], remember: false })
+    ).toEqual({ masks: ['http://example.test*'], remember: false, group: false })
   })
 })

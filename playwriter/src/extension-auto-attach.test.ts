@@ -45,7 +45,7 @@ it('remembers manual connections and uses editable URL masks for future tabs', a
   await expect(toggle()).resolves.toBe(true)
   await expect
     .poll(() => worker.evaluate(async (key) => (await chrome.storage.local.get(key))[key], AUTO_ATTACH_STORAGE_KEY))
-    .toEqual({ masks: [`${origin}*`], remember: true })
+    .toEqual({ masks: [`${origin}*`], remember: true, group: true })
 
   const automaticTab = await context!.browserContext.newPage()
   await automaticTab.goto(`${origin}/automatic`)
@@ -111,11 +111,31 @@ it('remembers manual connections and uses editable URL masks for future tabs', a
   const secondTab = await context!.browserContext.newPage()
   await secondTab.goto(`${origin}/chosen/second`)
   await expect.poll(activeTargets).toBe(3)
+
+  // Unchecking "Group auto-connected tabs" ungroups existing automatic tabs and
+  // leaves newly auto-connected tabs out of the playwriter group.
+  const tabGroupId = (url: string) => worker.evaluate(async (url) => {
+    const tab = (await chrome.tabs.query({})).find((tab) => tab.url === url)
+    return tab?.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE
+  }, url)
+  const ungroupedId = await worker.evaluate(() => chrome.tabGroups.TAB_GROUP_ID_NONE)
+  await expect.poll(() => tabGroupId(secondTab.url())).not.toBe(ungroupedId)
+  await options.locator('#group').uncheck()
+  await options.locator('#save-masks').click()
+  await expect.poll(() => options.locator('#masks-status').textContent()).toContain('Saved')
+  await expect.poll(() => tabGroupId(secondTab.url())).toBe(ungroupedId)
+
+  const ungroupedAutoTab = await context!.browserContext.newPage()
+  await ungroupedAutoTab.goto(`${origin}/chosen/ungrouped`)
+  await expect.poll(activeTargets).toBe(4)
+  expect(await isTracked(ungroupedAutoTab.url())).toBe(true)
+  expect(await tabGroupId(ungroupedAutoTab.url())).toBe(ungroupedId)
+
   const pendingRemoval = await holdGroupRemoval()
   try {
     await options.locator('#masks').fill('')
     await options.locator('#save-masks').click()
-    // Removing a rule disconnects both automatic tabs even if Chrome has yet to
+    // Removing a rule disconnects all automatic tabs even if Chrome has yet to
     // finish removing the first one from its group. The manual tab stays attached.
     await expect.poll(activeTargets).toBe(1)
     expect(await isTracked(manualTab.url())).toBe(true)

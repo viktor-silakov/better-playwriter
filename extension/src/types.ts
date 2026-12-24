@@ -17,6 +17,8 @@ export interface TabInfo {
   /** Explicit group color chosen with --tab-group-color. Any tab with an explicit
    *  color wins over the title-hash color for its whole group. */
   groupColor?: chrome.tabGroups.ColorEnum
+  /** When true, syncTabGroup leaves this tab out of managed tab groups. */
+  skipGroup?: boolean
 }
 
 export interface ExtensionState {

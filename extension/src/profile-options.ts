@@ -6,6 +6,7 @@ import {
 
 const masksInput = document.querySelector<HTMLTextAreaElement>('#masks')!
 const rememberInput = document.querySelector<HTMLInputElement>('#remember')!
+const groupInput = document.querySelector<HTMLInputElement>('#group')!
 const masksStatus = document.querySelector<HTMLOutputElement>('#masks-status')!
 const masksSaveButton = document.querySelector<HTMLButtonElement>('#save-masks')!
 
@@ -14,6 +15,7 @@ void chrome.storage.local.get(AUTO_ATTACH_STORAGE_KEY).then(
     const settings = readAutoAttachSettings(stored[AUTO_ATTACH_STORAGE_KEY])
     masksInput.value = settings.masks.join('\n')
     rememberInput.checked = settings.remember
+    groupInput.checked = settings.group
     masksSaveButton.disabled = false
   },
   () => {
@@ -37,7 +39,7 @@ document.querySelector('#auto-attach')!.addEventListener('submit', async (event)
   try {
     const result = await chrome.runtime.sendMessage({
       action: 'saveAutoAttachSettings',
-      settings: { masks, remember: rememberInput.checked },
+      settings: { masks, remember: rememberInput.checked, group: groupInput.checked },
     })
     if (!result?.saved) throw new Error('Could not save URL masks')
     masksInput.value = masks.join('\n')

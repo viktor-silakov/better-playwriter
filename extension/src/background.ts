@@ -1407,7 +1407,7 @@ async function syncTabGroup(): Promise<void> {
     const { connectionState } = store.getState()
     const isRelayConnected = connectionState === 'connected'
     const desiredTabs = Array.from(store.getState().tabs.entries())
-      .filter(([_, info]) => info.state === 'connected' || (info.state === 'connecting' && isRelayConnected))
+      .filter(([_, info]) => !info.skipGroup && (info.state === 'connected' || (info.state === 'connecting' && isRelayConnected)))
       .map(([tabId, info]) => ({ tabId, title: info.groupTitle || DEFAULT_TAB_GROUP_TITLE }))
 
     const persisted = await loadManagedTabGroups()
@@ -1417,6 +1417,7 @@ async function syncTabGroup(): Promise<void> {
     // tab carrying an explicit color sets it for its whole group.
     const colorByTitle = new Map<string, chrome.tabGroups.ColorEnum>()
     for (const [tabId, info] of store.getState().tabs) {
+      if (info.skipGroup) continue
       ownedTabIds.add(tabId)
       if (info.groupTitle) {
         managedTitles.add(info.groupTitle)
@@ -2202,6 +2203,7 @@ async function attachTabDebugger(
         groupTitle: state.tabs.get(tabId)?.groupTitle,
         groupKey: state.tabs.get(tabId)?.groupKey,
         groupColor: state.tabs.get(tabId)?.groupColor,
+        skipGroup: state.tabs.get(tabId)?.skipGroup,
       })
       return { tabs: newTabs, connectionState: 'connected', errorText: undefined }
     })
@@ -2406,7 +2408,7 @@ function playToolbarSound(tabId: number, name: string): void {
 
 async function connectTab(
   tabId: number,
-  options?: { groupTitle?: string; groupKey?: string; groupColor?: chrome.tabGroups.ColorEnum; signal?: AbortSignal },
+  options?: { groupTitle?: string; groupKey?: string; groupColor?: chrome.tabGroups.ColorEnum; skipGroup?: boolean; signal?: AbortSignal },
 ): Promise<void> {
   const signal = options?.signal
     ? AbortSignal.any([debuggerCancellation.signal, options.signal])
@@ -2496,6 +2498,7 @@ async function connectTab(
           groupTitle: prior?.groupTitle,
           groupKey: prior?.groupKey,
           groupColor: prior?.groupColor,
+          skipGroup: prior?.skipGroup,
         })
         return { tabs: newTabs }
       })
@@ -2505,7 +2508,7 @@ async function connectTab(
 
 function setTabConnecting(
   tabId: number,
-  options?: { groupTitle?: string; groupKey?: string; groupColor?: chrome.tabGroups.ColorEnum },
+  options?: { groupTitle?: string; groupKey?: string; groupColor?: chrome.tabGroups.ColorEnum; skipGroup?: boolean },
 ): void {
   store.setState((state) => {
     const newTabs = new Map(state.tabs)
@@ -2516,6 +2519,7 @@ function setTabConnecting(
       groupTitle: options?.groupTitle || existing?.groupTitle,
       groupKey: options?.groupKey || existing?.groupKey,
       groupColor: options?.groupColor || existing?.groupColor,
+      skipGroup: options?.groupTitle ? false : (options?.skipGroup ?? existing?.skipGroup),
     })
     return { tabs: newTabs }
   })
@@ -3349,6 +3353,18 @@ async function syncAutomaticTab(tabId: number, settings: AutoAttachSettings): Pr
           await syncAutomaticTab(tabId, await loadAutoAttachSettings())
         }
       }).catch(() => logger.debug('Could not recheck automatic tab after group cleanup'))
+    } else {
+      const existing = store.getState().tabs.get(tabId)
+      const nextSkipGroup = !settings.group
+      if (existing && !existing.groupTitle && Boolean(existing.skipGroup) !== nextSkipGroup) {
+        store.setState((state) => {
+          const newTabs = new Map(state.tabs)
+          const current = newTabs.get(tabId)
+          if (!current) return state
+          newTabs.set(tabId, { ...current, skipGroup: nextSkipGroup })
+          return { tabs: newTabs }
+        })
+      }
     }
     return
   }
@@ -3362,7 +3378,7 @@ async function syncAutomaticTab(tabId: number, settings: AutoAttachSettings): Pr
   }
   const automatic = { abort: new AbortController(), masks: settings.masks }
   automaticTabs.set(tabId, automatic)
-  await connectTab(tabId, { signal: automatic.abort.signal })
+  await connectTab(tabId, { signal: automatic.abort.signal, skipGroup: !settings.group })
   if (automaticTabs.get(tabId) === automatic) {
     const state = store.getState().tabs.get(tabId)?.state
     if (state === 'error') await disconnectTab(tabId)
@@ -4077,7 +4093,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           // never fights the user by moving the tab back. Dragging tabs across
           // session groups is allowed — grouping is cosmetic.
           const currentTitle = currentGroup.title
-          if (tabInfo && currentTitle && (tabInfo.groupTitle || DEFAULT_TAB_GROUP_TITLE) !== currentTitle) {
+          if (tabInfo && currentTitle && ((tabInfo.groupTitle || DEFAULT_TAB_GROUP_TITLE) !== currentTitle || tabInfo.skipGroup)) {
             logger.debug('Tab moved between managed groups, adopting title:', tabId, currentTitle)
             store.setState((state) => {
               const newTabs = new Map(state.tabs)
@@ -4085,7 +4101,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
               if (!existing) {
                 return state
               }
-              newTabs.set(tabId, { ...existing, groupTitle: currentTitle })
+              newTabs.set(tabId, { ...existing, groupTitle: currentTitle, skipGroup: false })
               return { tabs: newTabs }
             })
           }
@@ -4093,6 +4109,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         }
 
         const tabInfo = tabs.get(tabId)
+        if (tabInfo?.skipGroup) return
         if (
           !shouldDisconnectAfterTabGroupChange({
             currentGroupId,
@@ -4120,6 +4137,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         const recheckedGroups = await readManagedGroups()
         const recheckedGroupId = await readCurrentGroupId()
         const freshInfo = store.getState().tabs.get(tabId)
+        if (freshInfo?.skipGroup) return
         if (
           !shouldDisconnectAfterTabGroupChange({
             currentGroupId: recheckedGroupId,
