@@ -1,9 +1,8 @@
 import {
   diagnosticFailure, observeToolMethods, toolHelpers, toolTiming,
-  type DiagnosticRecorder, type DiagnosticOutcome, type ExecuteTerminalStage, type BrowserAction,
+  type ExecuteTerminalStage, type BrowserAction,
 } from './local-diagnostics.js'
 import { readEnv, getRelayPort } from './runtime-config.js'
-import type { ExecutionFailureOutcome } from './execution-runs.js'
 /**
  * PlaywrightExecutor - Manages browser connection and code execution per session.
  * Used by both MCP and CLI to execute Playwright code with persistent state.
@@ -15,12 +14,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import util from 'node:util'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { setImmediate as nextTurn } from 'node:timers/promises'
-import * as acorn from 'acorn'
 import { createSmartDiff } from './diff-utils.js'
 import { getCdpUrl, parseRelayHost, sleep } from './utils.js'
 import type { TabGroupColor } from './protocol.js'
@@ -30,7 +27,6 @@ import { EXTENSION_NOT_CONNECTED_ERROR, getExtensionOutdatedWarning } from './re
 import { waitForPageLoad, WaitForPageLoadOptions, WaitForPageLoadResult } from './wait-for-page-load.js'
 import { getLatestRequests, getNetworkActivity, observeRequests, type RecentRequestsOptions } from './network-requests.js'
 import { ICDPSession, getCDPSessionForPage } from './cdp-session.js'
-import { MAX_EXECUTE_OUTPUT_LENGTH, boundExecuteOutput } from './execute-output.js'
 import type { Protocol } from './cdp-types.js'
 import type { ProtocolMapping } from 'devtools-protocol/types/protocol-mapping.js'
 import { Debugger } from './debugger.js'
@@ -45,12 +41,10 @@ import {
   resolveSnapshotReference,
   resizeImageForAgent,
   type ScreenshotResult,
-  type SnapshotFormat,
   type SnapshotMode,
   type SnapshotReference,
   NAVIGATION_RACE_ERROR,
 } from './aria-snapshot.js'
-export type { SnapshotFormat }
 import { getCleanHTML, type GetCleanHTMLOptions } from './clean-html.js'
 import { ACTION_METHODS, installMissingControlStop, installPageActionNotice, notifyAction, releaseMouse, scriptActions, scriptSignal, trackRequests } from './missing-control.js'
 import { getPageMarkdown, type GetPageMarkdownOptions } from './page-markdown.js'
@@ -61,367 +55,112 @@ import { type GhostCursorClientOptions } from './ghost-cursor.js'
 import { GhostCursorController } from './ghost-cursor-controller.js'
 import { clearHandoff, handoff, waitForHandoff, type HandoffOptions, type WaitForHandoffOptions } from './handoff.js'
 import { challengeWarning, detectChallenge, MAX_CHALLENGE_WAIT_MS, PROBE_TIMEOUT_MS } from './challenge-detection.js'
+import {
+  CodeExecutionTimeoutError,
+  ExecuteCancelledError,
+  type SnapshotFormat,
+  type ExecuteScreenshot,
+  type ExecutionDiagnostics,
+  type ExecuteResult,
+  type OutputEvent,
+  type OutputScope,
+  type PageSnapshotReferences,
+  type ExecutorLogger,
+  type CdpConfig,
+  type SessionMetadata,
+  type SessionInfo,
+  type ExecutorOptions,
+} from './executor/types.js'
+import {
+  limitSnapshotOutput,
+  condenseSnapshotLines,
+  splitAlternatives,
+  searchSnapshot,
+  LOCATABLE_REGION_ROLES,
+} from './executor/snapshot-format.js'
+import {
+  ID_LIKE_SEGMENT,
+  UNCAUGHT_PREFIX,
+  describeRemoteObject,
+  describeThrownObject,
+  restoreCutMessage,
+  isPromise,
+  isPlaywrightChannelOwner,
+  shortenCallLog,
+  formatValue,
+  DEFAULT_ACTION_TIMEOUT_MS,
+  ACTION_TIMEOUT_CAP_MS,
+  actionTimeoutFor,
+  NAVIGATION_TIMEOUT_CAP_MS,
+  navigationTimeoutFor,
+  describeActionCap,
+  formatConsoleLogs,
+  shortenUrlForOutput,
+  MAX_EXECUTE_OUTPUT_LENGTH,
+  boundExecuteOutput,
+} from './executor/formatting.js'
+import {
+  isWindowsAbsolutePath,
+  tryTranslateWindowsPathToWSL,
+  resolveSessionCwd,
+  usefulGlobals,
+  getAutoReturnExpression,
+  shouldAutoReturn,
+  PAGE_GLOBAL_REMOVED_ERROR,
+  missingPageError,
+  resolveSandboxPage,
+  wrapCode,
+  MAX_LOGS_PER_PAGE,
+  ALLOWED_MODULES,
+} from './executor/sandbox.js'
+
+export {
+  CodeExecutionTimeoutError,
+  ExecuteCancelledError,
+  limitSnapshotOutput,
+  condenseSnapshotLines,
+  splitAlternatives,
+  searchSnapshot,
+  describeThrownObject,
+  restoreCutMessage,
+  isPlaywrightChannelOwner,
+  shortenCallLog,
+  formatValue,
+  DEFAULT_ACTION_TIMEOUT_MS,
+  ACTION_TIMEOUT_CAP_MS,
+  actionTimeoutFor,
+  NAVIGATION_TIMEOUT_CAP_MS,
+  navigationTimeoutFor,
+  describeActionCap,
+  formatConsoleLogs,
+  shortenUrlForOutput,
+  MAX_EXECUTE_OUTPUT_LENGTH,
+  boundExecuteOutput,
+  isWindowsAbsolutePath,
+  tryTranslateWindowsPathToWSL,
+  resolveSessionCwd,
+  getAutoReturnExpression,
+  shouldAutoReturn,
+  PAGE_GLOBAL_REMOVED_ERROR,
+  missingPageError,
+  resolveSandboxPage,
+  wrapCode,
+}
+export type {
+  SnapshotFormat,
+  ExecuteScreenshot,
+  ExecuteResult,
+  ExecutorLogger,
+  CdpConfig,
+  SessionMetadata,
+  SessionInfo,
+  ExecutorOptions,
+}
+
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 const require = createRequire(import.meta.url)
-
-/**
- * Check if a path looks like a Windows absolute path (e.g. C:\Users or D:/foo).
- * Works on any platform — uses a regex instead of path.isAbsolute() which is
- * platform-dependent.
- */
-export function isWindowsAbsolutePath(p: string): boolean {
-  return /^[A-Za-z]:[/\\]/.test(p)
-}
-
-/**
- * On POSIX, attempt to translate a Windows absolute path to its WSL mount equivalent.
- * E.g. C:\Users\me\project → /mnt/c/Users/me/project.
- * Returns null if the current platform is Windows (no translation needed),
- * if the path isn't a Windows path, or if the WSL mount point doesn't exist.
- */
-export function tryTranslateWindowsPathToWSL(windowsPath: string): string | null {
-  if (process.platform === 'win32') {
-    return null
-  }
-  if (!isWindowsAbsolutePath(windowsPath)) {
-    return null
-  }
-  const driveLetter = windowsPath[0].toLowerCase()
-  const mountPoint = `/mnt/${driveLetter}`
-  if (!fs.existsSync(mountPoint)) {
-    return null
-  }
-  // Strip drive letter + colon, normalize backslashes to forward slashes
-  const relativePart = windowsPath.slice(2).replace(/\\/g, '/')
-  return path.posix.join(mountPoint, relativePart)
-}
-
-/**
- * Resolve a session cwd that may have come from a different OS.
- * Returns { cwd, warning } where cwd is the resolved absolute path (or null
- * if unusable) and warning is a user-facing message if translation was needed
- * or the path was rejected.
- */
-export function resolveSessionCwd(rawCwd: string | undefined): { cwd: string | null; warning: string | null } {
-  if (!rawCwd) {
-    return { cwd: null, warning: null }
-  }
-
-  // If the path is already absolute on this platform, use it directly
-  if (path.isAbsolute(rawCwd)) {
-    return { cwd: path.resolve(rawCwd), warning: null }
-  }
-
-  // On POSIX receiving a Windows path: try WSL translation
-  if (isWindowsAbsolutePath(rawCwd)) {
-    const translated = tryTranslateWindowsPathToWSL(rawCwd)
-    if (translated) {
-      return {
-        cwd: translated,
-        warning: `CLI cwd '${rawCwd}' is a Windows path. Translated to WSL mount: ${translated}`,
-      }
-    }
-    return {
-      cwd: null,
-      warning: `CLI cwd '${rawCwd}' is a Windows path but no WSL mount found at /mnt/${rawCwd[0].toLowerCase()}. Session fs will be scoped to /tmp only.`,
-    }
-  }
-
-  // Path is relative on this platform and not a Windows path — shouldn't happen
-  // in normal usage but guard against mangled paths
-  return {
-    cwd: null,
-    warning: `CLI cwd '${rawCwd}' is not an absolute path on this platform. Session fs will be scoped to /tmp only.`,
-  }
-}
-
-export class CodeExecutionTimeoutError extends Error {
-  constructor(timeout: number) {
-    super(
-      `Code execution timed out after ${timeout}ms and was aborted: its running and later Playwright calls fail and \`signal\` is aborted. ` +
-        `Check the page before retrying. A slow page needs a higher limit: --timeout <ms> on the CLI, the timeout argument in MCP.`,
-    )
-    this.name = 'CodeExecutionTimeoutError'
-  }
-}
-
-export class ExecuteCancelledError extends Error {
-  constructor() {
-    super('Code execution was cancelled. Running and later Playwright calls fail. Check the page before retrying.')
-    this.name = 'ExecuteCancelledError'
-  }
-}
-
-const usefulGlobals = {
-  URL,
-  URLSearchParams,
-  fetch,
-  Buffer,
-  TextEncoder,
-  TextDecoder,
-  crypto,
-  AbortController,
-  AbortSignal,
-  structuredClone,
-  process,
-} as const
-
-/**
- * Parse code and check if it's a single expression that should be auto-returned.
- * Returns the exact expression source (without trailing semicolon) using AST
- * node offsets, or null if the code should not be auto-wrapped. See #58.
- */
-export function getAutoReturnExpression(code: string): string | null {
-  try {
-    const ast = acorn.parse(code, {
-      ecmaVersion: 'latest',
-      allowAwaitOutsideFunction: true,
-      allowReturnOutsideFunction: true,
-      sourceType: 'script',
-    })
-
-    // Must be exactly one statement
-    if (ast.body.length !== 1) {
-      return null
-    }
-
-    const stmt = ast.body[0]
-
-    // If it's already a return statement, don't auto-wrap
-    if (stmt.type === 'ReturnStatement') {
-      return null
-    }
-
-    // Must be an ExpressionStatement
-    if (stmt.type !== 'ExpressionStatement') {
-      return null
-    }
-
-    // Don't auto-return side-effect expressions
-    const expr = stmt.expression
-    if (
-      expr.type === 'AssignmentExpression' ||
-      expr.type === 'UpdateExpression' ||
-      (expr.type === 'UnaryExpression' && expr.operator === 'delete')
-    ) {
-      return null
-    }
-
-    // Don't auto-return sequence expressions that contain assignments
-    if (expr.type === 'SequenceExpression') {
-      const hasAssignment = expr.expressions.some((e) => e.type === 'AssignmentExpression')
-      if (hasAssignment) {
-        return null
-      }
-    }
-
-    // Use the expression node's start/end offsets to extract just the expression
-    // source, excluding any trailing semicolon. This is more robust than regex.
-    return code.slice(expr.start, expr.end)
-  } catch {
-    // Parse failed, don't auto-return
-    return null
-  }
-}
-
-/** Backward-compatible helper: returns true if code should be auto-wrapped. */
-export function shouldAutoReturn(code: string): boolean {
-  return getAutoReturnExpression(code) !== null
-}
-
-const GET_PAGE_HINT =
-  "Get a page from context instead: reuse one with `context.pages().findLast((p) => p.url().includes('example.com'))` (last = most recently opened), or create one with `const page = await context.newPage()`. Store it in `state.page` to reuse it across calls."
-
-export const PAGE_GLOBAL_REMOVED_ERROR = `The global \`page\` was removed. ${GET_PAGE_HINT}`
-
-export function missingPageError(helper: string): Error {
-  return new Error(`${helper} requires an explicit page, e.g. ${helper}({ page: state.page }). ${GET_PAGE_HINT}`)
-}
-
-function pageFromFrame(
-  frame?: { page?: () => Page | null; owner?: () => { page(): Page } },
-): Page | undefined {
-  if (!frame) return undefined
-  if (typeof frame.page === 'function') {
-    return frame.page() ?? undefined
-  }
-  if (typeof frame.owner === 'function') {
-    return frame.owner().page()
-  }
-  return undefined
-}
-
-/** The sandbox has no default page: helpers need a page, or a locator/frame that owns one. */
-export function resolveSandboxPage(options: {
-  helper: string
-  page?: Page
-  locator?: { page(): Page }
-  frame?: { page?: () => Page | null; owner?: () => { page(): Page } }
-}): Page {
-  if (options.locator && typeof options.locator.page !== 'function') {
-    // An ElementHandle from elementForRef, or a string: neither can scope a helper.
-    throw new Error(
-      `${options.helper}: locator must be a Playwright Locator such as page.getByRole('main'), not an element handle or a string. ` +
-        `For a snapshot ref, read it with getCleanHTML({ ref, page }) or scope by role and name.`,
-    )
-  }
-  const resolved = options.locator?.page() ?? pageFromFrame(options.frame) ?? options.page
-  if (!resolved) {
-    throw missingPageError(options.helper)
-  }
-  return resolved
-}
-
-/**
- * Wraps user code in an async IIFE for vm execution.
- * Uses AST node offsets to extract the expression without trailing semicolons,
- * avoiding SyntaxError when embedding inside `return await (...)`. See #58.
- */
-export function wrapCode(code: string): string {
-  const expr = getAutoReturnExpression(code)
-  if (expr !== null) {
-    return `(async () => { return await (${expr}) })()`
-  }
-  return `(async () => { ${code} })()`
-}
-
-const MAX_LOGS_PER_PAGE = 5000
-
-const ALLOWED_MODULES = new Set([
-  'path',
-  'node:path',
-  'url',
-  'node:url',
-  'querystring',
-  'node:querystring',
-  'punycode',
-  'node:punycode',
-  'crypto',
-  'node:crypto',
-  'buffer',
-  'node:buffer',
-  'string_decoder',
-  'node:string_decoder',
-  'util',
-  'node:util',
-  'assert',
-  'node:assert',
-  'events',
-  'node:events',
-  'timers',
-  'node:timers',
-  'stream',
-  'node:stream',
-  'zlib',
-  'node:zlib',
-  'http',
-  'node:http',
-  'https',
-  'node:https',
-  'http2',
-  'node:http2',
-  'os',
-  'node:os',
-  'fs',
-  'node:fs',
-])
-
-export interface ExecuteScreenshot {
-  path: string
-  base64: string
-  mimeType: 'image/png'
-  snapshot: string
-  labelCount: number
-}
-
-type ExecutionDiagnostics = {
-  record: DiagnosticRecorder
-  failed(outcome: DiagnosticOutcome, terminalStage?: ExecuteTerminalStage, action?: BrowserAction): void
-}
-
-export interface ExecuteResult {
-  text: string
-  images: Array<{ data: string; mimeType: string }>
-  screenshots: ExecuteScreenshot[]
-  isError: boolean
-  executionOutcome?: ExecutionFailureOutcome
-}
-
-interface OutputEvent {
-  id: number
-  type: 'warning' | 'page-error'
-  message: string
-  /** Arrived while no call was running, so it belongs to a call that already returned. */
-  late?: boolean
-  /** A page error thrown while its page was still loading: the page's own start-up, not the agent's doing. */
-  loading?: boolean
-}
-
-interface OutputScope {
-  cursor: number
-}
-
-interface PageSnapshotReferences {
-  byRef: Map<string, SnapshotReference>
-  byFrame: Map<Frame, { documentId: string; ids: Map<number, string> }>
-}
-
-export interface ExecutorLogger {
-  log(...args: any[]): void
-  error(...args: any[]): void
-}
-
-export interface CdpConfig {
-  host?: string
-  port?: number
-  token?: string
-  extensionId?: string | null
-  /** Direct CDP WebSocket URL — bypasses relay + extension, connects straight to Chrome */
-  directCdpUrl?: string
-  /** Launch a headless Chrome via chromium.launch() instead of connecting to an existing one.
-   *  Uses direct Playwright browser management, no extension or relay CDP routing needed. */
-  headless?: boolean
-  /** CLI session id — sent as ?session= on the /cdp URL so the relay can map the client to its session */
-  sessionId?: string
-  /** Tab group title for this session (extension and remote-control modes) */
-  tabGroup?: string
-  /** Explicit tab group color (extension and remote-control modes) */
-  tabGroupColor?: TabGroupColor
-}
-
-export interface SessionMetadata {
-  extensionId: string | null
-  browser: string | null
-  profile: { email: string; id: string; label?: string } | null
-}
-
-export interface SessionInfo {
-  id: string
-  idleMs: number
-  stateKeys: string[]
-  extensionId: string | null
-  browser: string | null
-  profile: { email: string; id: string; label?: string } | null
-  cwd: string | null
-  /** Explicit tab group title, null when the mode supplies its default */
-  tabGroup: string | null
-  /** Explicit tab group color, null when derived from the title hash */
-  tabGroupColor: TabGroupColor | null
-  /** Connected with Patchright instead of Playwright */
-  patchright: boolean
-}
-
-export interface ExecutorOptions {
-  cdpConfig: CdpConfig
-  sessionMetadata?: SessionMetadata
-  logger?: ExecutorLogger
-  /** Working directory for scoped fs access */
-  cwd?: string
-  /** Connect with Patchright instead of Playwright. The relay also humanizes this connection's input. */
-  patchright?: boolean
-}
 
 function isRegExp(value: any): value is RegExp {
   return (
@@ -429,148 +168,8 @@ function isRegExp(value: any): value is RegExp {
   )
 }
 
-// Console argument as text, like DevTools shows it: primitives by value, objects by description.
-function describeRemoteObject(arg: Protocol.Runtime.RemoteObject): string {
-  if (arg.unserializableValue !== undefined) {
-    return arg.unserializableValue
-  }
-  if (arg.type === 'object' || arg.type === 'function') {
-    return arg.subtype === 'null' ? 'null' : (arg.description ?? arg.type)
-  }
-  return String(arg.value)
-}
-
-/**
- * Text for an exception that is a plain object (`throw { code: 42 }`), built from Chrome's preview of its
- * properties. Chrome describes such an object only by its class name, so the page error read "Object".
- */
-export function describeThrownObject(exception: Protocol.Runtime.RemoteObject | undefined): string | undefined {
-  if (exception?.type !== 'object' || exception.subtype === 'error' || !exception.preview?.properties.length) {
-    return undefined
-  }
-  const properties = exception.preview.properties.map((property) => {
-    const value = property.type === 'string' ? JSON.stringify(property.value ?? '') : (property.value ?? property.type)
-    return `${property.name}: ${value}`
-  })
-  if (exception.preview.overflow) {
-    properties.push('…')
-  }
-  return `${exception.description ?? 'Object'} { ${properties.join(', ')} }`
-}
-
-const UNCAUGHT_PREFIX = /^Uncaught (?:\(in promise\) )?/
-
-/**
- * Playwright reads an exception as "Name: message", split at the first colon, and drops the character after
- * it. When that character was not a space the message lost its first letter: a promise rejected with
- * "Helper:create failed" showed "reate failed". The stack still starts with the whole text.
- */
-export function restoreCutMessage(error: { name: string; message: string; stack?: string }): string | undefined {
-  if (!error.stack) {
-    return undefined
-  }
-  const lines = error.stack.split('\n')
-  const end = lines.findIndex((line) => line.startsWith('    at'))
-  const head = (end === -1 ? lines : lines.slice(0, end)).join('\n')
-  const cut = head.startsWith(`${error.name}:`) && head[error.name.length + 1] !== ' ' && head.slice(error.name.length + 2) === error.message
-  return cut ? head.replace(UNCAUGHT_PREFIX, '') : undefined
-}
-
 /** How long a page error that may be a thrown plain object waits for Chrome's preview of that object. */
 const THROWN_OBJECT_PREVIEW_WAIT_MS = 50
-
-function isPromise(value: any): value is Promise<unknown> {
-  return typeof value === 'object' && value !== null && typeof value.then === 'function'
-}
-
-/**
- * Duck-type check for a Playwright ChannelOwner (Response, Page, Browser,
- * Request, Frame, BrowserContext, etc.). Used to skip auto-printing these
- * objects from the REPL — they're meant for programmatic use, and dumping
- * them risks leaking internal fields. Users can still `console.log(obj)` to
- * inspect them via the safe handler in playwright-core. See issue #82.
- */
-export function isPlaywrightChannelOwner(value: any): boolean {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    typeof value._type === 'string' &&
-    typeof value._guid === 'string' &&
-    value._connection !== undefined
-  )
-}
-
-export { MAX_EXECUTE_OUTPUT_LENGTH, boundExecuteOutput }
-
-const INSPECT_OPTIONS: util.InspectOptions = {
-  depth: 4,
-  colors: false,
-  maxArrayLength: 100,
-  maxStringLength: 4000,
-  breakLength: 80,
-}
-
-const CALL_LOG_MAX_LINES = 14
-const CALL_LOG_MAX_LINE_CHARS = 220
-
-/**
- * Playwright's call log repeats the same retry lines and quotes the covering element's whole text each time.
- * Keep each distinct line once, cut long ones, and say how many were dropped.
- */
-export function shortenCallLog(text: string): string {
-  const start = text.indexOf('Call log:')
-  if (start === -1) {
-    return text
-  }
-  const lines = text.slice(start).split('\n')
-  const seen = new Set<string>()
-  const kept: string[] = [lines[0]]
-  let dropped = 0
-  let end = lines.length
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]
-    // The log is an indented list. The first line outside it ends the log.
-    if (line.trim() && !/^\s+/.test(line)) {
-      end = i
-      break
-    }
-    if (!line.trim()) {
-      continue
-    }
-    const key = line.trim().replace(/^\d+ × /, '').replace(/\d+ms/g, 'Nms')
-    if (seen.has(key) || kept.length > CALL_LOG_MAX_LINES) {
-      dropped += 1
-      continue
-    }
-    seen.add(key)
-    // An element is quoted with its attributes: a title or a src can hold page content and ids.
-    const masked = line.replace(/(\s[\w:-]+=")[^"]{24,}"/g, '$1…"')
-    kept.push(masked.length > CALL_LOG_MAX_LINE_CHARS ? `${masked.slice(0, CALL_LOG_MAX_LINE_CHARS)}…` : masked)
-  }
-  if (dropped > 0) {
-    kept.push(`  [${dropped} repeated or further call log lines left out]`)
-  }
-  const rest = lines.slice(end).join('\n')
-  return text.slice(0, start) + kept.join('\n') + (rest ? `\n${rest}` : '')
-}
-
-export function formatValue(value: unknown): string {
-  if (typeof value === 'string') {
-    return value
-  }
-  const text = util.inspect(value, INSPECT_OPTIONS)
-  // util.inspect cuts a long string inside an object and says only how many characters went missing.
-  return /\.\.\. \d+ more characters?/.test(text)
-    ? `${text}\n[A long string inside this value was cut. Return that string by itself to get all of it.]`
-    : text
-}
-
-/** Format captured console calls, folding identical consecutive lines into `(xN)`. */
-/**
- * Below the default execute timeout, so a missing element fails with its own locator error and call log
- * instead of the generic execute timeout. Slow waits pass an explicit timeout.
- */
-export const DEFAULT_ACTION_TIMEOUT_MS = 5000
 const CLICK_METHODS = new Set(['click', 'dblclick', 'tap'])
 
 /** Actions that send the page trusted pointer or key events. */
@@ -682,102 +281,7 @@ async function pageShowsBusy(page: Page): Promise<boolean> {
   )
 }
 
-/** Longest wait of an action that has no timeout of its own, whatever the execute timeout. */
-export const ACTION_TIMEOUT_CAP_MS = 15000
-
-/** Half of the execute timeout, at most ACTION_TIMEOUT_CAP_MS. */
-export function actionTimeoutFor(executeTimeout: number): number {
-  // An action that has not found its element in 15 seconds will not find it in 60: a long execute
-  // timeout is for long scripts, and one wrong locator should not spend half of it.
-  return Math.min(ACTION_TIMEOUT_CAP_MS, Math.max(1000, Math.round(executeTimeout / 2)))
-}
-
-/** Longest wait of a navigation that has no timeout of its own, whatever the execute timeout. */
-export const NAVIGATION_TIMEOUT_CAP_MS = 60000
-
-/**
- * Three quarters of the execute timeout, from 10 s to 60 s: a slow page (a sign-in redirect, a heavy portal)
- * needs more than 10 s to load, and a call given a longer timeout for it should not still fail its goto at
- * 10 s. A page whose load event never comes (a stalled third-party file) is often usable long before: a long
- * script should not wait minutes for it.
- */
-export function navigationTimeoutFor(executeTimeout: number): number {
-  return Math.min(NAVIGATION_TIMEOUT_CAP_MS, Math.max(10000, Math.round(executeTimeout * 0.75)))
-}
-
-/** A longer execute timeout no longer lengthens an action or a navigation past its cap: say so when a cap cut a wait short. */
-export function describeActionCap(message: string, executeTimeout: number): string {
-  if (/^(?:page|frame)\.(?:goto|reload|goBack|goForward|waitForURL|waitForLoadState|waitForNavigation):/m.test(message)) {
-    const navigationCapped = Math.round(executeTimeout * 0.75) > NAVIGATION_TIMEOUT_CAP_MS
-    if (!navigationCapped || !message.includes(`Timeout ${NAVIGATION_TIMEOUT_CAP_MS}ms exceeded`)) return ''
-    return `\n\n[HINT: Navigation waits at most ${NAVIGATION_TIMEOUT_CAP_MS / 1000} s, also with a longer execute timeout. The page may already be usable: check it with a snapshot. To wait less, pass waitUntil: 'domcontentloaded'; to wait longer, give this call its own timeout.]`
-  }
-  const capped = Math.round(executeTimeout / 2) > ACTION_TIMEOUT_CAP_MS
-  if (!capped || !message.includes(`Timeout ${ACTION_TIMEOUT_CAP_MS}ms exceeded`)) return ''
-  // Below the execute timeout, so the action fails with its own error rather than the whole call's.
-  const suggested = Math.floor((executeTimeout * 0.75) / 1000) * 1000
-  return `\n\n[HINT: Actions wait at most ${ACTION_TIMEOUT_CAP_MS / 1000} s, also with a longer execute timeout. If the element is only slow to appear, give this action its own timeout: { timeout: ${suggested} }.]`
-}
-
-export function formatConsoleLogs({
-  logs,
-  title = 'Console output',
-}: {
-  logs: Array<{ method: string; args: unknown[] }>
-  title?: string
-}): string {
-  if (logs.length === 0) {
-    return ''
-  }
-  const folded: Array<{ line: string; count: number }> = []
-  for (const { method, args } of logs) {
-    const line = `[${method}] ${args.map(formatValue).join(' ')}`
-    const last = folded.at(-1)
-    if (last?.line === line) {
-      last.count++
-    } else {
-      folded.push({ line, count: 1 })
-    }
-  }
-  const lines = folded.map(({ line, count }) => (count > 1 ? `${line} (x${count})` : line))
-  return `${title}:\n${lines.join('\n')}\n\n`
-}
-
-
 const MAX_PAGE_ERRORS_PER_CALL = 3
-const URL_QUERY_MAX_CHARS = 80
-
-/**
- * The URL line of a snapshot. A long query or hash is mostly state and tokens of a sign-in or tracking
- * redirect: it costs output and puts ids into the reader's context. page.url() still has all of it.
- */
-export function shortenUrlForOutput(url: string): string {
-  // An id in the path (a message or document id) costs tokens and can be private: page.url() has it.
-  let hidden = false
-  url = url.replace(/^([a-z]+:\/\/[^/?#]*)([^?#]*)/i, (_, origin: string, path: string) =>
-    origin +
-    path
-      .split('/')
-      .map((segment) => {
-        if (!ID_LIKE_SEGMENT.test(segment)) return segment
-        hidden = true
-        return '…'
-      })
-      .join('/'),
-  )
-  if (hidden && !/[?#]/.test(url)) {
-    return `${url} (ids cut: page.url())`
-  }
-  const at = url.search(/[?#]/)
-  if (at === -1 || url.length - at <= URL_QUERY_MAX_CHARS) {
-    return url.length > 512 ? `${url.slice(0, 512)}…` : url
-  }
-  return `${url.slice(0, Math.min(at, 512))}${url[at]}… (${url.length - at - 1} more characters: page.url())`
-}
-
-const SNAPSHOT_SEARCH_MAX_MATCHES = 10
-const SNAPSHOT_SEARCH_MAX_TREE_MATCHES = 25
-const SNAPSHOT_SEARCH_CONTEXT_LINES = 5
 const DEFAULT_SNAPSHOT_MAX_CHARS = 4000
 const MIN_SNAPSHOT_MAX_CHARS = 100
 const SNAPSHOT_NAVIGATION_RETRY_MS = 5000
@@ -1428,9 +932,6 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
   })) as PageActionState
 }
 
-/** A path segment that is an id, not a word: long, or made of letters, digits and code characters. */
-const ID_LIKE_SEGMENT = /^(?=.*\d)[\w%=+.~-]{16,}$|^[\w%=+.~-]{32,}$/
-
 function shortUrl(url: string, base: string): string {
   try {
     const parsed = new URL(url)
@@ -1696,498 +1197,6 @@ async function probeSnapshotPage(
     notes.push(`[bars drawn with CSS, not in the accessibility tree: ${raw.cssBars.join(', ')}. The after-actions line reports when one changes.]`)
   }
   return { notes, inlineStyles: raw.inlineStyles }
-}
-
-/**
- * Bound the rendered tree on whole lines, keeping ancestor paths and giving
- * dialogs and status messages priority over other parts of a large page.
- */
-export function limitSnapshotOutput({
-  snapshot,
-  maxChars,
-  condense = true,
-}: {
-  snapshot: string
-  maxChars: number
-  /** Off for diffs and search results: their lines are not a tree. */
-  condense?: boolean
-}): string {
-  if (snapshot.length <= maxChars) {
-    return snapshot
-  }
-
-  const originalLineCount = snapshot.split('\n').length
-  // Condensing reads the @ref notation. Legacy locator lines (role=button[name="Save"i]) carry no ref, so
-  // a control would look like a plain label and could be dropped.
-  const isRefTree = / @e\d+\b/.test(snapshot) && !/^\s*- (?:\[[^\]]*\] )*role=/m.test(snapshot)
-  const condensed =
-    condense && isRefTree
-      ? condenseSnapshotLines(snapshot.split('\n'))
-      : { lines: snapshot.split('\n'), disabled: 0, repeated: 0, empty: 0 }
-  const lines = condensed.lines
-  const dropped = [
-    condensed.disabled ? `${condensed.disabled} disabled` : '',
-    condensed.repeated ? `${condensed.repeated} repeated` : '',
-    condensed.empty ? `${condensed.empty} empty` : '',
-  ].filter(Boolean)
-  const notice = (omitted: number) => {
-    const detail = dropped.length ? ` (${dropped.join(', ')})` : ''
-    return `[${omitted} snapshot lines omitted${detail}. Use locator or search to narrow the snapshot.]`
-  }
-  if (lines.join('\n').length + 1 + notice(originalLineCount).length <= maxChars) {
-    return [...lines, notice(originalLineCount - lines.length)].join('\n')
-  }
-  // Room for the names of the regions that get cut, so the reader knows where to look next.
-  const cutRoom = maxChars >= 1000 ? 220 : 0
-  const readCallRoom = cutRoom ? 130 : 0
-  let remaining = maxChars - notice(originalLineCount).length - cutRoom - readCallRoom
-  const parents: number[] = []
-  const ancestors: Array<{ index: number; indent: number }> = []
-  const priority: number[] = []
-  let priorityIndent: number | undefined
-  // The main landmark holds what the page is about. Navigation and toolbars come first in the page and
-  // used to take the whole budget, so the content was the part that got cut.
-  const main: number[] = []
-  let mainIndent: number | undefined
-  // The page footer (links, legal text) comes last when there is no main landmark to put first.
-  const footer = new Set<number>()
-  let footerIndent: number | undefined
-
-  for (const [index, line] of lines.entries()) {
-    const body = line.trimStart()
-    const indent = line.length - body.length
-    while (ancestors.length && ancestors.at(-1)!.indent >= indent) {
-      ancestors.pop()
-    }
-    parents[index] = ancestors.at(-1)?.index ?? -1
-    ancestors.push({ index, indent })
-
-    if (priorityIndent !== undefined && indent <= priorityIndent) {
-      priorityIndent = undefined
-    }
-    if (/^- (?:alert|alertdialog|dialog|status|log)\b/i.test(body)) {
-      priorityIndent ??= indent
-    }
-    if (priorityIndent !== undefined) {
-      priority.push(index)
-    }
-    if (mainIndent !== undefined && indent <= mainIndent) {
-      mainIndent = undefined
-    }
-    if (/^- main\b/i.test(body)) {
-      mainIndent ??= indent
-    }
-    if (mainIndent !== undefined) {
-      main.push(index)
-    }
-    if (footerIndent !== undefined && indent <= footerIndent) {
-      footerIndent = undefined
-    }
-    if (/^- contentinfo\b/i.test(body)) {
-      footerIndent ??= indent
-    }
-    if (footerIndent !== undefined) {
-      footer.add(index)
-    }
-  }
-
-  const included = new Set<number>()
-  const include = (index: number) => {
-    const pending: number[] = []
-    let needed = 0
-    for (let ancestor = index; ancestor >= 0 && !included.has(ancestor); ancestor = parents[ancestor]!) {
-      pending.push(ancestor)
-      needed += lines[ancestor]!.length + 1
-    }
-    if (needed <= remaining) {
-      remaining -= needed
-      for (const index of pending) {
-        included.add(index)
-      }
-    }
-  }
-  priority.forEach(include)
-  // Content gets most of what is left, not all: the page chrome holds the controls that change the view.
-  if (main.length && main.length < lines.length) {
-    const forOthers = Math.round(remaining * 0.3)
-    remaining -= forOthers
-    main.forEach(include)
-    remaining += forOthers
-  }
-  for (const index of lines.keys()) {
-    if (!footer.has(index)) include(index)
-  }
-  footer.forEach(include)
-
-  // The largest cut subtrees, by name: "the message list is missing" tells the agent what to scope to.
-  const cutSizes = new Map<number, number>()
-  for (const index of lines.keys()) {
-    if (included.has(index)) {
-      continue
-    }
-    // Count a cut line under its nearest named ancestor: that is the region an agent can scope to.
-    let top = parents[index]!
-    while (top >= 0 && !SNAPSHOT_LINE.exec(lines[top]!)?.[3] && parents[top]! >= 0) {
-      top = parents[top]!
-    }
-    if (top < 0) {
-      top = index
-    }
-    cutSizes.set(top, (cutSizes.get(top) ?? 0) + 1)
-  }
-  const cut = [...cutSizes]
-    .filter(([, size]) => size >= 3)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([index, size]) => {
-      const match = SNAPSHOT_LINE.exec(lines[index]!)
-      const name = match?.[3] ? ` "${match[3].length > 30 ? `${match[3].slice(0, 30)}…` : match[3]}"` : ''
-      return `${match?.[2] ?? 'region'}${name} (${size} lines)`
-    })
-  // A ready call for the largest cut region that Playwright can find by role and name.
-  const largest = [...cutSizes]
-    .filter(([, size]) => size >= 3)
-    .sort((a, b) => b[1] - a[1])
-    .map(([index]) => SNAPSHOT_LINE.exec(lines[index]!))
-    .find((match) => match?.[3] && LOCATABLE_REGION_ROLES.has(match[2]!.replace(/:$/, '')))
-  const readCall = (() => {
-    if (!largest) {
-      return ''
-    }
-    const name = largest[3]!.replace(/\\(.)/g, '$1').slice(0, 40).replace(/[\\']/g, (char) => `\\${char}`)
-    return `\n[Read it: snapshot({ locator: page.getByRole('${largest[2]!.replace(/:$/, '')}', { name: '${name}' }).first() })]`
-  })()
-  const cutNote = cutRoom && cut.length ? `\n[Cut: ${cut.join(', ')}]`.slice(0, cutRoom) + readCall : ''
-  return [...lines.filter((_, i) => included.has(i)), notice(originalLineCount - included.size)].join('\n') + cutNote
-}
-
-const SNAPSHOT_LINE = /^(\s*)- ([^\s"]+)(?: "((?:[^"\\]|\\.)*)")?(.*)$/
-const EMPTY_LEAF_ROLES = new Set(['status', 'alert', 'log', 'labeltext'])
-const EMPTY_CONTAINER_ROLES = new Set(['group', 'generic', 'toolbar', 'tablist', 'tabpanel', 'list', 'region', 'navigation'])
-const UNNAMED_CONTAINER_ROLES = new Set(['row', 'rowgroup', 'grid', 'table', 'listitem'])
-const NUMBERED_GRID_ROLES = new Set(['button', 'gridcell', 'link'])
-/** Roles that page.getByRole finds and that hold a region worth a snapshot of its own. */
-const LOCATABLE_REGION_ROLES = new Set(['list', 'listbox', 'tree', 'grid', 'treegrid', 'table', 'navigation', 'main', 'region', 'toolbar', 'tablist', 'tabpanel', 'dialog', 'group', 'log', 'menu', 'feed', 'complementary', 'form', 'article'])
-const NUMBERED_GRID_MIN = 15
-const MAX_CONDENSED_NAME_CHARS = 120
-const REPEATED_CONTROLS_KEPT = 3
-
-/**
- * Make room in a snapshot that does not fit its budget. Large web apps spend most of it on toolbars: disabled
- * buttons, the same per-row button on every row, empty status regions and deep indentation. Only lines without
- * children are dropped, so every kept control still sits under its real ancestors.
- */
-export function condenseSnapshotLines(input: string[]): { lines: string[]; disabled: number; repeated: number; empty: number } {
-  const counts = { disabled: 0, repeated: 0, empty: 0 }
-  type Node = { body: string; role: string; name?: string; rest: string; children: Node[] }
-
-  // Parents come from indentation: the nearest line above with a smaller indent.
-  const roots: Node[] = []
-  const stack: Array<{ indent: number; node: Node }> = []
-  for (const line of input) {
-    const body = line.trimStart()
-    const indent = line.length - body.length
-    const match = SNAPSHOT_LINE.exec(body)
-    const node: Node = { body, role: (match?.[2] ?? '').replace(/:$/, ''), name: match?.[3], rest: match?.[4] ?? '', children: [] }
-    while (stack.length && stack.at(-1)!.indent >= indent) {
-      stack.pop()
-    }
-    ;(stack.at(-1)?.node.children ?? roots).push(node)
-    stack.push({ indent, node })
-  }
-
-  const hasRef = (node: Node) => /@\w+/.test(node.rest)
-  // Day cells of a date grid ("1, May, 2030") and page-number rows ("7") differ only in their digits.
-  // One number inside a longer name ("Order 1042") is content, not a grid.
-  const numberedKey = (node: Node) => {
-    if (node.name === undefined || !NUMBERED_GRID_ROLES.has(node.role) || !hasRef(node)) {
-      return undefined
-    }
-    const isDateLike = (node.name.match(/\d+/g) ?? []).length >= 2 || /^\d+$/.test(node.name.trim())
-    return isDateLike ? `${node.role} ${node.name.replace(/\d+/g, '#')}` : undefined
-  }
-  const numbered = new Map<string, number>()
-  const countNumbered = (nodes: Node[]) => {
-    for (const node of nodes) {
-      const key = node.children.length === 0 ? numberedKey(node) : undefined
-      if (key) numbered.set(key, (numbered.get(key) ?? 0) + 1)
-      countNumbered(node.children)
-    }
-  }
-  countNumbered(roots)
-  const seen = new Map<string, number>()
-  const condense = (nodes: Node[], parent?: Node): Node[] => {
-    return nodes.flatMap((node) => {
-      // A disabled control cannot be used, and neither can its tooltip text.
-      if (/\[disabled\]/.test(node.rest)) {
-        counts.disabled++
-        return []
-      }
-      const childrenBefore = node.children.length
-      const disabledBefore = counts.disabled
-      // A row named by joining the names of its cells says everything twice.
-      const [first, second] = node.children
-      if (node.name && !hasRef(node) && first?.name && second?.name && node.name.startsWith(first.name) && node.name.includes(second.name)) {
-        node.body = node.body.replace(`"${node.name}"`, () => '').replace(/\s+/g, ' ').replace(' :', ':')
-        node.name = undefined
-      }
-      node.children = condense(node.children, node)
-      if (node.children.length === 0) {
-        const isEmptyRegion = node.name === undefined && EMPTY_LEAF_ROLES.has(node.role) && !hasRef(node)
-        // Text that is only an ellipsis or a separator.
-        const isEmptyText = node.role === 'text' && node.name !== undefined && !/[\p{L}\p{N}]/u.test(node.name)
-        // An icon or label that repeats the name of the control it sits in, or a part of it.
-        const repeatsParent = !!node.name && !hasRef(node) && !!parent?.name?.includes(node.name)
-        // A group left with nothing in it: unnamed, or a toolbar section whose buttons were all disabled.
-        // A named group that never had children is content, such as a chat message.
-        const emptiedByDisabled = childrenBefore > 0 && counts.disabled - disabledBefore >= childrenBefore
-        const isEmptyContainer =
-          !hasRef(node) &&
-          (node.name === undefined
-            ? EMPTY_CONTAINER_ROLES.has(node.role) || UNNAMED_CONTAINER_ROLES.has(node.role)
-            : EMPTY_CONTAINER_ROLES.has(node.role) && emptiedByDisabled)
-        if (isEmptyRegion || isEmptyText || repeatsParent || isEmptyContainer) {
-          counts.empty++
-          return []
-        }
-        if (node.name !== undefined && hasRef(node)) {
-          const gridKey = numberedKey(node)
-          const key = gridKey && (numbered.get(gridKey) ?? 0) >= NUMBERED_GRID_MIN ? gridKey : `${node.role} ${node.name}`
-          const count = (seen.get(key) ?? 0) + 1
-          seen.set(key, count)
-          if (count > REPEATED_CONTROLS_KEPT) {
-            counts.repeated++
-            return []
-          }
-        }
-      }
-      // A wrapper that only repeats the name of its single child adds a line and a level.
-      const [only] = node.children
-      if (node.children.length === 1 && node.name !== undefined && !hasRef(node) && only!.name === node.name) {
-        return [only!]
-      }
-      return [node]
-    })
-  }
-
-  const lines: string[] = []
-  // Only plain data cells qualify. Keep both endpoints and describe the exact change between them.
-  const nextRowColumn = (a: Node, b: Node): number => {
-    if (a.body !== '- row:' || b.body !== '- row:' || a.children.length !== b.children.length) return -1
-    let column = -1
-    for (let i = 0; i < a.children.length; i++) {
-      const left = a.children[i]!, right = b.children[i]!
-      if (left.role !== 'cell' || right.role !== 'cell' || left.name === undefined || right.name === undefined ||
-          left.rest || right.rest || left.children.length || right.children.length) return -1
-      if (left.name === right.name) continue
-      const digits = /[0-9]+$/.exec(left.name)
-      if (column !== -1 || !digits || !Number.isSafeInteger(Number(digits[0]) + 1) ||
-          String(Number(digits[0])) !== digits[0] ||
-          right.name !== left.name.slice(0, digits.index) + String(Number(digits[0]) + 1)) return -1
-      column = i
-    }
-    return column
-  }
-  const render = (nodes: Node[], depth: number, parentRole?: string) => {
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i]!
-      let body = node.body
-      if (node.role !== 'text') {
-        // Only controls: the name of a paragraph or a message is the content the agent came to read.
-        if (hasRef(node) && node.name !== undefined && node.name.length > MAX_CONDENSED_NAME_CHARS) {
-          const head = node.name.slice(0, MAX_CONDENSED_NAME_CHARS).replace(/\\$/, '')
-          body = body.replace(`"${node.name}"`, () => `"${head}…"`)
-        }
-        body = body.replace(/:$/, '') + (node.children.length ? ':' : '')
-      }
-      lines.push('  '.repeat(depth) + body)
-      render(node.children, depth + 1, node.role)
-      if ((parentRole === 'table' || parentRole === 'rowgroup') && node.role === 'row' && i + 3 < nodes.length) {
-        const column = nextRowColumn(node, nodes[i + 1]!)
-        if (column < 0) continue
-        let last = i + 1
-        while (last + 1 < nodes.length && nextRowColumn(nodes[last]!, nodes[last + 1]!) === column) last++
-        if (last - i >= 3) {
-          lines.push('  '.repeat(depth) + `[${last - i - 1} intervening rows: column ${column + 1} increments by 1; other cells identical]`)
-          i = last - 1
-        }
-      }
-    }
-  }
-  render(condense(roots), 0)
-
-  return { lines, ...counts }
-}
-
-/** Matching snapshot lines with context. Strings match case-insensitively. */
-/** The top-level alternatives of a pattern, "To|(?:Cc|Bcc)" giving "To" and "(?:Cc|Bcc)"; one when there is no "|". */
-export function splitAlternatives(source: string): string[] {
-  const parts: string[] = []
-  let depth = 0
-  let inClass = false
-  let start = 0
-  for (let i = 0; i < source.length; i++) {
-    const char = source[i]
-    if (char === '\\') {
-      i++
-    } else if (inClass) {
-      inClass = char !== ']'
-    } else if (char === '[') {
-      inClass = true
-    } else if (char === '(') {
-      depth++
-    } else if (char === ')') {
-      depth--
-    } else if (char === '|' && depth === 0) {
-      parts.push(source.slice(start, i))
-      start = i + 1
-    }
-  }
-  parts.push(source.slice(start))
-  return parts.length > 1 ? parts.filter(Boolean) : []
-}
-
-export function searchSnapshot({ snapshot, search }: { snapshot: string; search: string | RegExp }): string {
-  const lines = snapshot.split('\n')
-  const needle = typeof search === 'string' ? search.toLowerCase() : ''
-  const isMatch = (line: string) => {
-    // A ref is an address, not content: "@" or "e12" must not match every control.
-    const text = line.replace(/ @e\d+\b/g, '')
-    if (typeof search === 'string') {
-      return text.toLowerCase().includes(needle)
-    }
-    // The name alone too, so an anchored pattern such as /^To/ finds textbox "To".
-    const name = text.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1] ?? text.match(/^\s*- [\w-]+: (.*)$/)?.[1]
-    // A /g or /y regex keeps lastIndex between test() calls and skips matches
-    search.lastIndex = 0
-    if (search.test(text)) {
-      return true
-    }
-    search.lastIndex = 0
-    return name !== undefined && search.test(name)
-  }
-  // A list marker ("•", "1.") is decoration: a broad search such as /./ filled its whole output with them.
-  const matchIndices = lines.flatMap((line, i) => (!/^\s*- listmarker\b/.test(line) && isMatch(line) ? [i] : []))
-  if (matchIndices.length === 0) {
-    // A guessed name usually shares a word with the real one: show controls that have one.
-    const words = ((typeof search === 'string' ? search : search.source).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).slice(0, 8)
-    const near = lines
-      .filter((line) => / @e\d+\b/.test(line))
-      .map((line) => line.trim().replace(/^- /, '').replace(/:$/, ''))
-      .filter((line) => {
-        const name = line.match(/"((?:[^"\\]|\\.)*)"/)?.[1]?.toLowerCase()
-        return name !== undefined && name.length <= 60 && words.some((word) => name.split(/[^\p{L}\p{N}]+/u).some((part) => part.length >= 3 && (part.startsWith(word) || word.startsWith(part))))
-      })
-      .slice(0, 8)
-    return near.length ? `No matches found. Controls that share a word with it: ${near.join(', ')}` : 'No matches found'
-  }
-
-  // In a tree the lines above a match that matter are its ancestors, which say where it is. Its
-  // neighbours are other controls: showing them spent the output on the page chrome.
-  const isTree = lines.filter((line) => /^\s*- /.test(line)).length * 2 > lines.length
-  // With more matches than fit, a control is the likelier target than a description line.
-  // A line whose whole name is the search, such as textbox "To" for /To|Cc/, comes before names that only contain it.
-  const single = typeof search === 'string' ? undefined : new RegExp(search.source, search.flags.replace(/[gy]/g, ''))
-  const isWholeName = (line: string) => {
-    const name = line.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1]
-    // A name without a letter or a digit ("•", "|") is no control the search names.
-    if (name === undefined || !/[\p{L}\p{N}]/u.test(name)) {
-      return false
-    }
-    return single ? single.exec(name)?.[0] === name : name.toLowerCase() === needle
-  }
-  // Then what lies in the main content, a dialog or a form, before the page's bars and menus: short words
-  // such as "To" or "Send" match many controls of the chrome around the part the agent works in.
-  const inWorkArea = new Set<number>()
-  if (isTree) {
-    const stack: Array<{ indent: number; work: boolean }> = []
-    lines.forEach((line, i) => {
-      const indent = line.search(/\S/)
-      while (stack.length && stack.at(-1)!.indent >= indent) stack.pop()
-      if (stack.some((entry) => entry.work)) inWorkArea.add(i)
-      stack.push({ indent, work: /^\s*- (?:main|dialog|alertdialog|form)\b/.test(line) })
-    })
-  }
-  const rank = (i: number) => (isWholeName(lines[i]!) ? 0 : 4) + (inWorkArea.has(i) ? 0 : 2) + (/ @e\d+\b/.test(lines[i]!) ? 0 : 1)
-  const wholeNames = isTree ? matchIndices.filter((i) => rank(i) < 4).slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES).length : 0
-  const shown = isTree
-    ? [...matchIndices]
-        .sort((a, b) => rank(a) - rank(b) || a - b)
-        .slice(0, SNAPSHOT_SEARCH_MAX_TREE_MATCHES)
-        .sort((a, b) => a - b)
-    : matchIndices.slice(0, SNAPSHOT_SEARCH_MAX_MATCHES)
-  const includedLines = new Set<number>()
-  for (const idx of shown) {
-    if (isTree) {
-      includedLines.add(idx)
-      // A matched cell comes with the rest of its row: a label cell's value is the next cell.
-      if (/^\s*- (?:cell|gridcell|rowheader)\b/.test(lines[idx]!)) {
-        const cellIndent = lines[idx]!.search(/\S/)
-        let row = idx - 1
-        while (row >= 0 && lines[row]!.search(/\S/) >= cellIndent) row--
-        if (row >= 0 && /^\s*- row\b/.test(lines[row]!)) {
-          const rowIndent = lines[row]!.search(/\S/)
-          for (let i = row + 1; i < lines.length && lines[i]!.search(/\S/) > rowIndent; i++) includedLines.add(i)
-        }
-      }
-      // A label in its own text line ("Total Paid", "Confirmation #") has its value in the next one: show it.
-      const next = lines[idx + 1]
-      if (/^\s*- text: /.test(lines[idx]!) && next !== undefined && /^\s*- text: /.test(next) && next.search(/\S/) === lines[idx]!.search(/\S/)) {
-        includedLines.add(idx + 1)
-      }
-      let indent = lines[idx]!.search(/\S/)
-      for (let i = idx - 1; i >= 0 && indent > 0; i--) {
-        const lineIndent = lines[i]!.search(/\S/)
-        if (lineIndent >= 0 && lineIndent < indent) {
-          includedLines.add(i)
-          indent = lineIndent
-        }
-      }
-      continue
-    }
-    const start = Math.max(0, idx - SNAPSHOT_SEARCH_CONTEXT_LINES)
-    const end = Math.min(lines.length - 1, idx + SNAPSHOT_SEARCH_CONTEXT_LINES)
-    for (let i = start; i <= end; i++) {
-      includedLines.add(i)
-    }
-  }
-
-  const total = matchIndices.length
-  // Each alternative of a pattern such as /To|Attach|Send/ that matched nothing: a guessed name, said plainly.
-  const missing =
-    single === undefined
-      ? []
-      : splitAlternatives(single.source).filter((alternative) => {
-          let part: RegExp
-          try {
-            part = new RegExp(alternative, single.flags)
-          } catch {
-            return false
-          }
-          return !matchIndices.some((i) => {
-            const text = lines[i]!.replace(/ @e\d+\b/g, '')
-            const name = text.match(/^\s*- [\w-]+ "((?:[^"\\]|\\.)*)"/)?.[1]
-            return part.test(text) || (name !== undefined && part.test(name))
-          })
-        })
-  const missingNote = missing.length ? ` Nothing matched ${missing.map((alternative) => `/${alternative}/`).join(', ')}.` : ''
-  const header =
-    (total > shown.length
-      ? `${total} matches (showing ${shown.length}${wholeNames ? `, the ${wholeNames} whose whole name matches among them` : ''}). Use a more specific search to see the rest.`
-      : `${total} ${total === 1 ? 'match' : 'matches'}`) + missingNote
-  const result: string[] = [header]
-  const sortedIndices = [...includedLines].sort((a, b) => a - b)
-  for (let i = 0; i < sortedIndices.length; i++) {
-    const lineIdx = sortedIndices[i]
-    if (!isTree && i > 0 && sortedIndices[i - 1] !== lineIdx - 1) {
-      result.push('---')
-    }
-    // A match shows where a thing is. A name that is a whole message or row is cut: a snapshot of that
-    // element has all of it.
-    const line = lines[lineIdx]!
-    result.push(isTree ? line.replace(/"((?:[^"\\]|\\.){160})(?:[^"\\]|\\.)+"/, (_, head) => `"${head}…"`) : line)
-  }
-  return result.join('\n')
 }
 
 /** Answers to each watched dialog; a waitForEvent('dialog') listens without answering, so listeners alone overcount. */

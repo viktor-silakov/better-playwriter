@@ -1,4 +1,3 @@
-declare const process: { env: { PLAYWRITER_PORT: string } }
 // Injected by vite at build time from playwriter/package.json version.
 // CLI/MCP compare this against their own version to warn when the extension is outdated.
 declare const __PLAYWRITER_VERSION__: string
@@ -9,12 +8,10 @@ declare const __PLAYWRITER_OPEN_WELCOME_PAGE__: boolean
 
 import dedent from 'string-dedent'
 const js = dedent
-import { createStore } from 'zustand/vanilla'
 import type { ExtensionState, ConnectionState, TabState, TabInfo } from './types'
-import { DEFAULT_RELAY_PORT } from 'better-playwriter/src/brand'
 import { initPlaywriterToolbar } from './toolbar/toolbar'
 import type { CDPEvent, Protocol } from 'better-playwriter/src/cdp-types'
-import { EXECUTION_BADGE_CAPABILITY, type CancelExecutionMessage, type ExecutionBadge, type ExecutionBadgeMessage } from 'better-playwriter/src/execution-protocol'
+import { EXECUTION_BADGE_CAPABILITY, type CancelExecutionMessage, type ExecutionBadgeMessage } from 'better-playwriter/src/execution-protocol'
 import type { CloseTabsForKeyResult, ExtensionCommandMessage, ExtensionResponseMessage } from 'better-playwriter/src/protocol'
 import {
   DEFAULT_TAB_GROUP_TITLE,
@@ -64,251 +61,41 @@ import {
 // Bippy: React fiber introspection library, used for "Copy React Source Path" context menu.
 // Built by playwriter/scripts/build-client-bundles.ts, exposes globalThis.__bippy
 import bippyBundleCode from '../../playwriter/dist/bippy.js?raw'
-import type { OffscreenCopyTextResult, OffscreenPlaySoundResult, SoundName } from './offscreen-types'
+import {
+  clearAllExecutionBadges,
+  clearExecutionBadge,
+  getExecutionBadge,
+  pruneExecutionBadges,
+  setExecutionBadge,
+  updateAllIcons,
+  updateIconsForStoreChange,
+  updateTabIcon,
+} from './icons'
+import { copyTextInOffscreenDocument, writeClipboardInOffscreenDocument } from './offscreen-client'
+import {
+  FAST_CDP_COMMAND_TIMEOUT_MS,
+  OUR_EXTENSION_IDS,
+  RELAY_HOST,
+  RELAY_PORT,
+  adoptLateInstallId,
+  detectBrowserName,
+  getBlockedNavigationError,
+  getExtensionIdentity,
+  isOwnExtensionPage,
+  isRestrictedUrl,
+  isTruthy,
+  logger,
+  profileInfoPromise,
+  sendCommandWithTimeout,
+  setLogSink,
+  setReconnectHandler,
+  sleep,
+  store,
+  tabSessionScope,
+  withTimeout,
+} from './runtime-state'
 
-function isTruthy<T>(value: T): value is NonNullable<T> {
-  return Boolean(value)
-}
-
-const RELAY_HOST = '127.0.0.1'
-const RELAY_PORT = Number(process.env.PLAYWRITER_PORT) || DEFAULT_RELAY_PORT
-
-// CDP commands that should return near-instantly on a healthy tab. If a tab is
-// frozen/hibernated (e.g. Ghost Browser suspended tabs), chrome.debugger.sendCommand
-// hangs forever. These commands get a 10s timeout so frozen tabs fail fast instead of
-// blocking the entire Playwright connection setup for 30s per command.
-// Note: Page.addScriptToEvaluateOnNewDocument is NOT included because user-provided
-// scripts with runImmediately:true can legitimately take longer than 10s.
-const FAST_CDP_COMMAND_TIMEOUT_MS = new Map<string, number>([
-  ['Browser.getWindowForTarget', 10000],
-  ['Page.enable', 10000],
-  ['Page.getFrameTree', 10000],
-  ['Page.getNavigationHistory', 10000],
-  ['Page.setLifecycleEventsEnabled', 10000],
-  ['Page.createIsolatedWorld', 10000],
-  ['Page.setDownloadBehavior', 10000],
-  ['Log.enable', 10000],
-  ['Network.enable', 10000],
-  ['Emulation.setFocusEmulationEnabled', 10000],
-  ['Emulation.setEmulatedMedia', 10000],
-  ['Runtime.runIfWaitingForDebugger', 10000],
-  ['Target.getTargetInfo', 10000],
-  ['Target.setAutoAttach', 10000],
-])
-
-async function sendCommandWithTimeout(
-  debuggee: chrome.debugger.DebuggerSession,
-  method: string,
-  params: object | undefined,
-  timeout: number,
-): Promise<unknown> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      chrome.debugger.sendCommand(debuggee, method, params),
-      new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
-          reject(new Error(`CDP command timed out after ${timeout}ms: ${method} (tab may be frozen/hibernated)`))
-        }, timeout)
-      }),
-    ])
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId)
-    }
-  }
-}
-
-// Resolve to `fallback` if `promise` does not settle within `timeoutMs`, or rejects.
-// Chrome 153 can leave chrome.storage / chrome.identity / navigator.userAgentData calls
-// pending forever during profile startup; identity must never block the relay connect.
-// The late result of the original promise is intentionally ignored. See issue #40.
-export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
-  return new Promise<T>((resolve) => {
-    let settled = false
-    const timeoutId = setTimeout(() => {
-      if (settled) return
-      settled = true
-      resolve(fallback)
-    }, timeoutMs)
-    promise.then(
-      (value) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timeoutId)
-        resolve(value)
-      },
-      () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timeoutId)
-        resolve(fallback)
-      },
-    )
-  })
-}
-
-type NavigatorWithUaData = Navigator & {
-  userAgentData?: {
-    brands: Array<{ brand: string; version: string }>
-    getHighEntropyValues?: (hints: string[]) => Promise<{
-      fullVersionList?: Array<{ brand: string; version: string }>
-    }>
-  }
-}
-
-type ExtensionIdentity = {
-  browser: string
-  email: string
-  id: string
-  installId: string
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function createInstallId(): string {
-  const values = new Uint32Array(2)
-  crypto.getRandomValues(values)
-  return Array.from(values)
-    .map((value) => {
-      return value.toString(36)
-    })
-    .join('')
-}
-
-function browserNameFromBrands(brands: Array<{ brand: string; version: string }>): string | null {
-  const brandNames = brands.map((brand) => {
-    return brand.brand.trim().toLowerCase()
-  })
-
-  if (brandNames.some((brand) => brand === 'brave')) return 'Brave'
-  if (brandNames.some((brand) => brand === 'microsoft edge')) return 'Edge'
-  if (brandNames.some((brand) => brand === 'opera')) return 'Opera'
-  if (brandNames.some((brand) => brand === 'vivaldi')) return 'Vivaldi'
-  if (brandNames.some((brand) => brand === 'google chrome canary')) return 'Chrome Canary'
-  if (brandNames.some((brand) => brand === 'google chrome')) return 'Chrome'
-  if (brandNames.some((brand) => brand === 'chromium')) return 'Chromium'
-  return null
-}
-
-async function detectBrowserName(): Promise<string> {
-  // Keep the existing browser name so discovery keys for these profiles stay stable.
-  if ((chrome as { ghostPublicAPI?: unknown }).ghostPublicAPI) {
-    return 'Ghost'
-  }
-
-  const navigatorWithUaData = navigator as NavigatorWithUaData
-  const brands = navigatorWithUaData.userAgentData?.brands
-  const highEntropyPromise = navigatorWithUaData.userAgentData?.getHighEntropyValues?.(['fullVersionList'])
-  // Keep the high-entropy lookup (it distinguishes Brave/Edge for the stable identity key),
-  // but bound it so a hung call cannot stall the relay connection.
-  const highEntropyValues = highEntropyPromise
-    ? await withTimeout(highEntropyPromise, 2000, null)
-    : null
-  const fullVersionList = highEntropyValues?.fullVersionList || []
-
-  const highEntropyName = browserNameFromBrands(fullVersionList)
-  if (highEntropyName) {
-    return highEntropyName
-  }
-
-  if (brands && brands.length > 0) {
-    const lowEntropyName = browserNameFromBrands(brands)
-    if (lowEntropyName) {
-      return lowEntropyName
-    }
-  }
-
-  const ua = navigator.userAgent.toLowerCase()
-  if (ua.includes('edg/')) return 'Edge'
-  if (ua.includes('opr/')) return 'Opera'
-  if (ua.includes('vivaldi')) return 'Vivaldi'
-  if (ua.includes('brave')) return 'Brave'
-  if (ua.includes('chrome')) return 'Chrome'
-  return 'Chromium'
-}
-
-let identityPromise: Promise<ExtensionIdentity> | null = null
-let installIdPromise: Promise<string> | null = null
-// Chrome can leave this API pending indefinitely. Never make connecting depend on it.
-// Keep the promise so a late answer can still update the relay without reconnecting.
-const profileInfoPromise = chrome.identity.getProfileUserInfo({ accountStatus: 'ANY' }).catch(() => null)
-const tabSessionScope = (() => {
-  const values = new Uint32Array(2)
-  crypto.getRandomValues(values)
-  return Array.from(values)
-    .map((value) => {
-      return value.toString(36)
-    })
-    .join('')
-})()
-
-async function getInstallId(): Promise<string> {
-  if (installIdPromise) {
-    return installIdPromise
-  }
-
-  installIdPromise = (async () => {
-    const existing = await chrome.storage.local.get('playwriterInstallId')
-    const storedInstallId = typeof existing.playwriterInstallId === 'string' ? existing.playwriterInstallId : ''
-    if (storedInstallId) {
-      return storedInstallId
-    }
-
-    const installId = createInstallId()
-    await chrome.storage.local.set({ playwriterInstallId: installId })
-    return installId
-  })().catch((error) => {
-    installIdPromise = null
-    throw error
-  })
-
-  return installIdPromise
-}
-
-/** Storage answered after the connect went out under a temporary id: reconnect under the stored one. */
-async function adoptLateInstallId(installId: string): Promise<void> {
-  const current = await identityPromise?.catch(() => null)
-  if (!installId || current?.installId === installId) {
-    return
-  }
-  const browser = current?.browser ?? (await detectBrowserName())
-  identityPromise = Promise.resolve({ browser, email: '', id: '', installId })
-  logger.debug('Install id arrived after the connect, reconnecting under it')
-  await connectionManager.reconnect('Install id ready')
-}
-
-async function getExtensionIdentity(): Promise<ExtensionIdentity> {
-  if (identityPromise) {
-    return identityPromise
-  }
-
-  identityPromise = (async () => {
-    const browser = await detectBrowserName()
-    // Storage can be unavailable or hang during startup. Fall back to the per-worker
-    // runtime scope so we still avoid the coarse browser-only key that causes
-    // cross-browser relay takeovers, and never block the connection on storage.
-    const stored = getInstallId()
-    const installId = await withTimeout(stored, 2000, tabSessionScope)
-    if (installId === tabSessionScope) {
-      // The temporary id gives this profile a different browser key. Go back to the stored id when it arrives.
-      stored.then(adoptLateInstallId, () => {
-        // Storage failed: read it again on the next connect.
-        identityPromise = null
-      })
-    }
-    return {
-      browser,
-      email: '',
-      id: '',
-      installId,
-    }
-  })()
-
-  return identityPromise
-}
+export { logger, store, withTimeout }
 
 let childSessions: Map<string, { tabId: number; targetId?: string }> = new Map()
 let nextSessionId = 1
@@ -610,10 +397,7 @@ class ConnectionManager {
   }
 
   private handleClose(reason: string, code: number): void {
-    for (const tabId of executionBadges.keys()) {
-      executionBadges.delete(tabId)
-      refreshExecutionBadge(tabId)
-    }
+    clearAllExecutionBadges()
     updateContextMenuVisibility()
     // Log memory at disconnect time to help diagnose memory-related terminations
     try {
@@ -759,13 +543,13 @@ class ConnectionManager {
 
 export const connectionManager = new ConnectionManager()
 
-export const store = createStore<ExtensionState>(() => ({
-  tabs: new Map(),
-  connectionState: 'idle',
-  currentTabId: undefined,
-  preferredWindowId: undefined,
-  errorText: undefined,
-}))
+setReconnectHandler((reason) => connectionManager.reconnect(reason))
+setLogSink((level, args) => {
+  sendMessage({
+    method: 'log',
+    params: { level, args },
+  })
+})
 
 // @ts-ignore
 globalThis.toggleExtensionForActiveTab = toggleExtensionForActiveTab
@@ -797,72 +581,6 @@ declare global {
     remoteTabIds: number[]
   } | null
   var runMenuItemForActiveTab: (menuItemId: string) => Promise<void>
-}
-
-const MAX_LOG_STRING_LENGTH = 2000
-
-function truncateLogString(value: string): string {
-  if (value.length <= MAX_LOG_STRING_LENGTH) {
-    return value
-  }
-  return `${value.slice(0, MAX_LOG_STRING_LENGTH)}…[truncated ${value.length - MAX_LOG_STRING_LENGTH} chars]`
-}
-
-function safeSerialize(arg: any): string {
-  if (arg === undefined) return 'undefined'
-  if (arg === null) return 'null'
-  if (typeof arg === 'function') return `[Function: ${arg.name || 'anonymous'}]`
-  if (typeof arg === 'symbol') return String(arg)
-  if (typeof arg === 'string') return truncateLogString(arg)
-  if (arg instanceof Error) return truncateLogString(arg.stack || arg.message || String(arg))
-  if (typeof arg === 'object') {
-    try {
-      const seen = new WeakSet()
-      const serialized = JSON.stringify(arg, (key, value) => {
-        if (typeof value === 'object' && value !== null) {
-          if (seen.has(value)) return '[Circular]'
-          seen.add(value)
-          if (value instanceof Map) return { dataType: 'Map', value: Array.from(value.entries()) }
-          if (value instanceof Set) return { dataType: 'Set', value: Array.from(value.values()) }
-        }
-        return value
-      })
-      return truncateLogString(serialized)
-    } catch {
-      return truncateLogString(String(arg))
-    }
-  }
-  return truncateLogString(String(arg))
-}
-
-function sendLog(level: string, args: any[]) {
-  sendMessage({
-    method: 'log',
-    params: { level, args: args.map(safeSerialize) },
-  })
-}
-
-export const logger = {
-  log: (...args: any[]) => {
-    console.log(...args)
-    sendLog('log', args)
-  },
-  debug: (...args: any[]) => {
-    console.debug(...args)
-    sendLog('debug', args)
-  },
-  info: (...args: any[]) => {
-    console.info(...args)
-    sendLog('info', args)
-  },
-  warn: (...args: any[]) => {
-    console.warn(...args)
-    sendLog('warn', args)
-  },
-  error: (...args: any[]) => {
-    console.error(...args)
-    sendLog('error', args)
-  },
 }
 
 function getCallStack(): string {
@@ -909,7 +627,6 @@ function sendToLocalRelay(message: any): void {
 }
 
 const localRelaySink: RelayMessageSink = { send: sendToLocalRelay, local: true }
-const executionBadges = new Map<number, { targetId: string; badge: ExecutionBadge }>()
 
 function resolveTabGroupKey({ key, remote }: { key: string | undefined; remote: boolean }): string | undefined {
   if (!key) {
@@ -974,11 +691,10 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
     const target = getTabByTargetId(targetId)
     if (!target) return
     if (badge) {
-      executionBadges.set(target.tabId, { targetId, badge })
+      setExecutionBadge(target.tabId, targetId, badge)
     } else {
-      executionBadges.delete(target.tabId)
+      clearExecutionBadge(target.tabId)
     }
-    refreshExecutionBadge(target.tabId)
     if (target.tabId === store.getState().currentTabId) updateContextMenuVisibility()
     return
   }
@@ -3036,259 +2752,13 @@ async function resetDebugger(): Promise<void> {
   )
 }
 
-// Our extension IDs: removeRestrictedIframes keeps our own iframes
-const OUR_EXTENSION_IDS = [chrome.runtime.id]
-
-/** Our own pages (welcome, tutorial). Attachable only by a user icon click, see userApprovedExtensionPageTabs. */
-function isOwnExtensionPage(url: string | undefined): boolean {
-  return Boolean(url?.startsWith(chrome.runtime.getURL('')))
-}
-
 // Tabs the user attached with an icon click while on one of our extension pages. A CDP client
 // there runs with this extension's privileges, so only the user can grant it, never an agent
 // (getBlockedNavigationError), and Remote control peers cannot send commands to it (handleCommand).
 const userApprovedExtensionPageTabs = new Set<number>()
 
-// undefined URL is for about:blank pages (not restricted) and chrome:// URLs (restricted).
-// We can't distinguish them without the `tabs` permission, so we just let attachment fail.
-// Our own extension pages are restricted too: automatic attach paths (popups, tab groups) must
-// never attach them. onActionClicked handles the explicit user click with isOwnExtensionPage.
-function isRestrictedUrl(url: string | undefined): boolean {
-  if (!url) return false
-
-  const restrictedPrefixes = [
-    'chrome://',
-    'chrome-extension://',
-    'devtools://',
-    'edge://',
-    'https://chrome.google.com/',
-    'https://chromewebstore.google.com/',
-  ]
-  return restrictedPrefixes.some((prefix) => url.startsWith(prefix))
-}
-
-/**
- * Error for a URL a CDP client may not open with Target.createTarget or Page.navigate, or null.
- * Our extension pages would give the client extension privileges that outlive Stop sharing.
- * chrome.tabs.create resolves relative URLs against our extension origin, so only absolute URLs pass.
- */
-function getBlockedNavigationError(url: string): string | null {
-  if (!URL.canParse(url)) {
-    return `Cannot open "${url}": pass an absolute URL.`
-  }
-  if (new URL(url).protocol === 'chrome-extension:') {
-    return 'Better Playwriter clients cannot open extension pages.'
-  }
-  return null
-}
-
-// Each state has its own icon color, so states differ without a badge (extension/scripts/generate-icons.mjs).
-// Badges are left for what needs attention: WAIT, errors and the connected tab count.
-const icons = {
-  connected: {
-    path: {
-      '16': '/icons/icon-connected-16.png',
-      '32': '/icons/icon-connected-32.png',
-      '48': '/icons/icon-connected-48.png',
-      '128': '/icons/icon-connected-128.png',
-    },
-    title: 'Connected - Click to disconnect',
-    badgeText: '',
-    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
-  },
-  connecting: {
-    path: {
-      '16': '/icons/icon-connecting-16.png',
-      '32': '/icons/icon-connecting-32.png',
-      '48': '/icons/icon-connecting-48.png',
-      '128': '/icons/icon-connecting-128.png',
-    },
-    title: 'Waiting for Better Playwriter…',
-    badgeText: '',
-    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
-  },
-  idle: {
-    path: {
-      '16': '/icons/icon-idle-16.png',
-      '32': '/icons/icon-idle-32.png',
-      '48': '/icons/icon-idle-48.png',
-      '128': '/icons/icon-idle-128.png',
-    },
-    title: 'Click to attach debugger',
-    badgeText: '',
-    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
-  },
-  restricted: {
-    path: {
-      '16': '/icons/icon-restricted-16.png',
-      '32': '/icons/icon-restricted-32.png',
-      '48': '/icons/icon-restricted-48.png',
-      '128': '/icons/icon-restricted-128.png',
-    },
-    title: 'Cannot attach to this page',
-    badgeText: '',
-    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
-  },
-  extensionReplaced: {
-    path: {
-      '16': '/icons/icon-replaced-16.png',
-      '32': '/icons/icon-replaced-32.png',
-      '48': '/icons/icon-replaced-48.png',
-      '128': '/icons/icon-replaced-128.png',
-    },
-    title: 'Another Better Playwriter extension connected - Click to retry',
-    badgeText: '!',
-    badgeColor: [220, 38, 38, 255] as [number, number, number, number],
-  },
-  tabError: {
-    path: {
-      '16': '/icons/icon-error-16.png',
-      '32': '/icons/icon-error-32.png',
-      '48': '/icons/icon-error-48.png',
-      '128': '/icons/icon-error-128.png',
-    },
-    title: 'Error',
-    badgeText: '!',
-    badgeColor: [220, 38, 38, 255] as [number, number, number, number],
-  },
-  running: {
-    path: {
-      '16': '/icons/icon-running-16.png',
-      '32': '/icons/icon-running-32.png',
-      '48': '/icons/icon-running-48.png',
-      '128': '/icons/icon-running-128.png',
-    },
-    title: 'Better Playwriter is running',
-    badgeText: '',
-    badgeColor: [64, 64, 64, 255] as [number, number, number, number],
-  },
-  waiting: {
-    path: {
-      '16': '/icons/icon-waiting-16.png',
-      '32': '/icons/icon-waiting-32.png',
-      '48': '/icons/icon-waiting-48.png',
-      '128': '/icons/icon-waiting-128.png',
-    },
-    title: 'Better Playwriter is waiting for you',
-    badgeText: 'WAIT',
-    badgeColor: [219, 39, 119, 255] as [number, number, number, number],
-  },
-} as const
-
-// Chrome shows the default action values (no tabId) on every tab without per-tab values, and
-// clears a tab's values when it loads a new document. Title changes and pushState keep them.
-function setActionIcon({
-  tabId,
-  iconConfig,
-  title,
-  badgeText,
-}: {
-  tabId?: number
-  iconConfig: (typeof icons)[keyof typeof icons]
-  title: string
-  badgeText: string | undefined
-}): void {
-  void chrome.action.setIcon({ tabId, path: iconConfig.path })
-  void chrome.action.setTitle({ tabId, title })
-  void chrome.action.setBadgeBackgroundColor({ tabId, color: iconConfig.badgeColor })
-  // No text clears the tab's badge text so the default badge shows.
-  // TODO: drop the cast after updating @types/chrome to 0.3, where text is optional.
-  // https://developer.chrome.com/docs/extensions/reference/api/action#method-setBadgeText
-  void chrome.action.setBadgeText({ tabId, text: badgeText } as chrome.action.BadgeTextDetails)
-}
-
-function countConnectedTabs(tabs: Map<number, TabInfo>): number {
-  return Array.from(tabs.values()).filter((t) => t.state === 'connected').length
-}
-
-function updateDefaultIcon(): void {
-  const { connectionState, tabs, errorText } = store.getState()
-  if (connectionState === 'extension-replaced') {
-    const iconConfig = icons.extensionReplaced
-    setActionIcon({ iconConfig, title: errorText || iconConfig.title, badgeText: iconConfig.badgeText })
-    return
-  }
-  const connectedCount = countConnectedTabs(tabs)
-  setActionIcon({
-    iconConfig: icons.idle,
-    title: icons.idle.title,
-    badgeText: connectedCount > 0 ? String(connectedCount) : '',
-  })
-}
-
-function updateTabIcon({ tabId, tabUrl }: { tabId: number; tabUrl: string | undefined }): void {
-  const { connectionState, tabs, errorText } = store.getState()
-  const tabInfo = tabs.get(tabId)
-
-  const iconConfig = (() => {
-    if (connectionState === 'extension-replaced') return icons.extensionReplaced
-    if (isRestrictedUrl(tabUrl) && !isOwnExtensionPage(tabUrl)) return icons.restricted
-    if (tabInfo?.state === 'error') return icons.tabError
-    if (tabInfo?.state === 'connecting') return icons.connecting
-    if (tabInfo?.state === 'connected') return icons.connected
-    return icons.idle
-  })()
-
-  const title = (() => {
-    if (connectionState === 'extension-replaced' && errorText) return errorText
-    if (tabInfo?.errorText) return tabInfo.errorText
-    return iconConfig.title
-  })()
-
-  const activity = iconConfig === icons.connected ? getExecutionBadge(tabId) : undefined
-  const activityIcon = activity ? (activity.badge.state === 'waiting' ? icons.waiting : icons.running) : undefined
-  setActionIcon({
-    tabId,
-    iconConfig: activityIcon ?? iconConfig,
-    title: activityIcon?.title ?? title,
-    badgeText: (activityIcon ?? iconConfig).badgeText || undefined,
-  })
-}
-
-function getExecutionBadge(tabId: number) {
-  const activity = executionBadges.get(tabId)
-  const tab = store.getState().tabs.get(tabId)
-  return activity && tab?.targetId === activity.targetId && tab.state === 'connected' ? activity : undefined
-}
-
-function refreshExecutionBadge(tabId: number): void {
-  void chrome.tabs.get(tabId).then(
-    (tab) => updateTabIcon({ tabId, tabUrl: tab.url }),
-    () => {},
-  )
-}
-
-/** Sets the default icon and every tab's icon. Runs at startup and when extension-replaced toggles. */
-async function updateAllIcons(): Promise<void> {
-  updateDefaultIcon()
-  for (const tab of await chrome.tabs.query({})) {
-    if (tab.id !== undefined) updateTabIcon({ tabId: tab.id, tabUrl: tab.url })
-  }
-}
-
-function updateIconsForStoreChange({ state, prevState }: { state: ExtensionState; prevState: ExtensionState }): void {
-  const isReplaced = state.connectionState === 'extension-replaced'
-  if (isReplaced !== (prevState.connectionState === 'extension-replaced')) {
-    void updateAllIcons()
-    return
-  }
-  if (countConnectedTabs(state.tabs) !== countConnectedTabs(prevState.tabs) || state.errorText !== prevState.errorText) {
-    updateDefaultIcon()
-  }
-  for (const tabId of new Set([...prevState.tabs.keys(), ...state.tabs.keys()])) {
-    const prev = prevState.tabs.get(tabId)
-    const next = state.tabs.get(tabId)
-    if (prev?.state === next?.state && prev?.errorText === next?.errorText && prev?.targetId === next?.targetId) continue
-    // The URL decides the restricted icon. A closed tab rejects and needs no icon
-    chrome.tabs.get(tabId).then(
-      (tab) => updateTabIcon({ tabId, tabUrl: tab.url }),
-      () => {},
-    )
-  }
-}
-
 async function onTabRemoved(tabId: number): Promise<void> {
-  executionBadges.delete(tabId)
+  clearExecutionBadge(tabId, false)
   popupSourceTabMap.delete(tabId)
   clearAutomaticTab(tabId)
   if (pausedAutoAttachTabs.delete(tabId)) saveAutoAttachPauses()
@@ -3998,9 +3468,7 @@ function haveTabsChanged(prev: Map<number, TabInfo>, next: Map<number, TabInfo>)
 
 store.subscribe((state, prevState) => {
   // Runs on every tab switch, so it must stay cheap: no state dump to the relay log
-  for (const [tabId, activity] of executionBadges) {
-    if (state.tabs.get(tabId)?.targetId !== activity.targetId) executionBadges.delete(tabId)
-  }
+  pruneExecutionBadges(state.tabs)
   updateIconsForStoreChange({ state, prevState })
   updateContextMenuVisibility()
   tabSessionIds()
@@ -4545,46 +4013,6 @@ async function copyReactSource(options: { info: chrome.contextMenus.OnClickData;
 // Sync icons on first load
 void updateAllIcons()
 
-// Offscreen document: clipboard writes and menu sounds (service workers have neither)
-let offscreenDocumentCreating: Promise<void> | null = null
-
-async function ensureOffscreenDocument(): Promise<void> {
-  const existingContexts = await chrome.runtime.getContexts({
-    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
-    documentUrls: [chrome.runtime.getURL('src/offscreen.html')],
-  })
-  if (existingContexts.length > 0) {
-    return
-  }
-  if (offscreenDocumentCreating) {
-    return offscreenDocumentCreating
-  }
-  offscreenDocumentCreating = chrome.offscreen.createDocument({
-    url: 'src/offscreen.html',
-    reasons: [chrome.offscreen.Reason.CLIPBOARD, chrome.offscreen.Reason.AUDIO_PLAYBACK],
-    justification: 'Copy prompts to the clipboard and play menu action sounds',
-  })
-  try {
-    await offscreenDocumentCreating
-  } finally {
-    offscreenDocumentCreating = null
-  }
-}
-
-async function copyTextInOffscreenDocument(text: string): Promise<void> {
-  await writeClipboardInOffscreenDocument(text)
-  playSound('success')
-}
-
-// Silent: the toolbar plays its own copy sound.
-async function writeClipboardInOffscreenDocument(text: string): Promise<void> {
-  await ensureOffscreenDocument()
-  const result: OffscreenCopyTextResult = await chrome.runtime.sendMessage({ action: 'copyText', text })
-  if (!result.success) {
-    throw new Error('Could not copy to clipboard', { cause: new Error(result.error) })
-  }
-}
-
 // Toolbar messages come from the isolated world of the top frame of an attached tab.
 // Page scripts cannot call chrome.runtime, so they cannot send these.
 function getToolbarSenderTabId(sender: chrome.runtime.MessageSender): number | null {
@@ -4593,20 +4021,6 @@ function getToolbarSenderTabId(sender: chrome.runtime.MessageSender): number | n
     return null
   }
   return tabId
-}
-
-// Fire and forget: a missing sound must never fail the action.
-function playSound(sound: SoundName): void {
-  void ensureOffscreenDocument()
-    .then(async () => {
-      const result: OffscreenPlaySoundResult = await chrome.runtime.sendMessage({ action: 'playSound', sound })
-      if (!result.success) {
-        logger.debug('Could not play sound:', sound, result.error)
-      }
-    })
-    .catch((error: Error) => {
-      logger.debug('Could not play sound:', sound, error.message)
-    })
 }
 
 // Handle messages from the in-page toolbar
