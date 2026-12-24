@@ -1,4 +1,5 @@
 import { PRODUCT_NAME } from './brand.js'
+import { resolveClientRelayToken } from './local-token.js'
 import { readEnv, getRelayPort } from './runtime-config.js'
 /**
  * Shared utilities for connecting to the relay server.
@@ -123,8 +124,9 @@ export async function getExtensionStatus(
       : `http://${host}:${port}`
     : `http://127.0.0.1:${port}`
   const headers: Record<string, string> = {}
-  if (opts.token) {
-    headers.Authorization = `Bearer ${opts.token}`
+  const effectiveToken = resolveClientRelayToken({ token: opts.token, host, port })
+  if (effectiveToken) {
+    headers.Authorization = `Bearer ${effectiveToken}`
   }
   try {
     const response = await fetch(`${baseUrl}/extension/status`, {
@@ -141,12 +143,19 @@ export async function getExtensionStatus(
 }
 
 export async function getExtensionsStatus(port: number = RELAY_PORT): Promise<ExtensionStatus[]> {
+  const headers: Record<string, string> = {}
+  const effectiveToken = resolveClientRelayToken({ host: '127.0.0.1', port })
+  if (effectiveToken) {
+    headers.Authorization = `Bearer ${effectiveToken}`
+  }
   try {
     const response = await fetch(`http://127.0.0.1:${port}/extensions/status`, {
+      headers,
       signal: AbortSignal.timeout(2000),
     })
     if (!response.ok) {
       const fallback = await fetch(`http://127.0.0.1:${port}/extension/status`, {
+        headers,
         signal: AbortSignal.timeout(2000),
       })
       if (!fallback.ok) {
@@ -274,8 +283,9 @@ async function drainRelay({
   logger?: { log: (...args: any[]) => void }
 }): Promise<boolean> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (readEnv('TOKEN')) {
-    headers.Authorization = `Bearer ${readEnv('TOKEN')}`
+  const effectiveToken = resolveClientRelayToken({ host: '127.0.0.1', port })
+  if (effectiveToken) {
+    headers.Authorization = `Bearer ${effectiveToken}`
   }
   const response = await fetch(`http://127.0.0.1:${port}/cli/drain`, {
     method: 'POST',
@@ -574,9 +584,14 @@ export async function createRelaySession({
   tabGroupColor?: TabGroupColor
   patchright?: boolean
 } = {}): Promise<CreatedRelaySession> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const token = resolveClientRelayToken({ host: '127.0.0.1', port })
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
   const response = await fetch(`http://127.0.0.1:${port}/cli/session/new`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ extensionId: browserId, tabGroup, tabGroupColor, patchright, client: 'sdk' }),
   })
   const result = (await response.json()) as CreatedRelaySession & { error?: string }
@@ -602,9 +617,14 @@ export async function deleteRelaySession({
   /** Also close the tabs this session created (and popups they opened). Other sessions' tabs stay open. */
   closeCreatedTabs?: boolean
 }): Promise<{ warning?: string }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const token = resolveClientRelayToken({ host: '127.0.0.1', port })
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
   const response = await fetch(`http://127.0.0.1:${port}/cli/session/delete`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ sessionId, closeCreatedTabs, ownershipKey }),
   })
   if (response.status === 404) {
@@ -673,10 +693,12 @@ export async function connectViaExtension({
 
   const session = await createRelaySession({ port, browserId: selected.id, tabGroup, tabGroupColor, patchright })
   const chromium = await getChromium({ patchright })
+  const token = resolveClientRelayToken({ host: '127.0.0.1', port })
   const browser = await chromium
     .connectOverCDP(
       getCdpUrl({
         port,
+        token,
         extensionId: selected.id,
         sessionId: session.id,
         tabGroup,

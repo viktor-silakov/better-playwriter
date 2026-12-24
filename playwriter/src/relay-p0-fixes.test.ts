@@ -494,4 +494,154 @@ describe('Relay P0 & logging fixes', () => {
     await waitFor(() => loggedEntries.filter((e) => e.direction === 'from-extension').length >= 2)
     expect(loggedEntries.filter((e) => e.direction === 'to-playwright')).toHaveLength(0)
   })
+
+  it('removes transitive child targets and clears virtualization/runtime state on Target.targetCrashed', async () => {
+    const port = await getFreePort()
+    const server = await startPlayWriterCDPRelayServer({
+      port,
+      logger: SILENT_LOGGER,
+      cdpLogger: NOOP_CDP_LOGGER,
+    })
+    servers.push(server)
+
+    const extWs = await openSocket(
+      `ws://127.0.0.1:${port}/extension?installId=install-crash&browser=Chrome&v=0.0.208`,
+      { Origin: EXTENSION_ORIGIN },
+    )
+    sockets.push(extWs)
+
+    const forwardedCommands: Array<{ sessionId?: string; method: string }> = []
+    let nextContextId = 1
+    extWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id?: number; method?: string; params?: any }
+      if (msg.id !== undefined && msg.method === 'forwardCDPCommand') {
+        const cdpMethod = msg.params?.method as string
+        const cdpSessionId = msg.params?.sessionId as string | undefined
+        forwardedCommands.push({ sessionId: cdpSessionId, method: cdpMethod })
+        if (cdpMethod === 'Runtime.enable' && cdpSessionId) {
+          extWs.send(
+            JSON.stringify({
+              method: 'forwardCDPEvent',
+              params: {
+                sessionId: cdpSessionId,
+                method: 'Runtime.executionContextCreated',
+                params: {
+                  context: {
+                    id: nextContextId++,
+                    origin: 'https://example.com',
+                    name: '',
+                    auxData: { isDefault: true, frameId: 'frame-crash' },
+                  },
+                },
+              },
+            }),
+          )
+        }
+        if (cdpMethod === 'Runtime.getIsolateId') {
+          extWs.send(JSON.stringify({ id: msg.id, result: { id: 'isolate-crash' } }))
+          return
+        }
+        extWs.send(JSON.stringify({ id: msg.id, result: {} }))
+      }
+    })
+
+    await waitFor(async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/extension/status`)
+      const body = (await res.json()) as { connected?: boolean }
+      return body.connected === true
+    })
+
+    // Attach page target and its child OOPIF target.
+    extWs.send(
+      JSON.stringify({
+        method: 'forwardCDPEvent',
+        params: {
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'tab-crash',
+            targetInfo: { targetId: 'target-crash', type: 'page', url: 'https://example.com', attached: true },
+          },
+        },
+      }),
+    )
+    extWs.send(
+      JSON.stringify({
+        method: 'forwardCDPEvent',
+        params: {
+          sessionId: 'tab-crash',
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'oopif-crash',
+            targetInfo: { targetId: 'target-oopif', type: 'iframe', url: 'https://example.com/frame', attached: true },
+          },
+        },
+      }),
+    )
+
+    await waitFor(async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/extensions/status`)
+      const body = (await res.json()) as { extensions?: Array<{ activeTargets: number; activeTabs: number }> }
+      return body.extensions?.[0]?.activeTargets === 2 && body.extensions?.[0]?.activeTabs === 1
+    })
+
+    const pwWs = await openSocket(`ws://127.0.0.1:${port}/cdp/pw-crash`)
+    sockets.push(pwWs)
+    const pwMessages = parseMessages(pwWs)
+
+    pwWs.send(JSON.stringify({ id: 1, sessionId: 'tab-crash', method: 'Runtime.enable', params: {} }))
+    pwWs.send(JSON.stringify({ id: 2, sessionId: 'tab-crash', method: 'Page.startScreencast', params: { format: 'png' } }))
+    pwWs.send(
+      JSON.stringify({ id: 3, sessionId: 'tab-crash', method: 'Emulation.setFocusEmulationEnabled', params: { enabled: true } }),
+    )
+    await waitFor(() => pwMessages.find((m) => m.id === 1) && pwMessages.find((m) => m.id === 2) && pwMessages.find((m) => m.id === 3))
+    expect(forwardedCommands.filter((c) => c.method === 'Runtime.enable' && c.sessionId === 'tab-crash')).toHaveLength(1)
+
+    // Crash the page target.
+    extWs.send(
+      JSON.stringify({
+        method: 'forwardCDPEvent',
+        params: {
+          method: 'Target.targetCrashed',
+          params: { targetId: 'target-crash', status: 'crashed', errorCode: 11 },
+        },
+      }),
+    )
+
+    await waitFor(() => pwMessages.find((m) => m.method === 'Target.targetCrashed'))
+
+    // Both page target and child OOPIF target must be removed from /extensions/status.
+    await waitFor(async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/extensions/status`)
+      const body = (await res.json()) as { extensions?: Array<{ activeTargets: number; activeTabs: number }> }
+      return body.extensions?.[0]?.activeTargets === 0 && body.extensions?.[0]?.activeTabs === 0
+    })
+
+    // Re-attach with the same sessionId and verify Runtime.enable is forwarded (not replayed from stale cache).
+    extWs.send(
+      JSON.stringify({
+        method: 'forwardCDPEvent',
+        params: {
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'tab-crash',
+            targetInfo: { targetId: 'target-crash', type: 'page', url: 'https://example.com', attached: true },
+          },
+        },
+      }),
+    )
+
+    await waitFor(async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/extensions/status`)
+      const body = (await res.json()) as { extensions?: Array<{ activeTargets: number; activeTabs: number }> }
+      return body.extensions?.[0]?.activeTargets === 1 && body.extensions?.[0]?.activeTabs === 1
+    })
+
+    const pw2Ws = await openSocket(`ws://127.0.0.1:${port}/cdp/pw-crash-2`)
+    sockets.push(pw2Ws)
+    const pw2Messages = parseMessages(pw2Ws)
+
+    pw2Ws.send(JSON.stringify({ id: 10, sessionId: 'tab-crash', method: 'Runtime.enable', params: {} }))
+    await waitFor(() => pw2Messages.find((m) => m.id === 10))
+    expect(forwardedCommands.filter((c) => c.method === 'Runtime.enable' && c.sessionId === 'tab-crash')).toHaveLength(2)
+  })
 })

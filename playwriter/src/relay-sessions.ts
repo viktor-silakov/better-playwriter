@@ -1,4 +1,5 @@
 import { readEnv } from './runtime-config.js'
+import { resolveClientRelayToken } from './local-token.js'
 /**
  * Relay session API shared by the CLI and the MCP: browser discovery, session
  * create/list/update/delete/reset and execute over the relay /cli/* endpoints.
@@ -85,13 +86,23 @@ export function getServerUrl(host?: string): string {
   return parseRelayHost(serverHost, RELAY_PORT).httpBaseUrl
 }
 
-/** Every relay request sends the token the same way. Falls back to BETTER_PLAYWRITER_TOKEN. */
-export function buildAuthHeaders({ token, json }: { token?: string; json?: boolean }): Record<string, string> {
+/** Every relay request sends the token the same way. Falls back to BETTER_PLAYWRITER_TOKEN or local relay token. */
+export function buildAuthHeaders({
+  token,
+  host,
+  port,
+  json,
+}: {
+  token?: string
+  host?: string
+  port?: number
+  json?: boolean
+}): Record<string, string> {
   const headers: Record<string, string> = {}
   if (json) {
     headers['Content-Type'] = 'application/json'
   }
-  const effectiveToken = token || readEnv('TOKEN')
+  const effectiveToken = resolveClientRelayToken({ token, host, port })
   if (effectiveToken) {
     headers['Authorization'] = `Bearer ${effectiveToken}`
   }
@@ -118,7 +129,7 @@ async function readRelayError(response: { status: number; text: () => Promise<st
 async function postRelay<T>({ relay, path, body }: { relay: RelayTarget; path: string; body: unknown }): Promise<T> {
   const response = await fetch(`${getServerUrl(relay.host)}${path}`, {
     method: 'POST',
-    headers: buildAuthHeaders({ token: relay.token, json: true }),
+    headers: buildAuthHeaders({ token: relay.token, host: relay.host, json: true }),
     body: JSON.stringify(body),
   })
   if (!response.ok) {
@@ -129,7 +140,7 @@ async function postRelay<T>({ relay, path, body }: { relay: RelayTarget; path: s
 
 export async function fetchExtensionsStatus(relay: RelayTarget): Promise<ExtensionStatus[]> {
   const serverUrl = getServerUrl(relay.host)
-  const headers = buildAuthHeaders({ token: relay.token })
+  const headers = buildAuthHeaders({ token: relay.token, host: relay.host })
   try {
     const response = await fetch(`${serverUrl}/extensions/status`, {
       signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
@@ -573,7 +584,7 @@ export type RelaySessionInfo = {
 
 export async function listSessions(relay: RelayTarget, { includeTabs = false } = {}): Promise<RelaySessionInfo[]> {
   const response = await fetch(`${getServerUrl(relay.host)}/cli/sessions${includeTabs ? '?tabs=1' : ''}`, {
-    headers: buildAuthHeaders({ token: relay.token }),
+    headers: buildAuthHeaders({ token: relay.token, host: relay.host }),
     signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
   })
   if (!response.ok) {
@@ -597,7 +608,7 @@ export async function pruneSessions({
 }): Promise<Array<{ sessionId: string; warning?: string }>> {
   const response = await fetch(`${getServerUrl(relay.host)}/cli/session/prune`, {
     method: 'POST',
-    headers: buildAuthHeaders({ token: relay.token, json: true }),
+    headers: buildAuthHeaders({ token: relay.token, host: relay.host, json: true }),
     body: JSON.stringify({ idleMs, closeCreatedTabs, releaseCreatedTabs }),
   })
   if (response.status === 404) throw new Error('Update the relay to use session prune.')
@@ -634,7 +645,7 @@ export async function updateSession({
 }): Promise<UpdateSessionResult> {
   const response = await fetch(`${getServerUrl(relay.host)}/cli/session/update`, {
     method: 'POST',
-    headers: buildAuthHeaders({ token: relay.token, json: true }),
+    headers: buildAuthHeaders({ token: relay.token, host: relay.host, json: true }),
     body: JSON.stringify({ sessionId, tabGroup, tabGroupColor, patchright, humanInput }),
   })
   if (!response.ok) {
@@ -711,7 +722,7 @@ export async function getExecutionStatus({
 }): Promise<ReportedExecutionStatus> {
   const response = await fetch(
     `${getServerUrl(relay.host)}/cli/execute/status/${encodeURIComponent(sessionId)}/${encodeURIComponent(executionId)}`,
-    { headers: buildAuthHeaders({ token: relay.token }), signal },
+    { headers: buildAuthHeaders({ token: relay.token, host: relay.host }), signal },
   )
   if (response.status === 404) throw new Error('This relay does not support execution status. Update the relay.')
   if (!response.ok) throw new Error(await readRelayError(response))
@@ -731,7 +742,7 @@ export async function getExecutionRelayInstance({
   signal?: AbortSignal
 }): Promise<string> {
   const response = await fetch(`${getServerUrl(relay.host)}/version`, {
-    headers: buildAuthHeaders({ token: relay.token }),
+    headers: buildAuthHeaders({ token: relay.token, host: relay.host }),
     signal,
   })
   if (!response.ok) throw new Error(await readRelayError(response))
@@ -778,7 +789,7 @@ export async function executeInSession({
     attempted = true
     const response = await undiciFetch(url, {
       method: 'POST',
-      headers: buildAuthHeaders({ token: relay.token, json: true }),
+      headers: buildAuthHeaders({ token: relay.token, host: relay.host, json: true }),
       body,
       dispatcher: executeDispatcher,
       // A redirect can replay the POST after the first server ran it.

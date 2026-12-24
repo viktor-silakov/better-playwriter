@@ -13,8 +13,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { createRequire, isBuiltin } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createSmartDiff } from './diff-utils.js'
@@ -109,6 +109,8 @@ import {
   wrapCode,
   MAX_LOGS_PER_PAGE,
   ALLOWED_MODULES,
+  createSafeV8Module,
+  rewriteDynamicImports,
 } from './executor/sandbox.js'
 import {
   countTrustedInput,
@@ -288,6 +290,16 @@ function listenForPageLog<K extends 'Runtime.exceptionThrown' | 'Runtime.console
   if (page.isClosed()) return
   cdp.on(event, listener)
   page.once('close', () => cdp.off(event, listener))
+}
+
+function createModuleNotAllowedError(specifier: string): Error {
+  return Object.assign(
+    new Error(
+      `Module "${specifier}" is not allowed in the sandbox. ` +
+        `Only safe Node.js built-ins are permitted: ${[...ALLOWED_MODULES].filter((m) => !m.startsWith('node:')).join(', ')}`,
+    ),
+    { name: 'ModuleNotAllowedError' },
+  )
 }
 
 export class PlaywrightExecutor {
@@ -759,15 +771,16 @@ export class PlaywrightExecutor {
     const scopedFs = this.scopedFs
     const sandboxedRequire = ((id: string) => {
       if (!ALLOWED_MODULES.has(id)) {
-        const error = new Error(
-          `Module "${id}" is not allowed in the sandbox. ` +
-            `Only safe Node.js built-ins are permitted: ${[...ALLOWED_MODULES].filter((m) => !m.startsWith('node:')).join(', ')}`,
-        )
-        error.name = 'ModuleNotAllowedError'
-        throw error
+        throw createModuleNotAllowedError(id)
       }
       if (id === 'fs' || id === 'node:fs') {
         return scopedFs
+      }
+      if (id === 'fs/promises' || id === 'node:fs/promises') {
+        return scopedFs.promises
+      }
+      if (id === 'v8' || id === 'node:v8') {
+        return createSafeV8Module()
       }
       return originalRequire(id)
     }) as NodeRequire
@@ -1860,6 +1873,9 @@ export class PlaywrightExecutor {
     const handoffPages = new Set<Page>()
 
     const abortController = new AbortController()
+    const callTimeouts = new Set<ReturnType<typeof setTimeout>>()
+    const callIntervals = new Set<ReturnType<typeof setTimeout>>()
+    let shouldClearCallTimeouts = false
     let phase: 'queue' | 'connection' | undefined = 'queue'
     let scriptWatchdogError: CodeExecutionTimeoutError | undefined
     let synchronousVmError: unknown
@@ -2555,18 +2571,72 @@ export class PlaywrightExecutor {
 
       const sandboxedGetBuiltinModule = (id: string) => {
         if (!ALLOWED_MODULES.has(id)) {
-          throw Object.assign(
-            new Error(
-              `Module "${id}" is not allowed in the sandbox. ` +
-                `Only safe Node.js built-ins are permitted: ${[...ALLOWED_MODULES].filter((m) => !m.startsWith('node:')).join(', ')}`,
-            ),
-            { name: 'ModuleNotAllowedError' },
-          )
+          throw createModuleNotAllowedError(id)
         }
         if (id === 'fs' || id === 'node:fs') {
           return self.scopedFs
         }
+        if (id === 'fs/promises' || id === 'node:fs/promises') {
+          return self.scopedFs.promises
+        }
+        if (id === 'v8' || id === 'node:v8') {
+          return createSafeV8Module()
+        }
         return process.getBuiltinModule(id)
+      }
+
+      const sandboxEntryPath = path.join(this.sessionCwd || process.cwd(), SANDBOX_FILENAME)
+      const sandboxedDynamicImport = async (rawSpecifier: unknown, _options?: unknown): Promise<unknown> => {
+        const specifier = String(rawSpecifier)
+
+        if (/^(?:data|https?):/i.test(specifier)) {
+          throw createModuleNotAllowedError(specifier)
+        }
+
+        if (specifier === 'fs' || specifier === 'node:fs') {
+          return { ...this.scopedFs, promises: this.scopedFs.promises, default: this.scopedFs }
+        }
+        if (specifier === 'fs/promises' || specifier === 'node:fs/promises') {
+          return { ...this.scopedFs.promises, default: this.scopedFs.promises }
+        }
+        if (specifier === 'v8' || specifier === 'node:v8') {
+          const safeV8 = createSafeV8Module()
+          return { ...safeV8, default: safeV8 }
+        }
+
+        if (specifier.startsWith('node:') || isBuiltin(specifier)) {
+          if (!ALLOWED_MODULES.has(specifier)) {
+            throw createModuleNotAllowedError(specifier)
+          }
+          return import(specifier.startsWith('node:') ? specifier : `node:${specifier}`)
+        }
+
+        if (specifier.startsWith('file:')) {
+          const filePath = fileURLToPath(specifier)
+          const allowed = this.scopedFs.assertPathAllowed(filePath)
+          return import(pathToFileURL(allowed).href)
+        }
+
+        if (
+          specifier.startsWith('./') ||
+          specifier.startsWith('../') ||
+          specifier === '.' ||
+          specifier === '..' ||
+          path.isAbsolute(specifier) ||
+          isWindowsAbsolutePath(specifier)
+        ) {
+          const allowed = this.scopedFs.assertPathAllowed(specifier)
+          return import(pathToFileURL(allowed).href)
+        }
+
+        const resolved = createRequire(sandboxEntryPath).resolve(specifier)
+        if (isBuiltin(resolved) || resolved.startsWith('node:')) {
+          if (!ALLOWED_MODULES.has(resolved)) {
+            throw createModuleNotAllowedError(specifier)
+          }
+          return import(resolved.startsWith('node:') ? resolved : `node:${resolved}`)
+        }
+        return import(pathToFileURL(resolved).href)
       }
 
       const DEFAULT_INSPECT_PROPS = ['overflow-y', 'overflow-x', 'position', 'max-height', 'display', 'flex-direction', 'flex-shrink']
@@ -2616,7 +2686,60 @@ export class PlaywrightExecutor {
       }
 
 
-      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+      const sleep = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+          if (abortController.signal.aborted) {
+            reject(abortController.signal.reason ?? new ExecuteCancelledError())
+            return
+          }
+          const onAbort = () => {
+            clearTimeout(timer)
+            this.sandboxTimers.delete(timer)
+            reject(abortController.signal.reason ?? new ExecuteCancelledError())
+          }
+          const timer = setTimeout(() => {
+            abortController.signal.removeEventListener('abort', onAbort)
+            this.sandboxTimers.delete(timer)
+            resolve()
+          }, ms)
+          this.sandboxTimers.add(timer)
+          abortController.signal.addEventListener('abort', onAbort, { once: true })
+        })
+
+      const callTimerGlobals = {
+        setTimeout: (callback: Function, ms?: number, ...args: unknown[]) => {
+          if (typeof callback !== 'function') {
+            return this.sandboxTimerGlobals.setTimeout(callback, ms, ...args)
+          }
+          let timer: ReturnType<typeof setTimeout>
+          const wrapped = (...cbArgs: unknown[]) => {
+            callTimeouts.delete(timer)
+            return callback(...cbArgs)
+          }
+          timer = this.sandboxTimerGlobals.setTimeout(wrapped, ms, ...args)
+          callTimeouts.add(timer)
+          return timer
+        },
+        setInterval: (callback: Function, ms?: number, ...args: unknown[]) => {
+          const timer = this.sandboxTimerGlobals.setInterval(callback, ms, ...args)
+          callIntervals.add(timer)
+          return timer
+        },
+        clearTimeout: (timer: ReturnType<typeof setTimeout> | undefined) => {
+          if (timer) {
+            callTimeouts.delete(timer)
+            callIntervals.delete(timer)
+          }
+          this.sandboxTimerGlobals.clearTimeout(timer)
+        },
+        clearInterval: (timer: ReturnType<typeof setTimeout> | undefined) => {
+          if (timer) {
+            callIntervals.delete(timer)
+            callTimeouts.delete(timer)
+          }
+          this.sandboxTimerGlobals.clearInterval(timer)
+        },
+      }
 
       let vmContextObj: any = {
         context,
@@ -2725,24 +2848,11 @@ export class PlaywrightExecutor {
           return { context: newContext }
         },
         require: this.sandboxedRequire,
-        // Restricted alternative to native import() for allowlisted built-ins.
-        importModule: (specifier: string) => {
-          if (!ALLOWED_MODULES.has(specifier)) {
-            throw Object.assign(
-              new Error(
-                `Module "${specifier}" is not allowed in the sandbox. ` +
-                  `Only safe Node.js built-ins are permitted: ${[...ALLOWED_MODULES].filter((m) => !m.startsWith('node:')).join(', ')}`,
-              ),
-              { name: 'ModuleNotAllowedError' },
-            )
-          }
-          if (specifier === 'fs' || specifier === 'node:fs') {
-            return Promise.resolve(this.scopedFs)
-          }
-          return import(specifier)
-        },
+        // Restricted alternative to native import() for allowlisted built-ins and scoped files.
+        importModule: (specifier: string) => sandboxedDynamicImport(specifier),
+        __pwImport: sandboxedDynamicImport,
         ...usefulGlobals,
-        ...this.sandboxTimerGlobals,
+        ...callTimerGlobals,
         // Expose process with safety overrides:
         // - cwd() returns the session's cwd instead of the relay server's cwd
         // - exit() is blocked to prevent killing the relay server
@@ -2781,16 +2891,16 @@ export class PlaywrightExecutor {
         `Object.setPrototypeOf(globalThis, Object.create(Object.getPrototypeOf(globalThis), { page: { get() { throw new Error(${JSON.stringify(PAGE_GLOBAL_REMOVED_ERROR)}) } } }))`,
         vmContext,
       )
-      const sandboxEntryPath = path.join(this.sessionCwd || process.cwd(), SANDBOX_FILENAME)
       const autoReturnExpr = getAutoReturnExpression(code)
-      const wrappedCode = autoReturnExpr !== null
+      const rawWrappedCode = autoReturnExpr !== null
         ? `(async () => { return await (${autoReturnExpr}) })()`
         : `(async () => { ${code} })()`
+      const wrappedCode = rewriteDynamicImports(rawWrappedCode, '__pwImport')
       const hasExplicitReturn = autoReturnExpr !== null || /\breturn\b/.test(code)
-      // Native imports use normal Node permissions and resolve from the session cwd.
+      // Dynamic import() is rewritten via AST to __pwImport; omit importModuleDynamically
+      // so eval('import(...)') and new Function('return import(...)')() are blocked by V8.
       const script = new vm.Script(wrappedCode, {
         filename: sandboxEntryPath,
-        importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
       })
 
       // Track execution timestamps relative to recording start (seconds).
@@ -2923,6 +3033,9 @@ export class PlaywrightExecutor {
         error instanceof ExecuteCancelledError ||
         error?.name === 'TimeoutError' ||
         error?.name === 'AbortError'
+      if (isTimeoutError || signal?.aborted) {
+        shouldClearCallTimeouts = true
+      }
 
       if (diagnostics) {
         const outcome = signal?.aborted || error instanceof ExecuteCancelledError
@@ -3115,6 +3228,18 @@ export class PlaywrightExecutor {
         executionOutcome,
       }
     } finally {
+      for (const timer of callIntervals) {
+        clearInterval(timer)
+        this.sandboxTimers.delete(timer)
+      }
+      callIntervals.clear()
+      if (shouldClearCallTimeouts) {
+        for (const timer of callTimeouts) {
+          clearTimeout(timer)
+          this.sandboxTimers.delete(timer)
+        }
+        callTimeouts.clear()
+      }
       this.navigatedPages = null
       this.navigationStartHosts = null
       this.actionStates = null

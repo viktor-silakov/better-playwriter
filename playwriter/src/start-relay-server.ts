@@ -1,4 +1,5 @@
 import { daemonDiagnostics } from './local-diagnostics.js'
+import { resolveDaemonRelayToken } from './local-token.js'
 import { readEnv } from './runtime-config.js'
 import { defaultSessionCounterPath, startPlayWriterCDPRelayServer, type RelayServer } from './cdp-relay.js'
 import { createFileLogger } from './create-logger.js'
@@ -16,6 +17,10 @@ export async function startServer({
   host = '127.0.0.1',
   token,
 }: { port?: number; host?: string; token?: string } = {}) {
+  const resolvedToken = resolveDaemonRelayToken({ port, host, explicitToken: token })
+  if (resolvedToken) {
+    process.env.BETTER_PLAYWRITER_TOKEN = resolvedToken
+  }
   const diagnostics = daemonDiagnostics(port)
   installProcessGuard({ logger, onFault: () => diagnostics?.record('relay.fault', 'failed') })
   let server: RelayServer | undefined
@@ -28,7 +33,7 @@ export async function startServer({
     server = await startPlayWriterCDPRelayServer({
       port,
       host,
-      token,
+      token: resolvedToken,
       logger,
       diagnostics: diagnostics?.record,
       sessionCounterFile: defaultSessionCounterPath(port),

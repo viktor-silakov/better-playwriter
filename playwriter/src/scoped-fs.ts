@@ -99,6 +99,14 @@ export class ScopedFS {
     return resolved
   }
 
+  /**
+   * Validate that a path stays within allowed directories and return its resolved path.
+   * Throws EPERM if the resolved path or its symlink target escapes the sandbox.
+   */
+  assertPathAllowed(filePath: string): string {
+    return this.resolvePath(filePath)
+  }
+
   // Sync methods
 
   readFileSync = (filePath: fs.PathOrFileDescriptor, options?: any): any => {

@@ -713,10 +713,19 @@ export class ConnectionManager {
       // steal the slot back and disconnect the live browser instance.
       if (store.getState().connectionState === 'extension-replaced') {
         try {
-          const response = await fetch(`http://${RELAY_HOST}:${RELAY_PORT}/extension/status`, {
+          let response = await fetch(`http://${RELAY_HOST}:${RELAY_PORT}/extension/slot`, {
             method: 'GET',
             signal: AbortSignal.timeout(2000),
           })
+          if (response.status === 404) {
+            response = await fetch(`http://${RELAY_HOST}:${RELAY_PORT}/extension/status`, {
+              method: 'GET',
+              signal: AbortSignal.timeout(2000),
+            })
+          }
+          if (!response.ok) {
+            throw new Error(`Status HTTP ${response.status}`)
+          }
           const data = (await response.json()) as { connected: boolean; activeTargets: number }
           const slotAvailable = !data.connected
           if (slotAvailable) {

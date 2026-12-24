@@ -276,6 +276,25 @@ export function createRelayVirtualization({
       })
   }
 
+  function forgetTargetSessions({
+    extensionId,
+    sessionIds,
+  }: {
+    extensionId: string
+    sessionIds: Iterable<string>
+  }): void {
+    for (const sid of sessionIds) {
+      const key = `${extensionId}\0${sid}`
+      screencasts.delete(key)
+      focusedTabs.delete(key)
+      persistentFocus.delete(key)
+      nativeRecordings.delete(key)
+      focusUpdates.delete(key)
+      screenshotQueues.delete(key)
+      runtimes.delete(key)
+    }
+  }
+
   async function enableRuntime({
     extensionId,
     sessionId,
@@ -358,6 +377,7 @@ export function createRelayVirtualization({
     releaseClientRuntimes,
     trackRuntimeEvent,
     forgetExtensionRuntimes,
+    forgetTargetSessions,
     enableRuntime,
   }
 }

@@ -637,6 +637,10 @@ export function onDebuggerDetach(
   }
 
   if (reason === chrome.debugger.DetachReason.TARGET_CLOSED && tab?.state === 'connected') {
+    if (tabReattaches.has(tabId)) {
+      logger.debug('Reattach already in progress for tab:', tabId)
+      return
+    }
     const reattach = reattachTab({ tabId, tab })
       .then((reattached) => {
         if (!reattached) {
@@ -711,7 +715,7 @@ export async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo 
     return true
   } catch (error) {
     logger.warn('Failed to reattach debugger to tab:', tabId, error)
-    chrome.debugger.detach({ tabId }).catch(() => {})
+    await detachDebuggerForReconnect(tabId)
     return false
   }
 }
@@ -826,6 +830,8 @@ async function attachTabDebugger(
 
   try {
     logger.debug('Attaching debugger to tab:', tabId)
+    await pendingDebuggerDetaches.get(tabId)
+    signal.throwIfAborted()
 
     // chrome.debugger.attach fails if the tab contains chrome-extension:// iframes from other
     // extensions, and an iframe still loading during attach fails the next commands when it
@@ -840,8 +846,19 @@ async function attachTabDebugger(
         await chrome.debugger.attach(debuggee, '1.3')
         break
       } catch (attachError: any) {
-        const msg = attachError.message ?? ''
+        const msg = attachError?.message ?? ''
         const isRestrictedIframeError = msg.includes('chrome-extension://') || msg.includes('different extension')
+        const isPendingDetachError =
+          msg.includes('Another debugger is already attached') && pendingDebuggerDetaches.has(tabId)
+        if (isPendingDetachError && attempt < maxAttachAttempts) {
+          logger.debug(
+            `Debugger attach blocked by pending detach (attempt ${attempt}/${maxAttachAttempts}), waiting:`,
+            tabId,
+          )
+          await pendingDebuggerDetaches.get(tabId)
+          signal.throwIfAborted()
+          continue
+        }
         if (!isRestrictedIframeError || attempt === maxAttachAttempts) {
           throw attachError
         }
@@ -955,7 +972,7 @@ async function attachTabDebugger(
     // Clean up debugger if we attached but failed later
     if (debuggerAttached) {
       logger.debug('Cleaning up debugger after partial attach failure:', tabId)
-      await chrome.debugger.detach(debuggee).catch(() => {})
+      await detachDebuggerForReconnect(tabId)
     }
     signal.throwIfAborted()
     throw error
@@ -1018,9 +1035,7 @@ export function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
   emitChildDetachesForTab(tabId)
 
   if (shouldDetachDebugger) {
-    chrome.debugger.detach({ tabId }).catch((err) => {
-      logger.debug('Error detaching debugger from tab:', tabId, err.message)
-    })
+    void detachDebuggerForReconnect(tabId)
   }
 }
 

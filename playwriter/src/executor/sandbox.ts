@@ -2,6 +2,7 @@ import type { Page } from '@xmorse/playwright-core'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import v8 from 'node:v8'
 import * as acorn from 'acorn'
 
 /**
@@ -247,4 +248,102 @@ export const ALLOWED_MODULES = new Set([
   'node:os',
   'fs',
   'node:fs',
+  'fs/promises',
+  'node:fs/promises',
+  'v8',
+  'node:v8',
 ])
+
+/**
+ * Expose read-only V8 diagnostics without file-writing or process-flag-mutating methods.
+ */
+export function createSafeV8Module() {
+  return Object.freeze({
+    queryObjects: v8.queryObjects.bind(v8),
+    getHeapStatistics: v8.getHeapStatistics.bind(v8),
+    getHeapSpaceStatistics: v8.getHeapSpaceStatistics.bind(v8),
+    getHeapCodeStatistics: v8.getHeapCodeStatistics.bind(v8),
+    cachedDataVersionTag: v8.cachedDataVersionTag.bind(v8),
+    serialize: v8.serialize.bind(v8),
+    deserialize: v8.deserialize.bind(v8),
+  })
+}
+
+interface ImportExpressionNode {
+  type: 'ImportExpression'
+  start: number
+  end: number
+}
+
+function collectImportExpressions(node: unknown, out: ImportExpressionNode[], visited: Set<object>): void {
+  if (!node || typeof node !== 'object') {
+    return
+  }
+  if (visited.has(node)) {
+    return
+  }
+  visited.add(node)
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectImportExpressions(item, out, visited)
+    }
+    return
+  }
+
+  const record = node as Record<string, unknown>
+  if (typeof record.type !== 'string') {
+    return
+  }
+  if (
+    record.type === 'ImportExpression' &&
+    typeof record.start === 'number' &&
+    typeof record.end === 'number'
+  ) {
+    out.push(record as unknown as ImportExpressionNode)
+  }
+
+  for (const key of Object.keys(record)) {
+    const child = record[key]
+    if (Array.isArray(child) || (child && typeof child === 'object' && typeof (child as { type?: unknown }).type === 'string')) {
+      collectImportExpressions(child, out, visited)
+    }
+  }
+}
+
+/**
+ * Rewrite static AST `import(...)` expressions to call a sandboxed helper while
+ * keeping parentheses, arguments, and line offsets unchanged.
+ */
+export function rewriteDynamicImports(code: string, helperName = '__pwImport'): string {
+  let ast: acorn.Program
+  try {
+    ast = acorn.parse(code, {
+      ecmaVersion: 'latest',
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+      sourceType: 'script',
+    })
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return code
+    }
+    throw error
+  }
+
+  const imports: ImportExpressionNode[] = []
+  collectImportExpressions(ast, imports, new Set())
+  if (imports.length === 0) {
+    return code
+  }
+
+  // Replace right-to-left so nested import(await import(...)) offsets stay valid.
+  imports.sort((a, b) => b.start - a.start)
+  let rewritten = code
+  for (const node of imports) {
+    if (rewritten.slice(node.start, node.start + 6) === 'import') {
+      rewritten = rewritten.slice(0, node.start) + helperName + rewritten.slice(node.start + 6)
+    }
+  }
+  return rewritten
+}

@@ -110,6 +110,7 @@ export type RelayExtensionSocketDeps = {
   logCdpMessage: LogCdpMessageFn
   trackRuntimeEvent: (options: { extensionId: string; event: CDPEventBase }) => void
   forgetExtensionRuntimes: (extensionId: string) => void
+  forgetTargetSessions: (options: { extensionId: string; sessionIds: Iterable<string> }) => void
   extensionDownloadBehavior: Map<string, Protocol.Browser.SetDownloadBehaviorRequest>
   applyDownloadBehaviorToTargets: (options: {
     extensionId: string
@@ -117,7 +118,6 @@ export type RelayExtensionSocketDeps = {
     targetSessionIds?: string[]
   }) => Promise<void>
   screencasts: Map<string, { extensionId: string; sessionId: string; clients: Map<string, Protocol.Page.StartScreencastRequest> }>
-  focusedTabs: Map<string, unknown>
   nativeRecordings: Map<string, { extensionId: string; sessionId: string; clientId: string; stream: string }>
   getExecutorManager: () => Promise<ExecutorManager>
   notifyTabAssignments: (extensionKey: string) => void
@@ -146,10 +146,10 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
     logCdpMessage,
     trackRuntimeEvent,
     forgetExtensionRuntimes,
+    forgetTargetSessions,
     extensionDownloadBehavior,
     applyDownloadBehaviorToTargets,
     screencasts,
-    focusedTabs,
     nativeRecordings,
     getExecutorManager,
     notifyTabAssignments,
@@ -758,10 +758,15 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
             }
           } else if (method === 'Target.detachedFromTarget') {
             const detachParams = params!
-            screencasts.delete(`${connectionId}\0${detachParams.sessionId}`)
-            focusedTabs.delete(`${connectionId}\0${detachParams.sessionId}`)
-            nativeRecordings.delete(`${connectionId}\0${detachParams.sessionId}`)
-            humanInput.forget({ extensionId: connectionId, sessionId: detachParams.sessionId })
+            const foundSessionIds = relayState.findDetachedTargetSessionIds(store.getState(), {
+              extensionId: connectionId,
+              sessionId: detachParams.sessionId,
+            })
+            const removedSessionIds = foundSessionIds.length > 0 ? foundSessionIds : [detachParams.sessionId]
+            forgetTargetSessions({ extensionId: connectionId, sessionIds: removedSessionIds })
+            for (const sid of removedSessionIds) {
+              humanInput.forget({ extensionId: connectionId, sessionId: sid })
+            }
             sendToPlaywright({
               message: {
                 sessionId,
@@ -777,6 +782,14 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
           } else if (method === 'Target.targetCrashed') {
             const crashParams = params!
             logger?.log(pc.red('[Server] Target crashed, removing:'), crashParams.targetId)
+            const crashedSessionIds = relayState.findCrashedTargetSessionIds(store.getState(), {
+              extensionId: connectionId,
+              targetId: crashParams.targetId,
+            })
+            forgetTargetSessions({ extensionId: connectionId, sessionIds: crashedSessionIds })
+            for (const sid of crashedSessionIds) {
+              humanInput.forget({ extensionId: connectionId, sessionId: sid })
+            }
 
             sendToPlaywright({
               message: {

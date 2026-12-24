@@ -489,7 +489,58 @@ export function addTarget(
   return { ...state, extensions: newExtensions }
 }
 
-/** Remove a target by sessionId. No-op if extension or target doesn't exist. */
+function collectRemovedSessionIds(
+  connectedTargets: Map<string, ConnectedTarget>,
+  seedSessionIds: Iterable<string>,
+): Set<string> {
+  const removed = new Set(seedSessionIds)
+  let added = true
+  while (added) {
+    added = false
+    for (const [sid, target] of connectedTargets) {
+      if (!removed.has(sid) && target.parentSessionId && removed.has(target.parentSessionId)) {
+        removed.add(sid)
+        added = true
+      }
+    }
+  }
+  return removed
+}
+
+/** Find the sessionIds removed when a target detaches (the target and its transitive child targets). */
+export function findDetachedTargetSessionIds(
+  state: RelayState,
+  { extensionId, sessionId }: { extensionId: string; sessionId: string },
+): string[] {
+  const ext = state.extensions.get(extensionId)
+  if (!ext || !ext.connectedTargets.has(sessionId)) {
+    return []
+  }
+  return Array.from(collectRemovedSessionIds(ext.connectedTargets, [sessionId]))
+}
+
+/** Find all sessionIds removed when a target crashes (all matching targetId entries and their transitive children). */
+export function findCrashedTargetSessionIds(
+  state: RelayState,
+  { extensionId, targetId }: { extensionId: string; targetId: string },
+): string[] {
+  const ext = state.extensions.get(extensionId)
+  if (!ext) {
+    return []
+  }
+  const seeds: string[] = []
+  for (const [sid, target] of ext.connectedTargets) {
+    if (target.targetId === targetId) {
+      seeds.push(sid)
+    }
+  }
+  if (seeds.length === 0) {
+    return []
+  }
+  return Array.from(collectRemovedSessionIds(ext.connectedTargets, seeds))
+}
+
+/** Remove a target by sessionId (along with transitive child targets). No-op if extension or target doesn't exist. */
 export function removeTarget(
   state: RelayState,
   { extensionId, sessionId }: { extensionId: string; sessionId: string },
@@ -499,15 +550,18 @@ export function removeTarget(
     return state
   }
 
+  const removedSessionIds = collectRemovedSessionIds(ext.connectedTargets, [sessionId])
   const newTargets = new Map(ext.connectedTargets)
-  newTargets.delete(sessionId)
+  for (const sid of removedSessionIds) {
+    newTargets.delete(sid)
+  }
 
   const newExtensions = new Map(state.extensions)
   newExtensions.set(extensionId, { ...ext, connectedTargets: newTargets })
   return { ...state, extensions: newExtensions }
 }
 
-/** Remove a crashed target by targetId (not sessionId). */
+/** Remove a crashed target by targetId (along with transitive child targets). */
 export function removeTargetByCrash(
   state: RelayState,
   { extensionId, targetId }: { extensionId: string; targetId: string },
@@ -517,18 +571,14 @@ export function removeTargetByCrash(
     return state
   }
 
-  let found = false
-  const newTargets = new Map(ext.connectedTargets)
-  for (const [sid, target] of newTargets) {
-    if (target.targetId === targetId) {
-      newTargets.delete(sid)
-      found = true
-      break
-    }
+  const removedSessionIds = findCrashedTargetSessionIds(state, { extensionId, targetId })
+  if (removedSessionIds.length === 0) {
+    return state
   }
 
-  if (!found) {
-    return state
+  const newTargets = new Map(ext.connectedTargets)
+  for (const sid of removedSessionIds) {
+    newTargets.delete(sid)
   }
 
   const newExtensions = new Map(state.extensions)

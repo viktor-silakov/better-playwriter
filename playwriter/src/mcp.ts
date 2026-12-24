@@ -1,4 +1,5 @@
 import { readEnv } from './runtime-config.js'
+import { resolveClientRelayToken } from './local-token.js'
 /**
  * MCP server. A thin client of the relay /cli/* API, like the CLI: code runs in
  * relay sessions, so MCP sessions get session-owned tabs, focus only while an
@@ -80,7 +81,7 @@ function getLogServerUrl(): string {
 async function sendLogToRelayServer(level: string, ...args: any[]) {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    const token = readEnv('TOKEN')
+    const token = resolveClientRelayToken({ host: readEnv('HOST'), port: RELAY_PORT })
     if (token) {
       headers['Authorization'] = `Bearer ${token}`
     }

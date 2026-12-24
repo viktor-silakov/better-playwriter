@@ -3,6 +3,7 @@
 import { COMMAND_NAME } from './brand.js'
 import { skillReferenceNames, skillSection } from './skill-references.js'
 import { readEnv, dataPath } from './runtime-config.js'
+import { resolveClientRelayToken, resolveDaemonRelayToken } from './local-token.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import util from 'node:util'
@@ -266,7 +267,10 @@ async function executeCode(options: {
   }
 
   // Warn once if extension is outdated
-  const extensionStatus = await getExtensionStatus({ host: host || readEnv('HOST'), token: token || readEnv('TOKEN') })
+  const extensionStatus = await getExtensionStatus({
+    host: host || readEnv('HOST'),
+    token: resolveClientRelayToken({ token, host: host || readEnv('HOST'), port: RELAY_PORT }),
+  })
   const outdatedWarning = getExtensionOutdatedWarning(extensionStatus?.playwriterVersion)
   if (outdatedWarning) {
     console.error(outdatedWarning)
@@ -808,7 +812,7 @@ cli
       await ensureRelayServer({ logger: console })
     }
     const serverUrl = await getServerUrl(options.host)
-    const headers = buildAuthHeaders({ token: options.token, json: true })
+    const headers = buildAuthHeaders({ token: options.token, host: options.host, json: true })
 
     try {
       const sessionId: string = await (async () => {
@@ -817,7 +821,7 @@ cli
           return explicit
         }
         const listResponse = await fetch(`${serverUrl}/cli/sessions`, {
-          headers: buildAuthHeaders({ token: options.token }),
+          headers: buildAuthHeaders({ token: options.token, host: options.host }),
           signal: AbortSignal.timeout(5000),
         })
         const { sessions } = (await listResponse.json()) as { sessions: Array<{ id: string }> }
@@ -876,7 +880,7 @@ cli
     try {
       const response = await fetch(`${serverUrl}/recorder/stop`, {
         method: 'POST',
-        headers: buildAuthHeaders({ token: options.token, json: true }),
+        headers: buildAuthHeaders({ token: options.token, host: options.host, json: true }),
         body: JSON.stringify(recordingId ? { recordingId } : {}),
       })
       const result = (await response.json()) as {
@@ -930,7 +934,7 @@ cli
         try {
           const serverUrl = await getServerUrl(options.host)
           const response = await fetch(`${serverUrl}/recorder/status`, {
-            headers: buildAuthHeaders({ token: options.token }),
+            headers: buildAuthHeaders({ token: options.token, host: options.host }),
             signal: AbortSignal.timeout(2000),
           })
           const { recordings } = (await response.json()) as { recordings: Array<{ recordingId: string }> }
@@ -965,7 +969,7 @@ cli
       }
       const serverUrl = await getServerUrl(options.host)
       const response = await fetch(`${serverUrl}/recorder/events/${recordingId ?? 'latest'}`, {
-        headers: buildAuthHeaders({ token: options.token }),
+        headers: buildAuthHeaders({ token: options.token, host: options.host }),
         signal: AbortSignal.timeout(10000),
       })
       if (!response.ok) {
@@ -1069,7 +1073,7 @@ cli
     const serverUrl = await getServerUrl(options.host)
     try {
       const response = await fetch(`${serverUrl}/recorder/status`, {
-        headers: buildAuthHeaders({ token: options.token }),
+        headers: buildAuthHeaders({ token: options.token, host: options.host }),
         signal: AbortSignal.timeout(5000),
       })
       const { recordings } = (await response.json()) as {
@@ -1109,7 +1113,7 @@ cli
   .option('--token <token>', 'Authentication token, required unless --host is a loopback address like 127.0.0.1 (or use BETTER_PLAYWRITER_TOKEN env var)')
   .option('--replace', 'Kill existing server if running')
   .action(async (options) => {
-    const token = options.token || readEnv('TOKEN')
+    const token = resolveDaemonRelayToken({ port: RELAY_PORT, host: options.host, explicitToken: options.token })
     // Any non-loopback bind is reachable from the network, and non-browser clients
     // can send `Host: localhost`, so only the token protects it.
     const isLoopbackHost = options.host === 'localhost' || options.host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(options.host)

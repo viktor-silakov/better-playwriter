@@ -283,6 +283,11 @@ export function registerDiscoveryAndStatusRoutes(
     return c.json({ version: VERSION, pid: process.pid, instanceId: relayInstanceId, activeExecutes: getActiveExecutes() })
   })
 
+  // Public boolean-only probe so a secondary extension can wait for the local slot without auth.
+  app.get('/extension/slot', (c) => {
+    return c.json({ connected: relayState.getLocalExtensions(store.getState()).length > 0 })
+  })
+
   app.use('/extension/status', requireTokenWhenConfigured)
   app.use('/extensions/status', requireTokenWhenConfigured)
   app.use('/json', requireTokenWhenConfigured)
