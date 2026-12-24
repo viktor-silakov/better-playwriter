@@ -484,6 +484,11 @@ export class ActionRecorder {
   private onRequestFailedHandler: ((request: Request) => void) | null = null
   private framesDir: string | undefined
   private frameCount = 0
+  private usedFrameNames = new Set<string>()
+  private pendingFrameWrites = new Set<Promise<void>>()
+  private persistChain: Promise<void> = Promise.resolve()
+  private persistDirty = false
+  private persistRunning = false
   private screencasts = new Map<Page, { session: ICDPSession; onFrame: (event: { data: string; sessionId: number; metadata?: { timestamp?: number } }) => void }>()
   private toastTaps = new Map<
     Page,
@@ -604,34 +609,50 @@ export class ActionRecorder {
   }
 
   private persist() {
+    this.persistDirty = true
     if (this.persistTimer) {
       return
     }
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null
-      this.flushPersist()
+      void this.flushPersist()
     }, PERSIST_DEBOUNCE_MS)
     this.persistTimer.unref?.()
   }
 
-  private flushPersist() {
+  private flushPersist(): Promise<void> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer)
       this.persistTimer = null
     }
-    const tmpPath = `${this.filePath}.${process.pid}.tmp`
-    try {
-      fs.writeFileSync(tmpPath, JSON.stringify(this.events) + '\n', { mode: 0o600 })
-      if (process.platform === 'win32' && fs.existsSync(this.filePath)) {
-        fs.unlinkSync(this.filePath)
-      }
-      fs.renameSync(tmpPath, this.filePath)
-    } catch (error) {
-      this.logger.error('[record] failed to write event:', error)
-      try {
-        fs.unlinkSync(tmpPath)
-      } catch {}
+    this.persistDirty = true
+    if (this.persistRunning) {
+      return this.persistChain
     }
+    this.persistRunning = true
+    const writePass = async () => {
+      try {
+        while (this.persistDirty) {
+          this.persistDirty = false
+          const payload = JSON.stringify(this.events) + '\n'
+          const tmpPath = `${this.filePath}.${process.pid}.tmp`
+          try {
+            await fs.promises.writeFile(tmpPath, payload, { mode: 0o600 })
+            if (process.platform === 'win32') {
+              await fs.promises.unlink(this.filePath).catch(() => {})
+            }
+            await fs.promises.rename(tmpPath, this.filePath)
+          } catch (error) {
+            this.logger.error('[record] failed to write event:', error)
+            await fs.promises.unlink(tmpPath).catch(() => {})
+          }
+        }
+      } finally {
+        this.persistRunning = false
+      }
+    }
+    this.persistChain = this.persistChain.then(writePass, writePass)
+    return this.persistChain
   }
 
   /** Id of the action that happened at most AFTER_ACTION_WINDOW_MS before `at` (epoch ms) */
@@ -742,17 +763,16 @@ export class ActionRecorder {
       return { eventCount: this.eventCount, filePath: this.filePath }
     }
     const reason = options?.reason ?? 'user'
-    if (this.state === 'starting') {
-      this.abortStart?.(new RecordingError('Recording was stopped before it finished starting', 409))
-    }
+    const wasStarting = this.state === 'starting'
     this.clearMaxDurationTimer()
     // 1. Stop accepting new input: sink handlers and listeners check state
     this.state = 'stopping'
     this.detachListeners()
-    this.flushPersist()
+    void this.flushPersist()
     // 2. Let in-flight captures finish. New captures can't be enqueued anymore.
     await this.captureChain.catch(() => {})
     await Promise.all([this.stopAllScreencasts(), this.stopAllToastTaps()])
+    await Promise.all([...this.pendingFrameWrites])
     // 3. Finalize
     this.writeEvent({
       type: 'recording-stopped',
@@ -763,11 +783,14 @@ export class ActionRecorder {
       bytes: this.bytes,
       maxBytes: reason === 'max-size' ? this.maxBytes : undefined,
     })
-    this.flushPersist()
+    await this.flushPersist()
     await this.disableRecorder()
     this.state = 'stopped'
     this.onDidStop?.()
     this.onDidStop = null
+    if (wasStarting) {
+      this.abortStart?.(new RecordingError('Recording was stopped before it finished starting', 409))
+    }
     return { eventCount: this.eventCount, filePath: this.filePath }
   }
 
@@ -1098,16 +1121,26 @@ export class ActionRecorder {
         if (!this.framesDir || this.state === 'stopped') {
           return
         }
+        const framesDir = this.framesDir
         const at = event.metadata?.timestamp ? event.metadata.timestamp * 1000 : Date.now()
         const ms = this.elapsedMs(at)
-        let name = `${ms}.jpg`
-        if (fs.existsSync(path.join(this.framesDir, name))) {
-          name = `${ms}-${this.frameCount + 1}.jpg`
-        }
-        const jpeg = Buffer.from(event.data, 'base64')
-        fs.writeFileSync(path.join(this.framesDir, name), jpeg)
         this.frameCount += 1
+        let name = `${ms}.jpg`
+        if (this.usedFrameNames.has(name)) {
+          name = `${ms}-${this.frameCount}.jpg`
+        }
+        this.usedFrameNames.add(name)
+        const jpeg = Buffer.from(event.data, 'base64')
         this.addBytes(jpeg.length)
+        const writePromise = fs.promises
+          .writeFile(path.join(framesDir, name), jpeg)
+          .catch((error) => {
+            this.logger.error('[record] failed to write screencast frame:', error)
+          })
+          .finally(() => {
+            this.pendingFrameWrites.delete(writePromise)
+          })
+        this.pendingFrameWrites.add(writePromise)
       }
       session.on('Page.screencastFrame', onFrame)
       this.screencasts.set(page, { session, onFrame })
@@ -1389,7 +1422,7 @@ const TOAST_OBSERVER_SOURCE = `(() => {
   if (window.__playwriterToastObserver) return
   window.__playwriterToastObserver = true
   const bindingName = ${JSON.stringify(TOAST_BINDING)}
-  const selector = '[role="alert"],[role="alertdialog"],[role="status"],[aria-live="polite"],[aria-live="assertive"],[data-sonner-toast]'
+  const selector = '[role="alert"],[role="alertdialog"],[role="status"],[aria-live="polite"],[aria-live="assertive"]'
   // bigger regions are page content marked live, not messages
   const maxRegionChars = 1000
   const lastText = new WeakMap()
@@ -1402,7 +1435,7 @@ const TOAST_OBSERVER_SOURCE = `(() => {
       const text = (region.innerText || '').replace(/\\s+/g, ' ').trim()
       if (!text || text.length > maxRegionChars || lastText.get(region) === text) continue
       lastText.set(region, text)
-      const role = region.getAttribute('role') || (region.hasAttribute('data-sonner-toast') ? 'toast' : 'live')
+      const role = region.getAttribute('role') || 'live'
       if (typeof window[bindingName] === 'function') window[bindingName](JSON.stringify({ role, text }))
     }
     pending.clear()

@@ -16,7 +16,7 @@ export type Logger = {
 /** The log moves to `<path>.1` on start and when it grows past this size. */
 const MAX_LOG_BYTES = 20 * 1024 * 1024
 
-function rotateLogFile(filePath: string) {
+function rotateLogFileSync(filePath: string) {
   try {
     fs.renameSync(filePath, `${filePath}.1`)
     // Older versions wrote logs as 0644
@@ -28,10 +28,21 @@ function rotateLogFile(filePath: string) {
   }
 }
 
+async function rotateLogFileAsync(filePath: string): Promise<void> {
+  try {
+    await fs.promises.rename(filePath, `${filePath}.1`)
+    await fs.promises.chmod(`${filePath}.1`, PRIVATE_FILE_MODE)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
+}
+
 export function createFileLogger({ logFilePath }: { logFilePath?: string } = {}): Logger {
   const resolvedLogFilePath = logFilePath || LOG_FILE_PATH
   // Keep the previous run's log: the CLI restarts a crashed relay, and the crash line must survive.
-  rotateLogFile(resolvedLogFilePath)
+  rotateLogFileSync(resolvedLogFilePath)
   preparePrivateLogFile(resolvedLogFilePath)
   let bytesWritten = 0
 
@@ -43,25 +54,42 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
   let buffer: string[] = []
   let flushTimer: ReturnType<typeof setInterval> | undefined
 
-  /** Take the buffered lines as one chunk, rotating the file first if the chunk would pass the cap. */
-  const takeChunk = (): string | undefined => {
+  const stopTimerIfIdle = () => {
+    if (buffer.length === 0 && flushTimer) {
+      clearInterval(flushTimer)
+      flushTimer = undefined
+    }
+  }
+
+  /** Take the buffered lines as one chunk and report whether rotation is needed before writing. */
+  const takeChunk = (): { chunk: string; shouldRotate: boolean } | undefined => {
     if (buffer.length === 0) {
       return undefined
     }
     const chunk = buffer.join('\n') + '\n'
     buffer = []
     const chunkBytes = Buffer.byteLength(chunk)
-    if (bytesWritten > 0 && bytesWritten + chunkBytes > MAX_LOG_BYTES) {
-      rotateLogFile(resolvedLogFilePath)
-      bytesWritten = 0
-    }
-    bytesWritten += chunkBytes
-    return chunk
+    const shouldRotate = bytesWritten > 0 && bytesWritten + chunkBytes > MAX_LOG_BYTES
+    bytesWritten = shouldRotate ? chunkBytes : bytesWritten + chunkBytes
+    return { chunk, shouldRotate }
   }
 
-  // Sync append: an async write in flight would be lost on process.exit, and could race with rotation.
   const flushBuffer = async (): Promise<void> => {
-    flushSync()
+    const next = takeChunk()
+    if (!next) {
+      stopTimerIfIdle()
+      return
+    }
+    try {
+      if (next.shouldRotate) {
+        await rotateLogFileAsync(resolvedLogFilePath)
+      }
+      await fs.promises.appendFile(resolvedLogFilePath, next.chunk, { mode: PRIVATE_FILE_MODE })
+    } catch {
+      // Never poison the logger queue on transient disk errors (e.g. ENOSPC).
+    } finally {
+      stopTimerIfIdle()
+    }
   }
 
   const log = (...args: unknown[]): Promise<void> => {
@@ -75,7 +103,7 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
     buffer.push(`${new Date().toISOString()} ${stripAnsi(message)}`)
     if (!flushTimer) {
       flushTimer = setInterval(() => {
-        queue = queue.then(flushBuffer)
+        queue = queue.then(flushBuffer, flushBuffer)
       }, FLUSH_INTERVAL_MS)
       flushTimer.unref()
     }
@@ -87,14 +115,17 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
       clearInterval(flushTimer)
       flushTimer = undefined
     }
-    queue = queue.then(flushBuffer)
+    queue = queue.then(flushBuffer, flushBuffer)
     await queue
   }
 
   const flushSync = (): void => {
-    const chunk = takeChunk()
-    if (chunk) {
-      fs.appendFileSync(resolvedLogFilePath, chunk, { mode: PRIVATE_FILE_MODE })
+    const next = takeChunk()
+    if (next) {
+      if (next.shouldRotate) {
+        rotateLogFileSync(resolvedLogFilePath)
+      }
+      fs.appendFileSync(resolvedLogFilePath, next.chunk, { mode: PRIVATE_FILE_MODE })
     }
   }
 

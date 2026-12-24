@@ -6,6 +6,7 @@ import { observeToolMethods } from './local-diagnostics.js'
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Locator, Page } from '@xmorse/playwright-core'
+import { evaluateIsolated } from './playwright-import.js'
 import { SANDBOX_FILENAME } from './process-guard.js'
 
 /** The abort signal of the script that runs now: a stopped call is aborted with it combined. */
@@ -163,30 +164,27 @@ export function installPageActionNotice(page: Page): void {
       const result = await waitForURL.call(this, url, options?.waitUntil ? options : { ...options, waitUntil: 'domcontentloaded' })
       // A single-page app changes its address before it draws the new view: a read right after the wait got the
       // old view's rows. Wait until the page stops changing for a moment, 1.5 s at most.
-      await scriptActions
-        .exit(() =>
-          this.evaluate(
-            () =>
-              new Promise<void>((resolve) => {
-                const doc = (globalThis as any).document
-                let quiet: ReturnType<typeof setTimeout>
-                const done = () => {
-                  observer.disconnect()
-                  clearTimeout(quiet)
-                  clearTimeout(limit)
-                  resolve()
-                }
-                const observer = new (globalThis as any).MutationObserver(() => {
-                  clearTimeout(quiet)
-                  quiet = setTimeout(done, 300)
-                })
-                observer.observe(doc, { subtree: true, childList: true, characterData: true })
-                quiet = setTimeout(done, 300)
-                const limit = setTimeout(done, 1500)
-              }),
-          ),
-        )
-        .catch(() => {})
+      await evaluateIsolated({
+        target: this,
+        fn: () =>
+          new Promise<void>((resolve) => {
+            const doc = (globalThis as any).document
+            let quiet: ReturnType<typeof setTimeout>
+            const done = () => {
+              observer.disconnect()
+              clearTimeout(quiet)
+              clearTimeout(limit)
+              resolve()
+            }
+            const observer = new (globalThis as any).MutationObserver(() => {
+              clearTimeout(quiet)
+              quiet = setTimeout(done, 300)
+            })
+            observer.observe(doc, { subtree: true, childList: true, characterData: true })
+            quiet = setTimeout(done, 300)
+            const limit = setTimeout(done, 1500)
+          }),
+      }).catch(() => {})
       return result
     }
   }
@@ -216,33 +214,32 @@ export function installPageActionNotice(page: Page): void {
         // fields hold: a code input moves focus to its next box after each key, and drops keys typed too fast.
         const read = () =>
           owner
-            ? scriptActions
-                .exit(() =>
-                  owner.evaluate(() => {
-                    let doc = (globalThis as any).document
-                    let el = doc.activeElement
-                    // Focus inside a same-origin frame (a rich text editor): read the frame's focused element.
-                    while (el && /^I?FRAME$/.test(el.tagName)) {
-                      let inner = null
-                      try {
-                        inner = el.contentDocument
-                      } catch {}
-                      if (!inner) break
-                      doc = inner
-                      el = doc.activeElement
-                    }
-                    if (el && (el.isContentEditable || doc.designMode === 'on') && !('value' in el)) {
-                      return { at: -2, total: 0, max: 0, field: `EDITABLE|${el.getAttribute('aria-label') || el.id || ''}|${String(el.innerText ?? '').replace(/\n$/, '')}` }
-                    }
-                    const fields = [...doc.querySelectorAll('input, textarea')]
-                    const at = fields.indexOf(el)
-                    const total = fields.reduce((sum: number, field: any) => sum + String(field.value ?? '').length, 0)
-                    const max = at >= 0 && el.maxLength > 0 ? el.maxLength : 0
-                    if (at < 0 || el.readOnly) return { at, total, max, field: '' }
-                    return { at, total, max, field: `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` }
-                  }),
-                )
-                .catch(() => null)
+            ? evaluateIsolated({
+                target: owner,
+                fn: () => {
+                  let doc = (globalThis as any).document
+                  let el = doc.activeElement
+                  // Focus inside a same-origin frame (a rich text editor): read the frame's focused element.
+                  while (el && /^I?FRAME$/.test(el.tagName)) {
+                    let inner = null
+                    try {
+                      inner = el.contentDocument
+                    } catch {}
+                    if (!inner) break
+                    doc = inner
+                    el = doc.activeElement
+                  }
+                  if (el && (el.isContentEditable || doc.designMode === 'on') && !('value' in el)) {
+                    return { at: -2, total: 0, max: 0, field: `EDITABLE|${el.getAttribute('aria-label') || el.id || ''}|${String(el.innerText ?? '').replace(/\n$/, '')}` }
+                  }
+                  const fields = [...doc.querySelectorAll('input, textarea')]
+                  const at = fields.indexOf(el)
+                  const total = fields.reduce((sum: number, field: any) => sum + String(field.value ?? '').length, 0)
+                  const max = at >= 0 && el.maxLength > 0 ? el.maxLength : 0
+                  if (at < 0 || el.readOnly) return { at, total, max, field: '' }
+                  return { at, total, max, field: `${el.tagName}|${el.name || el.id || el.placeholder || ''}|${el.value}` }
+                },
+              }).catch(() => null)
             : Promise.resolve(null)
         const before = text ? await read() : null
         const result = await original.call(this, text, ...rest)
@@ -472,14 +469,17 @@ async function look(locator: Locator, role: string | undefined, wantNames: boole
     const frame = lookupFrame(locator)
     // Element count and text length change with anything the page adds, removes or rewrites. Text length,
     // not the text: building the whole text as one string costs a large page a lot on every look.
-    const { signature, loading } = await frame.evaluate(() => {
-      const doc = (globalThis as any).document
-      // A visible loading indicator ("Wait for it…" with a spinner) means the page is on its way, even while its
-      // elements and text hold still: a button renamed when the load ends was stopped as missing.
-      const shown = (element: any) => element.checkVisibility?.() !== false && element.getBoundingClientRect().width > 0
-      // Only what the page declares: class names such as "loading" stay on many pages for good.
-      const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].slice(0, 40)
-      return { signature: `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`, loading: busy.some(shown) }
+    const { signature, loading } = await evaluateIsolated({
+      target: frame,
+      fn: () => {
+        const doc = (globalThis as any).document
+        // A visible loading indicator ("Wait for it…" with a spinner) means the page is on its way, even while its
+        // elements and text hold still: a button renamed when the load ends was stopped as missing.
+        const shown = (element: any) => element.checkVisibility?.() !== false && element.getBoundingClientRect().width > 0
+        // Only what the page declares: class names such as "loading" stay on many pages for good.
+        const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].slice(0, 40)
+        return { signature: `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`, loading: busy.some(shown) }
+      },
     })
     if (!role) {
       return { count, signature, names: [], roleCount: 0, loading }
@@ -654,8 +654,9 @@ function overlayCloser(overlay: any, selector: string): string {
 }
 
 async function pageVeil(locator: Locator): Promise<string> {
-  const found = await lookupFrame(locator)
-    .evaluate(() => {
+  const found = await evaluateIsolated({
+    target: lookupFrame(locator),
+    fn: () => {
       const doc = (globalThis as any).document
       const view = doc.defaultView
       let overlay: any = null
@@ -674,8 +675,8 @@ async function pageVeil(locator: Locator): Promise<string> {
       const selectorOf = (node: any) =>
         node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
       return { overlay: selectorOf(overlay), veiled: veiled.slice(0, 3).map(selectorOf) }
-    })
-    .catch(() => null)
+    },
+  }).catch(() => null)
   if (!found) return ''
   const closer = await closerOf(locator, found.overlay)
   return `Most of the page (${found.veiled.join(', ')}) is under aria-hidden="true", set by the overlay ${found.overlay} over it (an ad or popup between pages): role queries see only the overlay's controls. Close it with ${closer || "its close button, or keyboard.press('Escape')"}, or load the page again: await page.goto(page.url().split('#')[0]). `
@@ -726,16 +727,17 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
     const hidden = await count(frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true }))
     if (hidden) {
       // An open modal dialog hides everything outside it from role queries.
-      const modal = await frame
-        .evaluate(() => {
+      const modal = await evaluateIsolated({
+        target: frame,
+        fn: () => {
           const doc = (globalThis as any).document
           const open = [...doc.querySelectorAll('dialog, [aria-modal="true"]')].find((el: any) => (el.tagName === 'DIALOG' ? el.matches(':modal') : el.checkVisibility?.() !== false))
           if (!open) return null
           const labelled = open.getAttribute('aria-labelledby')
           const title = open.getAttribute('aria-label') || (labelled && doc.getElementById(labelled.split(/\s+/)[0])?.textContent) || open.querySelector('h1, h2, h3, h4')?.textContent || ''
           return String(title).trim().replace(/\s+/g, ' ').slice(0, 60)
-        })
-        .catch(() => null)
+        },
+      }).catch(() => null)
       if (modal !== null) {
         return `The page has ${asked.role} "${name}", but an open dialog${modal ? ` "${modal}"` : ''} hides the rest of the page from role queries: close it first (its close button, or keyboard.press('Escape')). `
       }
@@ -864,8 +866,10 @@ const textBeforeAction = new WeakMap<object, { text: string; at: number }>()
 
 function rememberPageText(page: Page): void {
   // Sent before the action's own commands, so it reads the page as it was.
-  scriptActions
-    .exit(() => page.evaluate(() => String((globalThis as any).document.body?.textContent ?? '')))
+  evaluateIsolated({
+    target: page,
+    fn: () => String((globalThis as any).document.body?.textContent ?? ''),
+  })
     .then((text) => textBeforeAction.set(page, { text: String(text).slice(0, 300000), at: Date.now() }))
     .catch(() => {})
 }
@@ -875,7 +879,13 @@ async function checkStaleTextWait(locator: Locator, readText: Locator['textConte
   const before = textBeforeAction.get(page)
   if (!before || Date.now() - before.at > 10000) return
   const [matched, now] = await scriptActions.exit(() =>
-    Promise.all([readText.call(locator.first(), { timeout: 1000 }), page.evaluate(() => String((globalThis as any).document.body?.textContent ?? ''))]),
+    Promise.all([
+      readText.call(locator.first(), { timeout: 1000 }),
+      evaluateIsolated({
+        target: page,
+        fn: () => String((globalThis as any).document.body?.textContent ?? ''),
+      }),
+    ]),
   )
   const text = String(matched ?? '').trim().replace(/\s+/g, ' ')
   if (text.length < 2 || text.length > 200) return
@@ -1169,7 +1179,10 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
           // A read right after a click got the page before it changed (a re-sorted table, a new view): let the
           // page stop changing first, 1 s at most. Its value is kept for the error note if a later step fails.
           const sinceAction = Date.now() - (lastPageAction.get(this.page()) ?? 0)
-          const settle = sinceAction < READ_SETTLE_AFTER_ACTION_MS ? scriptActions.exit(() => this.page().evaluate(waitForQuietDom, READ_SETTLE_MAX_MS)).catch(() => {}) : Promise.resolve()
+          const settle =
+            sinceAction < READ_SETTLE_AFTER_ACTION_MS
+              ? evaluateIsolated({ target: this.page(), fn: waitForQuietDom, arg: READ_SETTLE_MAX_MS }).catch(() => {})
+              : Promise.resolve()
           return settle.then(() => runStopped()).then(async (value) => {
             notifyAction(this.page(), 'readValue', [String(this), method, value]).catch(() => {})
             // innerText and textContent leave out text inside shadow roots: a greeting or a counter drawn in one

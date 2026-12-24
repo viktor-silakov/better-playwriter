@@ -3953,8 +3953,27 @@ chrome.runtime.onInstalled.addListener((details) => {
   }
 })
 
-function serializeTabs(tabs: Map<number, TabInfo>): string {
-  return JSON.stringify(Array.from(tabs.entries()))
+function haveTabsChanged(prev: Map<number, TabInfo>, next: Map<number, TabInfo>): boolean {
+  if (prev === next) return false
+  if (prev.size !== next.size) return true
+  for (const [tabId, nextTab] of next) {
+    const prevTab = prev.get(tabId)
+    if (
+      !prevTab ||
+      prevTab.sessionId !== nextTab.sessionId ||
+      prevTab.targetId !== nextTab.targetId ||
+      prevTab.state !== nextTab.state ||
+      prevTab.errorText !== nextTab.errorText ||
+      prevTab.attachOrder !== nextTab.attachOrder ||
+      prevTab.groupTitle !== nextTab.groupTitle ||
+      prevTab.groupKey !== nextTab.groupKey ||
+      prevTab.groupColor !== nextTab.groupColor ||
+      prevTab.skipGroup !== nextTab.skipGroup
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 store.subscribe((state, prevState) => {
@@ -3969,8 +3988,7 @@ store.subscribe((state, prevState) => {
       return !state.tabs.has(tabId)
     })
     .forEach(endTabSession)
-  const tabsChanged = state.tabs !== prevState.tabs && serializeTabs(state.tabs) !== serializeTabs(prevState.tabs)
-  if (tabsChanged) {
+  if (haveTabsChanged(prevState.tabs, state.tabs)) {
     queueTabGroupSync()
   }
 })

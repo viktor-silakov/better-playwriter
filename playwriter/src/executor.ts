@@ -1281,8 +1281,7 @@ async function capturePageActionState(page: Page): Promise<PageActionState> {
         )
       }
       // A named form counts too: a compose form that closes after Send is the sign the send went through.
-      // Modal libraries that set no role mark their box with a class.
-      const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[role=form],form[aria-label],form[aria-labelledby],.modal.show,.modal.in,.sweet-alert.visible,.swal2-popup')]
+      const dialogs = [...doc.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true],[role=form],form[aria-label],form[aria-labelledby]')]
         .filter(shown)
         // The role as getByRole takes it: an alertdialog is not found by getByRole('dialog').
         .map((element: any) => `${element.matches('[role=form],form') ? 'form' : element.getAttribute('role') === 'alertdialog' ? 'alertdialog' : 'dialog'}:${nameOf(element)}`)
@@ -4007,7 +4006,10 @@ export class PlaywrightExecutor {
         }
 
         const stylesBefore = this.snapshotStyles.get(resolvedPage)
-        const stylesNow = shouldCacheSnapshot && !search && !locator ? await resolvedPage.evaluate(readInlineStyles).catch(() => undefined) : undefined
+        const stylesNow =
+          shouldCacheSnapshot && !search && !locator
+            ? await evaluateIsolated({ target: resolvedPage, fn: readInlineStyles }).catch(() => undefined)
+            : undefined
         if (stylesNow) this.snapshotStyles.set(resolvedPage, stylesNow)
 
         // Diff defaults off when search is provided, but agent can explicitly enable both
@@ -5312,22 +5314,25 @@ export class PlaywrightExecutor {
     const pages = Object.values(this.userState).filter((value): value is Page => this.pagesWithListeners.has(value))
     for (const page of pages) {
       const name = await Promise.race([
-        page.evaluate(() => {
-          const doc = (globalThis as any).document
-          // Apps keep closed dialogs in the page: only one a person can see counts.
-          const dialog = [...doc.querySelectorAll('[role=dialog][aria-modal=true],[role=alertdialog],dialog[open]')].find((element: any) => {
-            const shown = element.checkVisibility
-              ? element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-              : element.getClientRects().length > 0
-            const box = element.getBoundingClientRect()
-            return shown && box.width > 0 && box.height > 0 && !element.closest('[aria-hidden="true"]')
-          }) as any
-          if (!dialog) {
-            return undefined
-          }
-          const labelledBy = dialog.getAttribute('aria-labelledby')
-          const label = dialog.getAttribute('aria-label') || (labelledBy && doc.getElementById(labelledBy.split(' ')[0])?.textContent) || ''
-          return String(label).trim().slice(0, 80)
+        evaluateIsolated({
+          target: page,
+          fn: () => {
+            const doc = (globalThis as any).document
+            // Apps keep closed dialogs in the page: only one a person can see counts.
+            const dialog = [...doc.querySelectorAll('[role=dialog][aria-modal=true],[role=alertdialog],dialog[open]')].find((element: any) => {
+              const shown = element.checkVisibility
+                ? element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+                : element.getClientRects().length > 0
+              const box = element.getBoundingClientRect()
+              return shown && box.width > 0 && box.height > 0 && !element.closest('[aria-hidden="true"]')
+            }) as any
+            if (!dialog) {
+              return undefined
+            }
+            const labelledBy = dialog.getAttribute('aria-labelledby')
+            const label = dialog.getAttribute('aria-label') || (labelledBy && doc.getElementById(labelledBy.split(' ')[0])?.textContent) || ''
+            return String(label).trim().slice(0, 80)
+          },
         }),
         new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500)),
       ]).catch(() => undefined)
