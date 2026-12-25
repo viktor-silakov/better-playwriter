@@ -1877,9 +1877,7 @@ export class PlaywrightExecutor {
     const handoffPages = new Set<Page>()
 
     const abortController = new AbortController()
-    const callTimeouts = new Set<ReturnType<typeof setTimeout>>()
     const callIntervals = new Set<ReturnType<typeof setTimeout>>()
-    let shouldClearCallTimeouts = false
     let phase: 'queue' | 'connection' | undefined = 'queue'
     let scriptWatchdogError: CodeExecutionTimeoutError | undefined
     let synchronousVmError: unknown
@@ -2711,19 +2709,7 @@ export class PlaywrightExecutor {
         })
 
       const callTimerGlobals = {
-        setTimeout: (callback: Function, ms?: number, ...args: unknown[]) => {
-          if (typeof callback !== 'function') {
-            return this.sandboxTimerGlobals.setTimeout(callback, ms, ...args)
-          }
-          let timer: ReturnType<typeof setTimeout>
-          const wrapped = (...cbArgs: unknown[]) => {
-            callTimeouts.delete(timer)
-            return callback(...cbArgs)
-          }
-          timer = this.sandboxTimerGlobals.setTimeout(wrapped, ms, ...args)
-          callTimeouts.add(timer)
-          return timer
-        },
+        setTimeout: this.sandboxTimerGlobals.setTimeout,
         setInterval: (callback: Function, ms?: number, ...args: unknown[]) => {
           const timer = this.sandboxTimerGlobals.setInterval(callback, ms, ...args)
           callIntervals.add(timer)
@@ -2731,7 +2717,6 @@ export class PlaywrightExecutor {
         },
         clearTimeout: (timer: ReturnType<typeof setTimeout> | undefined) => {
           if (timer) {
-            callTimeouts.delete(timer)
             callIntervals.delete(timer)
           }
           this.sandboxTimerGlobals.clearTimeout(timer)
@@ -2739,7 +2724,6 @@ export class PlaywrightExecutor {
         clearInterval: (timer: ReturnType<typeof setTimeout> | undefined) => {
           if (timer) {
             callIntervals.delete(timer)
-            callTimeouts.delete(timer)
           }
           this.sandboxTimerGlobals.clearInterval(timer)
         },
@@ -3037,9 +3021,6 @@ export class PlaywrightExecutor {
         error instanceof ExecuteCancelledError ||
         error?.name === 'TimeoutError' ||
         error?.name === 'AbortError'
-      if (isTimeoutError || signal?.aborted) {
-        shouldClearCallTimeouts = true
-      }
 
       if (diagnostics) {
         const outcome = signal?.aborted || error instanceof ExecuteCancelledError
@@ -3237,13 +3218,6 @@ export class PlaywrightExecutor {
         this.sandboxTimers.delete(timer)
       }
       callIntervals.clear()
-      if (shouldClearCallTimeouts) {
-        for (const timer of callTimeouts) {
-          clearTimeout(timer)
-          this.sandboxTimers.delete(timer)
-        }
-        callTimeouts.clear()
-      }
       this.navigatedPages = null
       this.navigationStartHosts = null
       this.actionStates = null

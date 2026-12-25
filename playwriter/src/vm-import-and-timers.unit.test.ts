@@ -242,7 +242,7 @@ describe('PlaywrightExecutor VM dynamic import sandboxing and timer cleanup', ()
     expect(result.text).toContain('builtinHasWriteHeapSnapshot: true')
   })
 
-  it('stops setInterval when execute returns and cancels setTimeout and sleep on timeout', async () => {
+  it('stops setInterval when execute returns, aborts sleep on timeout without hanging setTimeout promises, and clears setTimeout on dispose', async () => {
     const intervalRes = await executor.execute(
       `
       state.intervalTicks = 0;
@@ -260,9 +260,12 @@ describe('PlaywrightExecutor VM dynamic import sandboxing and timer cleanup', ()
     const startedAt = Date.now()
     const timedOut = await executor.execute(
       `
-      state.timeoutFired = false;
-      setTimeout(() => { state.timeoutFired = true }, 120);
-      await sleep(10_000);
+      state.sleepUnwound = false;
+      try {
+        await sleep(10_000);
+      } finally {
+        state.sleepUnwound = signal.aborted;
+      }
       return 'unreachable';
       `,
       { timeout: 50 },
@@ -271,9 +274,17 @@ describe('PlaywrightExecutor VM dynamic import sandboxing and timer cleanup', ()
     expect(timedOut.isError).toBe(true)
     expect(elapsedMs).toBeLessThan(2000)
 
+    const afterTimeout = await executor.execute(`return state.sleepUnwound`, { timeout: 5000 })
+    expect(afterTimeout.text).toContain('[return value] true')
+
+    let disposedTimerFired = false
+    ;(executor as any).userState.onDisposeProbe = () => {
+      disposedTimerFired = true
+    }
+    await executor.execute(`setTimeout(() => state.onDisposeProbe(), 120); return 'scheduled'`, { timeout: 5000 })
+    await executor.dispose()
     await new Promise((resolve) => setTimeout(resolve, 200))
-    const afterTimeout = await executor.execute(`return state.timeoutFired`, { timeout: 5000 })
-    expect(afterTimeout.text).toContain('[return value] false')
+    expect(disposedTimerFired).toBe(false)
   })
 
   it('keeps un-awaited setTimeout alive when execute succeeds', async () => {
