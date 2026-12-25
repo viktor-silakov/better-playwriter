@@ -1013,24 +1013,18 @@ async function attachTabDebugger(
     signal.throwIfAborted()
     logger.debug('Debugger attached successfully to tab:', tabId)
 
-    await sendCommandWithTimeout(debuggee, 'Page.enable', undefined, 10000)
-    await removeExtensionPagesFromHistory(debuggee)
-
-    // Reapply cached auto-attach for new tabs so OOPIF targets are reported immediately.
-    if (autoAttachParams) {
-      try {
-        await sendCommandWithTimeout(debuggee, 'Target.setAutoAttach', autoAttachParams, 10000)
-      } catch (error) {
-        logger.debug('Failed to apply auto-attach for tab:', tabId, error)
-      }
-    }
-
-    const result = (await sendCommandWithTimeout(
-      debuggee,
-      'Target.getTargetInfo',
-      undefined,
-      10000,
-    )) as Protocol.Target.GetTargetInfoResponse
+    // Run independent post-attach CDP setup commands in parallel; keep history cleanup after Page.enable.
+    const [, , result] = await Promise.all([
+      sendCommandWithTimeout(debuggee, 'Page.enable', undefined, 10000).then(() =>
+        removeExtensionPagesFromHistory(debuggee),
+      ),
+      autoAttachParams
+        ? sendCommandWithTimeout(debuggee, 'Target.setAutoAttach', autoAttachParams, 10000).catch((error) => {
+            logger.debug('Failed to apply auto-attach for tab:', tabId, error)
+          })
+        : Promise.resolve(),
+      sendCommandWithTimeout(debuggee, 'Target.getTargetInfo', undefined, 10000) as Promise<Protocol.Target.GetTargetInfoResponse>,
+    ])
     signal.throwIfAborted()
 
     const targetInfo = result.targetInfo

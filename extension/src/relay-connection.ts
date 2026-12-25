@@ -392,7 +392,27 @@ export class ConnectionManager {
   // inert if it belongs to a superseded attempt. Fixes the connect/disconnect loop (#40).
   private currentAttemptId = 0
   private lastServerActivityAt = 0
+  private maintainWake: (() => void) | null = null
+  private hadLiveConnection = false
   preserveTabsOnDetach = false
+
+  private wakeMaintainLoop(): void {
+    const wake = this.maintainWake
+    this.maintainWake = null
+    wake?.()
+  }
+
+  private sleepInterruptible(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        if (this.maintainWake === done) this.maintainWake = null
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      this.maintainWake = done
+    })
+  }
 
   /** Close the relay socket so the maintain loop connects again, for example under a new identity. */
   async reconnect(reason: string): Promise<void> {
@@ -449,9 +469,11 @@ export class ConnectionManager {
     const attemptId = ++this.currentAttemptId
     logger.debug(`Waiting for server at http://${RELAY_HOST}:${RELAY_PORT}...`)
 
-    // Retry for up to 5 seconds with 1s intervals, then give up (maintain loop will retry later)
-    // Using fewer attempts since maintainLoop retries every 3 seconds anyway
-    const maxAttempts = 5
+    // Immediately after a live connection drops (e.g. relay restart), probe with a short adaptive burst
+    // so reconnection lands within ~100-250ms once the relay binds. When the relay stays down, fall back
+    // to 1s HEAD retries and maintainLoop's 3s idle cadence so idle CPU stays near zero.
+    const retryDelays = this.hadLiveConnection ? [100, 150, 250, 500, 1000] : [1000, 1000, 1000, 1000]
+    const maxAttempts = retryDelays.length + 1
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       signal.throwIfAborted()
       try {
@@ -466,10 +488,12 @@ export class ConnectionManager {
           throw signal.reason instanceof Error ? signal.reason : new Error('Connection aborted')
         }
         if (attempt === maxAttempts - 1) {
+          this.hadLiveConnection = false
           throw new Error('Server not available')
         }
-        logger.debug(`Server not available, retrying... (attempt ${attempt + 1}/${maxAttempts})`)
-        await sleep(1000)
+        const delayMs = retryDelays[attempt] ?? 1000
+        logger.debug(`Server not available, retrying in ${delayMs}ms... (attempt ${attempt + 1}/${maxAttempts})`)
+        await sleep(delayMs)
       }
     }
 
@@ -688,7 +712,7 @@ export class ConnectionManager {
       return
     }
 
-    // For normal disconnects, set tabs to 'connecting' state and let maintain loop handle reconnect
+    // For normal disconnects, set tabs to 'connecting' state and wake maintain loop immediately
     store.setState((state) => {
       return {
         tabs: keepTabsForRemote ? state.tabs : deps.markAllTabsConnecting(state.tabs),
@@ -696,6 +720,7 @@ export class ConnectionManager {
         errorText: undefined,
       }
     })
+    this.wakeMaintainLoop()
   }
 
   async maintainLoop(): Promise<void> {
@@ -706,8 +731,9 @@ export class ConnectionManager {
           const stale = this.ws
           this.lastServerActivityAt = 0
           stale.close(1000, 'Heartbeat timeout')
+          continue
         }
-        await sleep(1000)
+        await this.sleepInterruptible(1000)
         continue
       }
 
@@ -771,9 +797,11 @@ export class ConnectionManager {
       // Individual tab states will show 'connecting' when user explicitly clicks
       try {
         await this.ensureConnection()
+        this.hadLiveConnection = true
         store.setState({ connectionState: 'connected' })
 
         this.preserveTabsOnDetach = false
+        continue
       } catch (error: any) {
         logger.debug('Connection attempt failed:', error.message)
         // Check if rejected because another extension is actively in use
