@@ -1082,10 +1082,41 @@ export async function installSnapshotMutationWatch(page: Page): Promise<number |
         version: 0,
         observer: null,
       }
+      const isOwnUi = (node: any): boolean => {
+        let cur = node
+        while (cur) {
+          if (cur.nodeType === 1) {
+            if (
+              cur.hasAttribute?.('data-playwriter-toolbar') ||
+              cur.hasAttribute?.('data-playwriter-overlay') ||
+              (typeof cur.id === 'string' && cur.id.startsWith('__playwriter'))
+            ) {
+              return true
+            }
+          }
+          cur = cur.parentNode || cur.host
+        }
+        return false
+      }
       const bump = () => {
         watch.version++
       }
-      const observer = new g.MutationObserver(bump)
+      const observer = new g.MutationObserver((records: any[]) => {
+        for (const rec of records) {
+          if (isOwnUi(rec.target)) continue
+          const added = rec.addedNodes
+          const removed = rec.removedNodes
+          if (
+            rec.type === 'childList' &&
+            added.length + removed.length > 0 &&
+            [...added, ...removed].every((n: any) => isOwnUi(n))
+          ) {
+            continue
+          }
+          watch.version++
+          return
+        }
+      })
       observer.observe(doc, { subtree: true, childList: true, attributes: true, characterData: true })
       watch.observer = observer
       doc.addEventListener('input', bump, true)

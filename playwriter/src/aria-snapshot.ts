@@ -1634,7 +1634,6 @@ export async function getAriaSnapshot({
         : session.send('Accessibility.getFullAXTree', frameId ? { frameId } : undefined).then(({ nodes }) => nodes),
       scopedDom ? Promise.resolve(scopedDom) : getFlattenedDocument(session),
     ])
-    const hasClosedShadow = domNodes.some((node) => node.shadowRootType === 'closed')
     const { domById, domByBackendId, childrenByParent } = buildDomIndex(domNodes)
 
     let scopeRootNodeId: Protocol.DOM.NodeId | null = null
@@ -1665,6 +1664,16 @@ export async function getAriaSnapshot({
           return [...buildBackendIdSet(nodeId, childrenByParent, domById)]
         }),
     )
+    // Ignore Playwriter's own closed shadow roots (in-page toolbar) when checking if the page uses closed shadow DOM.
+    const hasClosedShadow = domNodes.some((node) => {
+      if (node.shadowRootType !== 'closed') return false
+      let current = domById.get(node.nodeId)
+      while (current) {
+        if (playwriterUiBackendIds.has(current.backendNodeId)) return false
+        current = current.parentId !== undefined ? domById.get(current.parentId) : undefined
+      }
+      return true
+    })
 
     const axById = new Map<Protocol.Accessibility.AXNodeId, Protocol.Accessibility.AXNode>()
     for (const node of axNodes) {
