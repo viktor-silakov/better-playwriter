@@ -1,6 +1,6 @@
 # Local performance baseline
 
-From a bootstrapped checkout, run the suite, which builds the CLI before timing. Install the project's test Chromium first, or set `PLAYWRITER_TEST_BROWSER` to an extension-capable Chrome for Testing executable with native recording support (Chrome 153+).
+From a bootstrapped checkout, run the suite, which builds the CLI before timing. The runner automatically discovers an extension-capable Chrome for Testing executable (Chrome 153+) when available; set `PLAYWRITER_TEST_BROWSER` to override it.
 
 ```sh
 pnpm bench:local 7
@@ -21,6 +21,7 @@ The default driver is Playwright with human input off. To measure another config
 | Network and logging | Fetch 24 loopback responses concurrently and validate all bodies. Separately run the production CDP logger through 1,200 synthetic messages, flush and rotate, and check the 500 retained entries. The logger timing covers one complete batch. |
 | Errors and concurrency | Execute concurrently in two sessions. Throw a fixture error and verify the original tab responds on the next execute. Check that another session cannot see the owned tab. |
 | Recovery and teardown | Stop the owned relay process, start a new one, wait for extension inventory, verify the original session sees its tab, its JS state cleared, and the other session still cannot see that tab. Delete sessions with tab cleanup. |
+| Bottleneck scenarios | Measure cross-origin OOPIF interaction (`oopif.*`), `snapshot.diff` and `snapshot.search`, `screenshot.labeled`, `page.markdown`, `page.cleanHtml`, `screenshot.concurrent`, and `cdp.event.storm`. |
 
 To try the supply counter by hand, run `node benchmarks/agent-bench/server.mjs` from the repository root and open `http://127.0.0.1:18080/supplies`.
 
@@ -29,8 +30,15 @@ To try the supply counter by hand, run `node benchmarks/agent-bench/server.mjs` 
 Each run prints its JSON path under the ignored `tmp/local-bench/` directory. Reports include raw millisecond samples, product revision, browser version, driver settings and completion status. Failures exit nonzero. The round and latest timed operation in a partial report help locate the failure.
 
 ```sh
+pnpm bench:baseline
+pnpm bench:compare
+node benchmarks/local/compare.mjs --latest --fail-on-regression 10
 node benchmarks/local/compare.mjs tmp/local-bench/BASE.json tmp/local-bench/CANDIDATE.json
 ```
+
+`pnpm bench:baseline` builds the CLI and saves a pinned 5-round baseline to `benchmarks/local/history/baseline.json` (plus a driver-specific copy). `pnpm bench:compare` compares that baseline against the latest completed matching run in `benchmarks/local/history/`, printing macro KPIs, the top-5 candidate bottlenecks, and all scenarios sorted by `baselineMs` descending. Pass `--fail-on-regression [pct]` (default `10%`, ignoring scenario deltas below `5 ms`) to exit nonzero on regressions.
+
+Reports also record `hostLoad` (`cpuCount`, start/end/per-round 1- and 5-minute load averages, `maxLoad1`, and `noisy`). `compare.mjs` prints warnings when either run reports noisy host load or a dirty git working tree.
 
 Use the same machine, power settings, browser, sample count and background load. Keep the fixtures and runner identical across the two product revisions. The comparison checks recorded environment fields, workload hash and scenario names and prints the change in median and both p95 values. Positive change means the candidate took longer. With seven samples, nearest-rank p95 is the slowest observed run. Use 30 or more rounds and repeat both revisions when investigating tail latency.
 

@@ -1,4 +1,5 @@
 // Run from a built checkout. Only the runner uses a direct Chrome connection (launch and cleanup).
+import { resolveBenchmarkBrowser } from './browser-discovery.mjs'
 import { observeCreditForm, readCreditSteps, watchCreditStatus } from './credit-trace.mjs'
 import { collectCommands } from './command-metrics.mjs'
 import { writeReport } from './report.mjs'
@@ -25,7 +26,7 @@ const { createExecutionId } = await import('../../playwriter/dist/execution-runs
 const mcp = new Client({ name: 'benchmark', version: '1' })
 const flags = new Set(process.argv.slice(3))
 assert(
-  [...flags].every((flag) => ['--patchright', '--human-input'].includes(flag)),
+  [...flags].every((flag) => ['--patchright', '--human-input', '--save-baseline'].includes(flag)),
   'Unknown driver option',
 )
 const rounds = Number(process.argv[2] ?? 7)
@@ -57,10 +58,29 @@ const env = {
   BETTER_PLAYWRITER_EXTENSION_DIST: dist,
 }
 const pages = new URL('../agent-bench/pages/', import.meta.url)
+const oopifServer = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost')
+  if (url.pathname === '/oopif-child') {
+    return res
+      .writeHead(200, { 'content-type': 'text/html' })
+      .end(
+        '<!doctype html><title>Remote Panel</title><button aria-label="Cross Ping" onclick="this.textContent=\'Pong\'">Ping</button><p id="child-note">Cross-origin content</p>',
+      )
+  }
+  return res.writeHead(404).end()
+})
+const oopifPort = await listen(oopifServer)
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
   if (url.pathname === '/payload') return res.writeHead(200).end('sample')
   if (url.pathname === '/api/event') return res.writeHead(204).end()
+  if (url.pathname === '/oopif') {
+    return res
+      .writeHead(200, { 'content-type': 'text/html' })
+      .end(
+        `<!doctype html><title>OOPIF Host</title><h1>Host</h1><iframe title="CrossOrigin" src="http://localhost:${oopifPort}/oopif-child" width="600" height="300"></iframe>`,
+      )
+  }
   if (url.pathname === '/grid') {
     const rows = url.searchParams.has('large') ? 1000 : 10
     const frames = url.searchParams.has('frames') ? 12 : 0
@@ -248,6 +268,29 @@ workload.update(await fs.readFile(memoryProbe))
 const gitOutput = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 const revision = gitOutput(['rev-parse', 'HEAD'])
 const clean = () => !gitOutput(['status', '--porcelain', '--ignore-submodules=none'])
+const sampleLoad = () => {
+  const [load1, load5] = os.loadavg()
+  return { load1: +load1.toFixed(2), load5: +load5.toFixed(2) }
+}
+const cpuCount = os.cpus().length
+const startLoad = sampleLoad()
+const hostLoad = {
+  cpuCount,
+  start: startLoad,
+  end: null,
+  rounds: [],
+  maxLoad1: startLoad.load1,
+  noisy: startLoad.load1 > cpuCount * 2,
+}
+const recordHostLoad = (roundIndex) => {
+  const current = sampleLoad()
+  if (roundIndex !== undefined) {
+    hostLoad.rounds.push({ round: roundIndex, ...current })
+  }
+  hostLoad.maxLoad1 = Math.max(hostLoad.maxLoad1, current.load1)
+  hostLoad.noisy = hostLoad.maxLoad1 > hostLoad.cpuCount * 2
+  return current
+}
 const report = {
   cleanRevision: clean(),
   target: process.env.BENCH_TARGET || 'round',
@@ -267,6 +310,7 @@ const report = {
   restartTraces: [],
   creditTraces: [],
   relayMemory: [],
+  hostLoad,
   tokenizer: 'o200k_base',
   complete: false,
 }
@@ -280,10 +324,11 @@ try {
   })
   await new Promise((resolve) => reservation.close(resolve))
   startRelay()
+  const executablePath = resolveBenchmarkBrowser(chromium)
   browser = await chromium.launchPersistentContext(path.join(temp, 'profile'), {
     channel: 'chromium',
     headless: true,
-    executablePath: process.env.PLAYWRITER_TEST_BROWSER,
+    executablePath,
     viewport: { width: 1280, height: 800 },
     args: ['--load-extension=' + dist, '--disable-extensions-except=' + dist],
   })
@@ -323,6 +368,12 @@ try {
         execute('return await snapshot({page:state.p,showDiffSinceLastCall:false})'),
       )
       checkGridSnapshot(snapshotText, size)
+      if (size === 'large') {
+        const diffNoop = await timed('snapshot.diff.noop', () =>
+          execute('return await snapshot({page:state.p,showDiffSinceLastCall:true})'),
+        )
+        assert(diffNoop.length < 500, `Expected short no-change diff, got ${diffNoop.length} chars`)
+      }
       if (i === 0 && size === 'frames12') {
         const lastFrame = await execute(`
           const frames = state.p.frames()
@@ -347,6 +398,20 @@ try {
         await execute('return await state.p.getByRole("button",{name:"Count",exact:true}).textContent()'),
         /1/,
       )
+      if (size === 'large') {
+        const diffChange = await timed('snapshot.diff.change', () =>
+          execute('return await snapshot({page:state.p,showDiffSinceLastCall:true})'),
+        )
+        assert(diffChange.includes('Count') || diffChange.includes('1'), 'Expected changed Count button in diff')
+        assert(
+          diffChange.length < snapshotText.length,
+          `Expected diff (${diffChange.length}) shorter than full snapshot (${snapshotText.length})`,
+        )
+        const searchText = await timed('snapshot.search', () =>
+          execute('return await snapshot({page:state.p,search:/Record 999/,showDiffSinceLastCall:false})'),
+        )
+        assert.match(searchText, /Record 999/)
+      }
     }
     await timed('input.fill', () => execute('await state.p.getByLabel("Filter").fill("sample")'))
     assert.match(await execute('return await state.p.getByLabel("Filter").inputValue()'), /sample/)
@@ -423,6 +488,43 @@ try {
     const box = 'state.p.frameLocator("iframe").frameLocator("iframe").getByRole("checkbox")'
     await timed('frame.check', () => execute('await ' + box + '.check()'))
     assert.match(await execute('return await ' + box + '.isChecked()'), /true/)
+    await goto('/oopif')
+    await execute(
+      'await state.p.frameLocator("iframe[title=CrossOrigin]").getByRole("button",{name:"Cross Ping"}).waitFor()',
+    )
+    const oopifSnapshot = await timed('oopif.snapshot', () =>
+      execute('return await snapshot({page:state.p,showDiffSinceLastCall:false})'),
+    )
+    assert(
+      oopifSnapshot.includes('Cross Ping') || oopifSnapshot.includes('CrossOrigin'),
+      'Expected cross-origin frame or button in OOPIF snapshot',
+    )
+    await timed('oopif.click', () =>
+      execute('await state.p.frameLocator("iframe[title=CrossOrigin]").getByRole("button",{name:"Cross Ping"}).click()'),
+    )
+    assert.match(
+      await execute(
+        'return await state.p.frameLocator("iframe[title=CrossOrigin]").getByRole("button",{name:"Cross Ping"}).textContent()',
+      ),
+      /Pong/,
+    )
+    await goto('/grid')
+    await timed('screenshot.labeled', () =>
+      execute('await screenshotWithAccessibilityLabels({page:state.p}); return true').then((t) =>
+        assert.match(t, /true/),
+      ),
+    )
+    const markdownText = await timed('page.markdown', () =>
+      execute('return await getPageMarkdown({page:state.p,showDiffSinceLastCall:false})'),
+    )
+    assert(markdownText.length > 0, 'Expected non-empty markdown output')
+    const cleanHtmlText = await timed('page.cleanHtml', () =>
+      execute('return await getCleanHTML({locator:state.p,showDiffSinceLastCall:false})'),
+    )
+    assert(
+      cleanHtmlText.includes('<table') || cleanHtmlText.includes('Record') || cleanHtmlText.length > 50,
+      'Expected clean HTML table or content',
+    )
     await goto('/data')
     await timed('virtual.select', () =>
       execute('await state.p.getByRole("button",{name:"Select record 1",exact:true}).click()'),
@@ -438,6 +540,11 @@ try {
     await execute('await state.p.locator("#records").evaluate(el=>{el.scrollTop=0})')
     await timed('screenshot.png', () =>
       execute('return (await state.p.screenshot()).length > 1000').then((t) => assert.match(t, /true/)),
+    )
+    await timed('screenshot.concurrent', () =>
+      execute(
+        'const shots = await Promise.all([state.p.screenshot(), state.p.screenshot()]); return shots.every(b => b.length > 1000)',
+      ).then((t) => assert.match(t, /true/)),
     )
     await timed('cli.execute', async () => {
       const { stdout } = await commandMetrics.measure(
@@ -509,6 +616,13 @@ try {
       assert.match(results[0], /Data desk/)
       assert.match(results[1], /42/)
     })
+    const stormLogs = await timed('cdp.event.storm', () =>
+      execute(`
+      await state.p.evaluate(() => { for (let k = 0; k < 200; k++) console.log("bench-storm-" + k) })
+      return await getLatestLogs({ page: state.p, count: 10 })
+    `),
+    )
+    assert(stormLogs.includes('bench-storm-199'), 'Expected bench-storm-199 in latest logs')
     await timed('execute.error.recover', async () => {
       const failed = await request(
         '/cli/execute',
@@ -587,6 +701,7 @@ try {
     await timed('session.close', () => request('/cli/session/delete', { sessionId: id, closeCreatedTabs: true }))
     const afterClose = await relayMemory()
     report.relayMemory.push({ round: i, peakRssBytes: Math.max(beforeRestart.peakRssBytes, afterClose.peakRssBytes), afterCloseRssBytes: afterClose.rssBytes })
+    if (recording) recordHostLoad(i)
     finishRound(i, true)
     console.log(i ? 'Sample ' + i + ' / ' + rounds : 'Warm-up passed')
   }
@@ -596,17 +711,36 @@ try {
   report.complete = true
 } finally {
   if (roundStart !== undefined) finishRound(report.round, false)
+  hostLoad.end = recordHostLoad()
   await mcp.close()
   await browser?.close()
   await stopRelay()
   server.close()
+  oopifServer.close()
   reservation.close()
   await fs.rm(temp, { recursive: true, force: true, maxRetries: 3 })
   await fs.mkdir(reportDir, { recursive: true })
   await fs.writeFile(output + '.tmp', JSON.stringify(report, null, 2))
   await fs.rename(output + '.tmp', output)
   console.log(output)
+  if (flags.has('--save-baseline') && report.complete) {
+    const historyDir = path.join(root, 'benchmarks', 'local', 'history')
+    await fs.mkdir(historyDir, { recursive: true })
+    const variant = `${report.driver}-${report.humanInput ? 'human' : 'direct'}`
+    for (const filename of ['baseline.json', `baseline-${variant}.json`]) {
+      const dest = path.join(historyDir, filename)
+      const destTmp = dest + '.' + process.pid + '.tmp'
+      await fs.copyFile(output, destTmp)
+      await fs.rename(destTmp, dest)
+      console.log('Saved baseline:', dest)
+    }
+  }
   console.log(await writeReport(reportDir))
+}
+if (report.hostLoad.noisy) {
+  console.warn(
+    `WARNING: Host load was noisy (maxLoad1=${report.hostLoad.maxLoad1}, cpuCount=${report.hostLoad.cpuCount}). Treat timing deltas with caution.`,
+  )
 }
 for (const [name, values] of Object.entries(samples)) {
   const sorted = [...values].sort((a, b) => a - b)

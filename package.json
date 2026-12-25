@@ -4,6 +4,8 @@
   "scripts": {
     "bench:report": "node benchmarks/local/report.mjs",
     "bench:local": "pnpm --filter better-playwriter build && node benchmarks/local/run.mjs",
+    "bench:baseline": "pnpm --filter better-playwriter build && node benchmarks/local/run.mjs 5 --save-baseline",
+    "bench:compare": "node benchmarks/local/compare.mjs --latest",
     "test": "pnpm --filter better-playwriter test",
     "test:update": "pnpm --filter better-playwriter test:update",
     "watch": "pnpm -r watch",
