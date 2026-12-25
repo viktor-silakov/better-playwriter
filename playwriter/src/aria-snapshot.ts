@@ -213,6 +213,10 @@ export interface AriaSnapshotResult {
   getRefStringForLocator: (locator: Locator | ElementHandle) => Promise<string | null>
   /** Lines of page text an interactive snapshot left out (descriptions, prices, messages). */
   hiddenText?: number
+  /** Snapshot mode actually rendered (may be 'compact' when autoCompactSmallPage triggers). */
+  effectiveMode?: SnapshotMode
+  /** True when any DOM node in the captured document has a closed shadow root. */
+  hasClosedShadow?: boolean
 }
 
 type LabelBox = {
@@ -1270,6 +1274,25 @@ function findSnapshotScope(marker: string) {
   return null
 }
 
+function includeClosedShadowRoots(nodes: Protocol.DOM.Node[]): Protocol.DOM.Node[] {
+  // The flattened list leaves shadow roots out, but a host names its roots: keep the closed ones, which
+  // Playwright cannot locate inside, so their controls can say "use ref".
+  const closedRoots = nodes.flatMap((node) =>
+    (node.shadowRoots ?? [])
+      .filter((root) => root.shadowRootType === 'closed')
+      .map(({ nodeId, backendNodeId, nodeType, nodeName, localName, nodeValue, shadowRootType }) => ({
+        nodeId,
+        backendNodeId,
+        nodeType,
+        nodeName,
+        localName,
+        nodeValue,
+        shadowRootType,
+      })),
+  )
+  return closedRoots.length ? [...nodes, ...closedRoots] : nodes
+}
+
 /**
  * Once Chrome has sent the document, a client with DOM enabled gets an event for every later change of
  * every node. A page that keeps changing sent hundreds of thousands of them, which timed out the
@@ -1282,12 +1305,7 @@ async function getFlattenedDocument(session: ICDPSession): Promise<Protocol.DOM.
   const released = release()
   try {
     const { nodes } = await document
-    // The flattened list leaves shadow roots out, but a host names its roots: keep the closed ones, which
-    // Playwright cannot locate inside, so their controls can say "use ref".
-    const closedRoots = nodes.flatMap((node) =>
-      (node.shadowRoots ?? []).filter((root) => root.shadowRootType === 'closed').map(({ nodeId, backendNodeId, nodeType, nodeName, localName, nodeValue, shadowRootType }) => ({ nodeId, backendNodeId, nodeType, nodeName, localName, nodeValue, shadowRootType })),
-    )
-    return closedRoots.length ? [...nodes, ...closedRoots] : nodes
+    return includeClosedShadowRoots(nodes)
   } finally {
     await released
   }
@@ -1437,12 +1455,10 @@ function waitForRenderedFrame(): Promise<void> {
     const timer = window.setTimeout(() => {
       document.documentElement.getBoundingClientRect()
       resolve()
-    }, 300)
+    }, 150)
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        window.clearTimeout(timer)
-        resolve()
-      })
+      window.clearTimeout(timer)
+      resolve()
     })
   })
 }
@@ -1452,15 +1468,44 @@ export const NAVIGATION_RACE_ERROR =
   /Cannot find context with specified id|Execution context was destroyed|Cannot find default execution context|Inspected target navigated or closed/i
 const SNAPSHOT_WORLD_RETRY_MS = 5000
 
+const snapshotWorldCache = new WeakMap<ICDPSession, Map<string, number>>()
+
+function getCachedSnapshotWorld(session: ICDPSession, frameId: string): number | undefined {
+  return snapshotWorldCache.get(session)?.get(frameId)
+}
+
+function setCachedSnapshotWorld(session: ICDPSession, frameId: string, contextId: number): void {
+  let byFrame = snapshotWorldCache.get(session)
+  if (!byFrame) {
+    byFrame = new Map()
+    snapshotWorldCache.set(session, byFrame)
+  }
+  byFrame.set(frameId, contextId)
+}
+
+function deleteCachedSnapshotWorld(session: ICDPSession, frameId: string): void {
+  const byFrame = snapshotWorldCache.get(session)
+  if (!byFrame) return
+  byFrame.delete(frameId)
+  if (byFrame.size === 0) snapshotWorldCache.delete(session)
+}
+
 async function waitForSnapshotWorld(session: ICDPSession, frame: Frame): Promise<number> {
+  const frameId = frame.frameId()
   const deadline = Date.now() + SNAPSHOT_WORLD_RETRY_MS
   // A redirect right after goto() replaces the document under the snapshot. Take the world of the new one.
   while (true) {
+    const cached = getCachedSnapshotWorld(session, frameId)
+    let executionContextId = cached
     try {
-      const { executionContextId } = await session.send('Page.createIsolatedWorld', {
-        frameId: frame.frameId(),
-        worldName: PLAYWRITER_WORLD_NAME,
-      })
+      if (executionContextId === undefined) {
+        const created = await session.send('Page.createIsolatedWorld', {
+          frameId,
+          worldName: PLAYWRITER_WORLD_NAME,
+        })
+        executionContextId = created.executionContextId
+        setCachedSnapshotWorld(session, frameId, executionContextId)
+      }
       const { exceptionDetails } = await session.send('Runtime.evaluate', {
         expression: `(${waitForRenderedFrame.toString()})()`,
         contextId: executionContextId,
@@ -1472,7 +1517,15 @@ async function waitForSnapshotWorld(session: ICDPSession, frame: Frame): Promise
       return executionContextId
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      if (!NAVIGATION_RACE_ERROR.test(message) || Date.now() >= deadline) {
+      if (!NAVIGATION_RACE_ERROR.test(message)) {
+        throw error
+      }
+      deleteCachedSnapshotWorld(session, frameId)
+      if (cached !== undefined) {
+        // Stale cached world from a previous navigation: recreate immediately without waiting.
+        continue
+      }
+      if (Date.now() >= deadline) {
         throw error
       }
       await new Promise((resolve) => setTimeout(resolve, 150))
@@ -1510,6 +1563,7 @@ export async function getAriaSnapshot({
   reference,
   cdp,
   collapseOptions = false,
+  autoCompactSmallPage,
 }: {
   /** Show a long list of options as its first few and a count: a page-long country list hides the fields after it. */
   collapseOptions?: boolean
@@ -1522,6 +1576,12 @@ export async function getAriaSnapshot({
   maxDepth?: number
   reference?: (node: SnapshotReference) => string
   cdp?: ICDPSession
+  /** When mode is 'interactive', switch to 'compact' in memory using the already-fetched tree if the page is small. */
+  autoCompactSmallPage?: {
+    maxControls: number
+    maxTextLines: number
+    minHiddenText: number
+  }
 }): Promise<AriaSnapshotResult> {
   const resolvedFrame = await resolveFrame({ frame, page })
   const scopeHandle = await locator?.elementHandle()
@@ -1538,7 +1598,7 @@ export async function getAriaSnapshot({
     }
     const frameId = captureFrame !== page.mainFrame() ? captureFrame.frameId() : undefined
     const session = frameId ? await getCDPSessionForFrame(captureFrame) : cdp || (await getCDPSessionForPage({ page }))
-    // Held only for the capture: left enabled, Chrome keeps the accessibility tree of the tab up to date for good
+    // Held only for the capture: left enabled, Chrome keeps the accessibility tree active
     releaseDomains = holdDomains(session, ['Accessibility'])
     const [, snapshotWorld] = await Promise.all([
       releaseDomains,
@@ -1566,12 +1626,15 @@ export async function getAriaSnapshot({
     const scopedAx = scopedDom?.length && scopedDom.length <= 64
       ? await getScopedAxNodes(session, scopedDom[0], frameId)
       : undefined
-    const axNodes = scopedAx ?? (await session.send('Accessibility.getFullAXTree', frameId ? { frameId } : undefined)).nodes
-    const domNodes = scopedDom ?? (await getFlattenedDocument(session).catch((error) => {
-      // Another relay session on this tab disabled DOM between our enable and the request
-      if (!String(error).includes('DOM agent')) throw error
-      return getFlattenedDocument(session)
-    }))
+    // Run AX tree and flattened DOM fetch in parallel, keeping DOM enabled only for getFlattenedDocument
+    // so rapidly mutating pages do not flood CDP with DOM change events.
+    const [axNodes, domNodes] = await Promise.all([
+      scopedAx
+        ? Promise.resolve(scopedAx)
+        : session.send('Accessibility.getFullAXTree', frameId ? { frameId } : undefined).then(({ nodes }) => nodes),
+      scopedDom ? Promise.resolve(scopedDom) : getFlattenedDocument(session),
+    ])
+    const hasClosedShadow = domNodes.some((node) => node.shadowRootType === 'closed')
     const { domById, domByBackendId, childrenByParent } = buildDomIndex(domNodes)
 
     let scopeRootNodeId: Protocol.DOM.NodeId | null = null
@@ -1699,46 +1762,6 @@ export async function getAriaSnapshot({
 
     const rootAxNodeId = findRootAxNodeId()
 
-    const refCounts = new Map<string, number>()
-    let fallbackCounter = 0
-    const refs: AriaRefDraft[] = []
-
-    const createRefForNode = (options: {
-      backendNodeId?: Protocol.DOM.BackendNodeId
-      role: string
-      name: string
-    }): string | null => {
-      if (!INTERACTIVE_ROLES.has(options.role)) {
-        return null
-      }
-
-      const domInfo = options.backendNodeId ? domByBackendId.get(options.backendNodeId) : undefined
-      const stable = domInfo ? getStableRefFromAttributes(domInfo.attributes) : null
-      let baseRef = stable?.value
-      if (!baseRef) {
-        fallbackCounter += 1
-        baseRef = `e${fallbackCounter}`
-      }
-
-      const count = refCounts.get(baseRef) ?? 0
-      refCounts.set(baseRef, count + 1)
-      const ref = count === 0 ? baseRef : `${baseRef}-${count + 1}`
-
-      let selector: string | undefined
-      if (stable && count === 0) {
-        selector = buildLocatorFromStable(stable)
-      }
-      // For promoted contenteditable elements without a stable selector, store
-      // [contenteditable="true"] so getSelectorForRef() doesn't fall back to
-      // role=textbox which Playwright can't match on bare contenteditable divs.
-      if (!selector && options.backendNodeId != null && promotedContentEditableIds.has(options.backendNodeId)) {
-        selector = '[contenteditable="true"]'
-      }
-
-      refs.push({ ref, role: options.role, name: options.name, selector, backendNodeId: options.backendNodeId })
-      return ref
-    }
-
     const isNodeInScope = (node: Protocol.Accessibility.AXNode): boolean => {
       if (node.backendDOMNodeId && playwriterUiBackendIds.has(node.backendDOMNodeId)) {
         return false
@@ -1752,11 +1775,11 @@ export async function getAriaSnapshot({
       return allowedBackendIds.has(node.backendDOMNodeId)
     }
 
-    let snapshotNodes: SnapshotNode[] = []
+    let rawRoots: SnapshotNode[] = []
     if (rootAxNodeId) {
       const rootNode = axById.get(rootAxNodeId)
       const rootRole = rootNode ? getAxRole(rootNode) : ''
-      const rawRoots =
+      rawRoots =
         rootNode && (rootRole === 'rootwebarea' || rootRole === 'webarea') && rootNode.childIds
           ? rootNode.childIds
               .map((childId) => {
@@ -1764,53 +1787,119 @@ export async function getAriaSnapshot({
               })
               .filter(isTruthy)
           : [buildRawSnapshotTree({ nodeId: rootAxNodeId, axById, isNodeInScope })].filter(isTruthy)
+    }
+    const rawTextCount = rawRoots.reduce((sum, node) => sum + countTextNodes(node, true), 0)
 
-      const filtered = rawRoots.flatMap((rawNode) => {
-        if (mode === 'interactive' || (mode === undefined && interactiveOnly)) {
-          return filterInteractiveSnapshotTree({
+    const buildSnapshotForMode = (targetMode: SnapshotMode | undefined) => {
+      const refCounts = new Map<string, number>()
+      let fallbackCounter = 0
+      const refs: AriaRefDraft[] = []
+
+      const createRefForNode = (options: {
+        backendNodeId?: Protocol.DOM.BackendNodeId
+        role: string
+        name: string
+      }): string | null => {
+        if (!INTERACTIVE_ROLES.has(options.role)) {
+          return null
+        }
+
+        const domInfo = options.backendNodeId ? domByBackendId.get(options.backendNodeId) : undefined
+        const stable = domInfo ? getStableRefFromAttributes(domInfo.attributes) : null
+        let baseRef = stable?.value
+        if (!baseRef) {
+          fallbackCounter += 1
+          baseRef = `e${fallbackCounter}`
+        }
+
+        const count = refCounts.get(baseRef) ?? 0
+        refCounts.set(baseRef, count + 1)
+        const ref = count === 0 ? baseRef : `${baseRef}-${count + 1}`
+
+        let selector: string | undefined
+        if (stable && count === 0) {
+          selector = buildLocatorFromStable(stable)
+        }
+        // For promoted contenteditable elements without a stable selector, store
+        // [contenteditable="true"] so getSelectorForRef() doesn't fall back to
+        // role=textbox which Playwright can't match on bare contenteditable divs.
+        if (!selector && options.backendNodeId != null && promotedContentEditableIds.has(options.backendNodeId)) {
+          selector = '[contenteditable="true"]'
+        }
+
+        refs.push({ ref, role: options.role, name: options.name, selector, backendNodeId: options.backendNodeId })
+        return ref
+      }
+
+      let snapshotNodes: SnapshotNode[] = []
+      let modeHiddenText = 0
+      if (rawRoots.length > 0) {
+        snapshotNodes = rawRoots.flatMap((rawNode) => {
+          if (targetMode === 'interactive' || (targetMode === undefined && interactiveOnly)) {
+            return filterInteractiveSnapshotTree({
+              node: rawNode,
+              ancestorNames: [],
+              labelContext: false,
+              includeSignals: targetMode === 'interactive',
+              refFilter,
+              domByBackendId,
+              promotedContentEditableIds,
+              createRefForNode,
+            }).nodes
+          }
+          return filterFullSnapshotTree({
             node: rawNode,
             ancestorNames: [],
-            labelContext: false,
-            includeSignals: mode === 'interactive',
+            preserveSignals: targetMode === 'compact',
             refFilter,
             domByBackendId,
             promotedContentEditableIds,
             createRefForNode,
           }).nodes
+        })
+        if (targetMode === 'interactive') {
+          modeHiddenText = Math.max(0, rawTextCount - snapshotNodes.reduce((sum, node) => sum + countTextNodes(node, false), 0))
         }
-        return filterFullSnapshotTree({
-          node: rawNode,
-          ancestorNames: [],
-          preserveSignals: mode === 'compact',
-          refFilter,
-          domByBackendId,
-          promotedContentEditableIds,
-          createRefForNode,
-        }).nodes
-      })
-      snapshotNodes = filtered
-      if (mode === 'interactive') {
-        hiddenText = Math.max(0, rawRoots.reduce((sum, node) => sum + countTextNodes(node, true), 0) - snapshotNodes.reduce((sum, node) => sum + countTextNodes(node, false), 0))
       }
+
+      if (targetMode === 'compact' || maxDepth !== undefined) {
+        snapshotNodes = limitSnapshotTree(snapshotNodes, targetMode === 'compact', maxDepth ?? Infinity)
+      }
+      snapshotNodes = mergeAdjacentText(snapshotNodes)
+      if (collapseOptions) {
+        snapshotNodes = collapseLongOptionLists(snapshotNodes)
+      }
+      const snapshotLines = buildSnapshotLines(snapshotNodes)
+      const visibleRefs = new Set(snapshotLines.map((line) => line.ref))
+      const renderedRefs = refs.filter((entry) => visibleRefs.has(entry.ref))
+      return { snapshotNodes, snapshotLines, renderedRefs, hiddenText: modeHiddenText }
     }
 
-    if (mode === 'compact' || maxDepth !== undefined) {
-      snapshotNodes = limitSnapshotTree(snapshotNodes, mode === 'compact', maxDepth ?? Infinity)
+    let effectiveMode = mode
+    let built = buildSnapshotForMode(mode)
+    hiddenText = built.hiddenText
+    if (mode === 'interactive' && autoCompactSmallPage) {
+      const hiddenLines = hiddenText ?? 0
+      const hasRenderedText = built.snapshotLines.some((line) => line.text.trim().length > 0)
+      const shouldAutoCompact =
+        !locator &&
+        built.renderedRefs.length <= autoCompactSmallPage.maxControls &&
+        hiddenLines <= autoCompactSmallPage.maxTextLines &&
+        (hiddenLines >= autoCompactSmallPage.minHiddenText || (hiddenLines > 0 && !hasRenderedText))
+      if (shouldAutoCompact) {
+        effectiveMode = 'compact'
+        built = buildSnapshotForMode('compact')
+        hiddenText = built.hiddenText
+      }
     }
-    snapshotNodes = mergeAdjacentText(snapshotNodes)
-    if (collapseOptions) {
-      snapshotNodes = collapseLongOptionLists(snapshotNodes)
-    }
-    const snapshotLines = buildSnapshotLines(snapshotNodes)
-    const visibleRefs = new Set(snapshotLines.map((line) => line.ref))
-    const renderedRefs = refs.filter((entry) => visibleRefs.has(entry.ref))
+    const { snapshotNodes, snapshotLines, renderedRefs } = built
     const shortRefMap = buildShortRefMap({ refs: renderedRefs })
     const references = new Map<string, string>()
     const documentId = (
       axNodes.find((node) => getAxRole(node) === 'rootwebarea') ??
       axNodes.find((node) => getAxRole(node) === 'webarea')
     )?.backendDOMNodeId?.toString()
-    if (reference && documentId && mode !== 'full') {
+    if (reference && documentId && effectiveMode !== 'full') {
       for (const entry of renderedRefs) {
         if (entry.backendNodeId !== undefined) {
           // The row's own id, such as data-convid: a list that reuses this node for another row changes it.
@@ -1967,6 +2056,8 @@ export async function getAriaSnapshot({
       getRefForLocator: async (loc) => (await getRefsForLocators([loc]))[0],
       getRefStringForLocator: async (loc) => (await getRefsForLocators([loc]))[0]?.ref ?? null,
       hiddenText,
+      effectiveMode,
+      hasClosedShadow,
     }
   } finally {
     await releaseDomains?.then((release) => release(), () => {})

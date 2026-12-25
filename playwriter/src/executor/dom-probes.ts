@@ -2,7 +2,7 @@
  * Isolated-world DOM probes and page-action state diffing for PlaywrightExecutor.
  */
 
-import type { Locator, Page } from '@xmorse/playwright-core'
+import type { Frame, Locator, Page } from '@xmorse/playwright-core'
 import { evaluateIsolated } from '../playwright-import.js'
 import { sleep } from '../utils.js'
 import { scriptActions, releaseMouse } from '../missing-control.js'
@@ -640,10 +640,12 @@ export async function capturePageActionState(page: Page): Promise<PageActionStat
         .map((field: any) => clean(field.getAttribute('aria-label') || field.labels?.[0]?.innerText || field.getAttribute('placeholder') || field.getAttribute('name') || field.id, 40) || 'a field')
         .slice(0, 6)
       // Anything the page adds, removes, rewrites, ticks or fills changes this.
-      const fields = [...doc.querySelectorAll('input, textarea, select')] as any[]
       // Class names too: a list that marks its rows right or wrong changes only those. And the marks that show,
       // hide, tick or fill a part without changing its text (hidden, inline style, aria state), in open shadow
-      // roots too: a wizard step shown by the hidden attribute, a bar drawn by its width, read as "nothing changed".
+      // roots and same-origin iframes too: a wizard step shown by the hidden attribute, a bar drawn by its width,
+      // or a checkbox toggled inside a frame, read as "nothing changed".
+      let checkedCount = 0
+      let fieldValueLen = 0
       let classes = 0
       let marks = 0
       let shadowText = 0
@@ -671,6 +673,11 @@ export async function capturePageActionState(page: Page): Promise<PageActionStat
         for (const element of root.querySelectorAll('*') as any) {
           if (own.length && own.some((node: any) => node.contains(element))) continue
           count++
+          const tag = element.tagName
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+            if (element.checked) checkedCount++
+            fieldValueLen += String(element.value ?? '').length
+          }
           if (typeof element.className === 'string') classes += element.className.length
           const styleAttr = element.getAttribute('style')
           if (collectStyles && styleAttr !== null && stylesLeft > 0) {
@@ -693,7 +700,7 @@ export async function capturePageActionState(page: Page): Promise<PageActionStat
             visit(element.shadowRoot, collectStyles ? `${stylePrefix}${styleName(element)} shadow > ` : '', collectStyles)
           }
           // A frame from the same site: a click inside it changes its document, not the page's.
-          if (element.tagName === 'IFRAME') {
+          if (tag === 'IFRAME') {
             let inner: any
             try {
               inner = element.contentDocument
@@ -710,7 +717,7 @@ export async function capturePageActionState(page: Page): Promise<PageActionStat
       // Digits count as one: a clock or a running timer changes them every second without any action.
       const bodyRaw = String(doc.body?.textContent ?? '')
       const text = hashDigitsFolded(bodyRaw, 400000, 0)
-      const signature = `${text}:${count}:${bodyRaw.length}:${fields.filter((field) => field.checked).length}:${fields.reduce((sum, field) => sum + String(field.value ?? '').length, 0)}:${classes}:${marks}:${shadowText}:${frameText}`
+      const signature = `${text}:${count}:${bodyRaw.length}:${checkedCount}:${fieldValueLen}:${classes}:${marks}:${shadowText}:${frameText}`
       // A list that opened right under the focused field (suggestions as you type): Enter often does not pick
       // from it, and agents pressed Enter and got their text run together.
       let suggestions = ''
@@ -876,6 +883,15 @@ export async function probeSnapshotPage(
       // 3. Clickables without role (cheap text check before closest() / getComputedStyle())
       const clickableOut = []
       let clickableCount = 0
+      const parentCursorCache = new WeakMap()
+      const getCursor = (node) => {
+        let cursor = parentCursorCache.get(node)
+        if (cursor === undefined) {
+          cursor = view.getComputedStyle(node).cursor
+          parentCursorCache.set(node, cursor)
+        }
+        return cursor
+      }
       for (const el of doc.querySelectorAll('div, span, li, td')) {
         if (el.children.length > 1 || el.hasAttribute('role')) continue
         const rawText = el.textContent
@@ -885,7 +901,7 @@ export async function probeSnapshotPage(
         if (el.closest('a[href], button, [role], label, select, input, textarea')) continue
         const style = view.getComputedStyle(el)
         if (style.cursor !== 'pointer' && style.cursor !== 'not-allowed') continue
-        if (el.parentElement && view.getComputedStyle(el.parentElement).cursor === style.cursor && el.parentElement.textContent.trim().replace(/\\s+/g, ' ') === text) continue
+        if (el.parentElement && el.parentElement.textContent.trim().replace(/\\s+/g, ' ') === text && getCursor(el.parentElement) === style.cursor) continue
         const box = el.getBoundingClientRect()
         if (!box.width || !box.height) continue
         clickableCount++
@@ -997,4 +1013,132 @@ export async function probeSnapshotPage(
     notes.push(`[bars drawn with CSS, not in the accessibility tree: ${raw.cssBars.join(', ')}. The after-actions line reports when one changes.]`)
   }
   return { notes, inlineStyles: raw.inlineStyles }
+}
+
+/**
+ * Digit-folded signature of a single frame's document (including cross-origin OOPIFs).
+ * Returns undefined if the frame is detached or cannot be evaluated.
+ */
+export async function captureFrameActionSignature(frame: Frame): Promise<string | undefined> {
+  return (await evaluateIsolated({
+    target: frame,
+    fn: () => {
+      const doc = (globalThis as any).document
+      if (!doc) return undefined
+      const bodyRaw = String(doc.body?.textContent ?? '')
+      let textHash = 0
+      const end = Math.min(bodyRaw.length, 400000)
+      for (let index = 0; index < end; index++) {
+        const ch = bodyRaw.charCodeAt(index)
+        textHash = (textHash * 31 + (ch >= 48 && ch <= 57 ? 48 : ch)) | 0
+      }
+      let count = 0
+      let checkedCount = 0
+      let fieldValueLen = 0
+      let classes = 0
+      let marks = 0
+      for (const element of doc.querySelectorAll('*') as any) {
+        count++
+        const tag = element.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          if (element.checked) checkedCount++
+          fieldValueLen += String(element.value ?? '').length
+        }
+        if (typeof element.className === 'string') classes += element.className.length
+        const styleAttr = element.getAttribute('style')
+        let mark = (element.hidden ? 1 : 0) + (element.disabled ? 2 : 0) + (styleAttr?.length ?? 0) * 4
+        if (mark || element.hasAttributes()) {
+          for (const name of ['aria-checked', 'aria-selected', 'aria-expanded', 'aria-pressed', 'aria-hidden', 'aria-sort', 'aria-current', 'open']) {
+            mark = mark * 3 + (element.getAttribute(name)?.length ?? 0)
+          }
+        }
+        marks = (marks * 31 + mark) % 2147483647
+      }
+      return `${textHash}:${count}:${bodyRaw.length}:${checkedCount}:${fieldValueLen}:${classes}:${marks}`
+    },
+  }).catch(() => undefined)) as string | undefined
+}
+
+/**
+ * Installs an isolated-world MutationObserver + capture-phase input/change listener on the current document
+ * so repeated snapshot() calls can detect whether the DOM has changed since the last snapshot.
+ */
+export async function installSnapshotMutationWatch(page: Page): Promise<number | undefined> {
+  return (await evaluateIsolated({
+    target: page,
+    fn: () => {
+      const g = globalThis as any
+      const doc = g.document
+      if (!doc) return undefined
+      const existing = g.__pwSnapWatch
+      if (existing && existing.doc === doc) return existing.version as number
+      if (existing?.observer) {
+        try {
+          existing.observer.disconnect()
+        } catch {}
+      }
+      const watch: { doc: any; version: number; observer: any } = {
+        doc,
+        version: 0,
+        observer: null,
+      }
+      const bump = () => {
+        watch.version++
+      }
+      const observer = new g.MutationObserver(bump)
+      observer.observe(doc, { subtree: true, childList: true, attributes: true, characterData: true })
+      watch.observer = observer
+      doc.addEventListener('input', bump, true)
+      doc.addEventListener('change', bump, true)
+      g.__pwSnapWatch = watch
+      return watch.version
+    },
+  }).catch(() => undefined)) as number | undefined
+}
+
+/**
+ * Reads the isolated-world snapshot mutation counter, busy state, and optional inline styles.
+ * Returns undefined if the watch is not installed on the current document.
+ */
+export async function readSnapshotMutationWatch(
+  page: Page,
+  wantInlineStyles: boolean,
+): Promise<{ version: number; busy: boolean; inlineStyles?: Record<string, string> } | undefined> {
+  return (await evaluateIsolated({
+    target: page,
+    fn: (includeStyles: boolean) => {
+      const g = globalThis as any
+      const doc = g.document
+      const watch = g.__pwSnapWatch
+      if (!watch || watch.doc !== doc) return undefined
+      const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].some(
+        (element: any) => element.getClientRects().length > 0,
+      )
+      let inlineStyles: Record<string, string> | undefined
+      if (includeStyles) {
+        inlineStyles = {}
+        const seen = new Map<string, number>()
+        let left = 400
+        const name = (el: any) => {
+          const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : ''
+          return el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls)
+        }
+        const walk = (root: any, prefix: string) => {
+          for (const el of root.querySelectorAll('[style]')) {
+            if (left-- <= 0) return
+            const base = prefix + name(el)
+            const n = seen.get(base) ?? 0
+            seen.set(base, n + 1)
+            inlineStyles![n ? `${base}[${n}]` : base] = String(el.getAttribute('style')).trim().slice(0, 120)
+          }
+          for (const host of root.querySelectorAll('*')) {
+            if (host.shadowRoot && left > 0) walk(host.shadowRoot, `${prefix}${name(host)} shadow > `)
+          }
+        }
+        walk(doc, '')
+      }
+      return { version: watch.version as number, busy, inlineStyles }
+    },
+    arg: wantInlineStyles,
+  }).catch(() => undefined)) as { version: number; busy: boolean; inlineStyles?: Record<string, string> } | undefined
 }

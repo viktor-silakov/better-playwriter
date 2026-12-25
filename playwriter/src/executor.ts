@@ -133,6 +133,9 @@ import {
   describeStateChange,
   describeScrollingLists,
   probeSnapshotPage,
+  captureFrameActionSignature,
+  installSnapshotMutationWatch,
+  readSnapshotMutationWatch,
 } from './executor/dom-probes.js'
 import { createListHelpers } from './executor/list-helpers.js'
 import {
@@ -327,6 +330,19 @@ export class PlaywrightExecutor {
   private cutSnapshotKeys: WeakMap<Page, Map<string, number>> = new WeakMap()
   /** Inline styles at the last snapshot of each page: a bar or a slider drawn with CSS changes nothing else. */
   private snapshotStyles: WeakMap<Page, Record<string, string>> = new WeakMap()
+  /** Mutation watch state from the last full snapshot, for zero-cost no-change diff fast-path. */
+  private lastSnapshotWatch: WeakMap<
+    Page,
+    {
+      version: number
+      requestedKey: string
+      snapshotKey: string
+      url: string
+      documentGeneration: number
+      frameNotes: string
+      hasFramesOrClosedShadow: boolean
+    }
+  > = new WeakMap()
   /** When the main frame last requested a new document: an in-app address change requests none. */
   private lastDocumentAt: WeakMap<Page, number> = new WeakMap()
   /** When agent code last acted on or evaluated in a page, and last changed it. */
@@ -334,6 +350,8 @@ export class PlaywrightExecutor {
   private lastActionAt: WeakMap<Page, number> = new WeakMap()
   /** The state of each page before this execute's first action on it, to say what the actions changed. */
   private actionStates: Map<Page, PageActionState | undefined> | null = null
+  /** Pre-action signatures of non-main frames (e.g. cross-origin OOPIFs) acted on in this execute. */
+  private actionFrameSignatures: Map<Page, Map<Frame, string | undefined>> | null = null
   /** Trusted input events each page had seen when this execute first clicked or typed in it. */
   private inputChecks: Map<Page, { base: number; at: number; done?: boolean; reported?: boolean } | undefined> | null = null
   /** Pages this execute dragged or pressed the mouse in by hand: checked for input that stopped coming through. */
@@ -417,17 +435,6 @@ export class PlaywrightExecutor {
       this.enqueueWarning(`fill() on ${String(args?.[0]).slice(0, 120)} returned, but the field is still empty: the page cleared it or takes typing only. Click it, type with pressSequentially(), then check inputValue().`)
       return
     }
-    let markInputDone: (() => Promise<void>) | undefined
-    if (INPUT_CHECK_METHODS.has(method) && this.inputChecks && (!frame || frame === page.mainFrame())) {
-      if (!this.inputChecks.has(page)) {
-        this.inputChecks.set(page, undefined)
-        const base = (await evaluateIsolated({ target: page, fn: countTrustedInput }).catch(() => -1)) as number
-        if (base >= 0) this.inputChecks.set(page, { base, at: Date.now() })
-      }
-      // Only a call that returned without error sent its input.
-      const check = this.inputChecks.get(page)
-      if (check) markInputDone = async () => { check.done = true }
-    }
     if (method === 'waitForTimeout') {
       return this.watchFixedWait(page, Number(args?.[0]))
     }
@@ -438,13 +445,49 @@ export class PlaywrightExecutor {
       } catch {}
     }
     this.touchedAt.set(page, Date.now())
-    if (!ACTION_METHODS.has(method)) {
+    const isAction = ACTION_METHODS.has(method)
+    const needsInputCheck = INPUT_CHECK_METHODS.has(method) && Boolean(this.inputChecks) && (!frame || frame === page.mainFrame())
+    if (!isAction && !needsInputCheck) {
       return
     }
-    this.lastActionAt.set(page, Date.now())
-    if (this.actionStates && !this.actionStates.has(page)) {
-      this.actionStates.set(page, undefined)
-      this.actionStates.set(page, await capturePageActionState(page).catch(() => undefined))
+    if (isAction) {
+      this.lastActionAt.set(page, Date.now())
+    }
+    const wantTrustedBase = needsInputCheck && this.inputChecks && !this.inputChecks.has(page)
+    const wantActionState = isAction && this.actionStates && !this.actionStates.has(page)
+    const childFrame =
+      isAction &&
+      frame &&
+      frame !== page.mainFrame() &&
+      typeof (frame as Frame).isDetached === 'function' &&
+      this.actionFrameSignatures
+        ? (frame as Frame)
+        : undefined
+    let frameMap = childFrame ? this.actionFrameSignatures!.get(page) : undefined
+    if (childFrame && !frameMap) {
+      frameMap = new Map()
+      this.actionFrameSignatures!.set(page, frameMap)
+    }
+    const wantFrameSig = Boolean(childFrame && frameMap && !frameMap.has(childFrame))
+    if (wantTrustedBase) this.inputChecks!.set(page, undefined)
+    if (wantActionState) this.actionStates!.set(page, undefined)
+    if (wantFrameSig) frameMap!.set(childFrame!, undefined)
+    const [baseCount, beforeState, beforeFrameSig] = await Promise.all([
+      wantTrustedBase ? (evaluateIsolated({ target: page, fn: countTrustedInput }).catch(() => -1) as Promise<number>) : Promise.resolve(-1),
+      wantActionState ? capturePageActionState(page).catch(() => undefined) : Promise.resolve(undefined),
+      wantFrameSig ? captureFrameActionSignature(childFrame!).catch(() => undefined) : Promise.resolve(undefined),
+    ])
+    if (wantTrustedBase && baseCount >= 0) this.inputChecks!.set(page, { base: baseCount, at: Date.now() })
+    if (wantActionState) this.actionStates!.set(page, beforeState)
+    if (wantFrameSig) frameMap!.set(childFrame!, beforeFrameSig)
+    let markInputDone: (() => Promise<void>) | undefined
+    if (needsInputCheck) {
+      // Only a call that returned without error sent its input.
+      const check = this.inputChecks?.get(page)
+      if (check) markInputDone = async () => { check.done = true }
+    }
+    if (!isAction) {
+      return markInputDone
     }
     // Only a click that went through: a click that failed did nothing on purpose.
     return async () => {
@@ -506,55 +549,97 @@ export class PlaywrightExecutor {
     if (states.size === 0 && !this.mousePages?.size) {
       return ''
     }
-    const lines: string[] = [...(await this.describeLostInput()), ...(await this.describeHeldMouse()), ...(await this.describeUndoneFills())]
-    for (const [page, before] of states) {
-      if (!before || page.isClosed()) {
-        continue
-      }
-      // An action's effect, such as a status or a dialog, comes a moment after it returns.
-      const lastActionAt = this.lastActionAt.get(page) ?? 0
-      let since = Date.now() - lastActionAt
-      if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
-      let after = await capturePageActionState(page).catch(() => undefined)
-      if (!after) {
-        continue
-      }
-      let parts = describeStateChange(before, after)
-      // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
-      // keep the full window when nothing changed yet, since some forms update after a short request.
-      since = Date.now() - lastActionAt
-      // A click can spend its entire feedback window waiting for the control to become actionable.
-      // The page may create its first live region only after the click is delivered.
-      const completedClickAt = this.completedClicks?.get(page)
-      const clickedAt = completedClickAt !== undefined ? this.lastClickAt.get(page) : undefined
-      const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
-      const slowClick = completedClickAt !== undefined && completedClickAt - lastActionAt >= ACTION_EFFECT_WAIT_MS
-      const confirmStatus = clickedAt !== undefined && clickedAt >= lastActionAt
-        && (slowClick || before.hasLiveRegion || after.hasLiveRegion)
-        && (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS))
-        && before.url === after.url && before.dialogs.join('\n') === after.dialogs.join('\n')
-      const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
-      // When the DOM signature already changed and neither a live region nor an in-flight request is pending,
-      // the action's effect has already landed; skip sleeping out the rest of the 400ms no-change window.
-      const domAlreadyChanged = Boolean(before.signature && before.signature !== after.signature) && getNetworkActivity(page).inFlight === 0
-      if (remaining > 0 && (confirmStatus || (!parts.length && !domAlreadyChanged))) {
-        await sleep(remaining)
-        after = await capturePageActionState(page).catch(() => undefined)
-        if (!after) continue
-        parts = describeStateChange(before, after)
-      }
-      if (after.liveRegionBusy && clickedAt !== undefined) parts.push('live region is still busy')
-      parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
-      const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
-      if (bars) parts.push(bars)
-      // A submit or a button that did nothing at all: agents read on as if it had worked.
-      if (!parts.length && this.completedClicks?.has(page) && before.signature && before.signature === after.signature) {
-        parts.push('nothing on the page changed')
-      }
-      if (parts.length > 0) {
-        lines.push(`[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`)
-      }
+    const checkChildFramesChanged = async (page: Page): Promise<boolean> => {
+      const frameMap = this.actionFrameSignatures?.get(page)
+      if (!frameMap || frameMap.size === 0) return false
+      const checks = await Promise.all(
+        [...frameMap.entries()].map(async ([targetFrame, beforeSig]) => {
+          if (!beforeSig || targetFrame.isDetached()) return false
+          const afterSig = await captureFrameActionSignature(targetFrame).catch(() => undefined)
+          return Boolean(afterSig && afterSig !== beforeSig)
+        }),
+      )
+      return checks.some(Boolean)
     }
+    // Run lost-input, held-mouse, undone-fill checks in parallel with per-page action state checks.
+    const [lostInputLines, heldMouseLines, undoneFillLines, pageLines] = await Promise.all([
+      this.describeLostInput(),
+      this.describeHeldMouse(),
+      this.describeUndoneFills(),
+      Promise.all(
+        [...states.entries()].map(async ([page, before]): Promise<string | undefined> => {
+          if (!before || page.isClosed()) {
+            return undefined
+          }
+          // An action's effect, such as a status or a dialog, comes a moment after it returns.
+          const lastActionAt = this.lastActionAt.get(page) ?? 0
+          let since = Date.now() - lastActionAt
+          if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
+          let [after, frameSignatureChanged] = await Promise.all([
+            capturePageActionState(page).catch(() => undefined),
+            checkChildFramesChanged(page),
+          ])
+          if (!after) {
+            return undefined
+          }
+          let parts = describeStateChange(before, after)
+          // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
+          // keep the full window when nothing changed yet, since some forms update after a short request.
+          since = Date.now() - lastActionAt
+          // A click can spend its entire feedback window waiting for the control to become actionable.
+          // The page may create its first live region only after the click is delivered.
+          const completedClickAt = this.completedClicks?.get(page)
+          const clickedAt = completedClickAt !== undefined ? this.lastClickAt.get(page) : undefined
+          const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
+          const slowClick = completedClickAt !== undefined && completedClickAt - lastActionAt >= ACTION_EFFECT_WAIT_MS
+          const confirmStatus =
+            clickedAt !== undefined &&
+            clickedAt >= lastActionAt &&
+            (slowClick || before.hasLiveRegion || after.hasLiveRegion) &&
+            (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS)) &&
+            before.url === after.url &&
+            before.dialogs.join('\n') === after.dialogs.join('\n')
+          const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
+          // When the DOM signature (or targeted child frame) already changed on a non-click action
+          // (fill, select, upload, check) and no live region or in-flight request is pending, the effect
+          // has already landed; skip sleeping out the rest of the 400ms no-change window.
+          // Clicks keep the full window unless a status/dialog/URL already appeared (parts.length > 0),
+          // because a button can change its own caption immediately and insert a status message ~240ms later.
+          const domAlreadyChanged =
+            !this.completedClicks?.has(page) &&
+            (Boolean(before.signature && before.signature !== after.signature) || frameSignatureChanged) &&
+            getNetworkActivity(page).inFlight === 0
+          if (remaining > 0 && (confirmStatus || (!parts.length && !domAlreadyChanged))) {
+            await sleep(remaining)
+            ;[after, frameSignatureChanged] = await Promise.all([
+              capturePageActionState(page).catch(() => undefined),
+              frameSignatureChanged ? Promise.resolve(true) : checkChildFramesChanged(page),
+            ])
+            if (!after) return undefined
+            parts = describeStateChange(before, after)
+          }
+          if (after.liveRegionBusy && clickedAt !== undefined) parts.push('live region is still busy')
+          parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
+          const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
+          if (bars) parts.push(bars)
+          // A submit or a button that did nothing at all: agents read on as if it had worked.
+          if (
+            !parts.length &&
+            !frameSignatureChanged &&
+            this.completedClicks?.has(page) &&
+            before.signature &&
+            before.signature === after.signature
+          ) {
+            parts.push('nothing on the page changed')
+          }
+          if (parts.length > 0) {
+            return `[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`
+          }
+          return undefined
+        }),
+      ),
+    ])
+    const lines: string[] = [...lostInputLines, ...heldMouseLines, ...undoneFillLines, ...pageLines.filter((line): line is string => Boolean(line))]
     return lines.length > 0 ? `${lines.join('\n')}\n` : ''
   }
 
@@ -1982,6 +2067,48 @@ export class PlaywrightExecutor {
             )
           })
         }
+        const shouldCacheSnapshot = !frame
+        const wantInlineStyles = shouldCacheSnapshot && !search && !locator
+        const requestedDetail = mode ?? (interactiveOnly ? 'legacy-interactive' : 'legacy-full')
+        const requestedKey = JSON.stringify([locator?.selector(), requestedDetail, maxDepth])
+        const currentDocGen = this.pageDocumentGenerations.get(resolvedPage) || 0
+        // Fast-path for unchanged diff snapshots: if the isolated-world MutationObserver recorded zero DOM/input
+        // changes since before the last full snapshot of this page (and there are no iframes/closed shadow roots,
+        // no busy indicators, and no in-flight network requests), skip full AX+DOM capture completely.
+        if (showDiffSinceLastCall && shouldCacheSnapshot && !locator && !frame && !search) {
+          const watchState = this.lastSnapshotWatch.get(resolvedPage)
+          const pageSnapshots = this.lastSnapshots.get(resolvedPage)
+          const cutAt = this.cutSnapshotKeys.get(resolvedPage)?.get(watchState?.snapshotKey ?? '')
+          const asksForMore = cutAt !== undefined && (maxChars === undefined || maxChars > cutAt)
+          if (
+            watchState &&
+            !watchState.hasFramesOrClosedShadow &&
+            watchState.requestedKey === requestedKey &&
+            watchState.url === resolvedPage.url() &&
+            watchState.documentGeneration === currentDocGen &&
+            !asksForMore &&
+            pageSnapshots?.has(watchState.snapshotKey) &&
+            resolvedPage.frames().length <= 1 &&
+            getNetworkActivity(resolvedPage).inFlight === 0
+          ) {
+            const currentWatch = await readSnapshotMutationWatch(resolvedPage, wantInlineStyles).catch(() => undefined)
+            if (currentWatch && !currentWatch.busy && currentWatch.version === watchState.version) {
+              const stylesBefore = this.snapshotStyles.get(resolvedPage)
+              const stylesNow = currentWatch.inlineStyles
+              if (stylesNow) this.snapshotStyles.set(resolvedPage, stylesNow)
+              const restyled = stylesBefore && stylesNow ? describeStyleChanges(stylesBefore, stylesNow) : ''
+              const savedFrameNotes = watchState.frameNotes
+              const boundedUrl = maxChars !== undefined ? shortenUrlForOutput(resolvedPage.url()) : resolvedPage.url()
+              const body = restyled
+                ? `No changes in the accessibility tree since last snapshot, but inline styles changed (a bar, slider or animation drawn with CSS): ${restyled}. Read such state with evaluate.`
+                : 'No changes since last snapshot. Use showDiffSinceLastCall: false to see full content.'
+              const budget =
+                maxChars === undefined ? undefined : Math.max(MIN_SNAPSHOT_MAX_CHARS, maxChars - (savedFrameNotes ? savedFrameNotes.length + 1 : 0))
+              const bounded = budget === undefined ? body : limitSnapshotOutput({ snapshot: body, maxChars: budget, condense: false })
+              return `URL: ${boundedUrl}\n${bounded}${savedFrameNotes ? `\n${savedFrameNotes}` : ''}`
+            }
+          }
+        }
         // goto(..., { waitUntil: 'domcontentloaded' }) returns on the empty shell of a single-page app.
         // A snapshot taken then would show a progress bar and cost the agent a second call.
         const navigatedAt = this.lastNavigationAt.get(resolvedPage)
@@ -1996,8 +2123,10 @@ export class PlaywrightExecutor {
           // view, and agents took a second one.
           await this.settlePage(resolvedPage, SNAPSHOT_AFTER_CLICK_MS)
         }
-        const shouldCacheSnapshot = !frame
-        const wantInlineStyles = shouldCacheSnapshot && !search && !locator
+        const wantMutationWatch = shouldCacheSnapshot && !locator && !frame && !search
+        const watchVersionPromise = wantMutationWatch
+          ? installSnapshotMutationWatch(resolvedPage).catch(() => undefined)
+          : Promise.resolve(undefined)
         // Start page DOM probes in parallel with getAriaSnapshot instead of blocking capture() on them.
         const pageProbePromise: Promise<{ frameNotes: string; inlineStyles?: Record<string, string> }> =
           !frame && mode !== undefined
@@ -2062,6 +2191,11 @@ export class PlaywrightExecutor {
             maxDepth,
             // A search must still find every option by its name.
             collapseOptions: !search && mode !== 'full',
+            // Re-filter in memory for short pages instead of running a second CDP capture round-trip.
+            autoCompactSmallPage:
+              mode === 'interactive' && options.mode === undefined && !locator
+                ? { maxControls: SMALL_PAGE_CONTROLS, maxTextLines: SMALL_PAGE_TEXT_LINES, minHiddenText: HIDDEN_TEXT_NOTE_MIN }
+                : undefined,
             reference: mode && mode !== 'full'
               ? (reference) => {
                   checkDocument()
@@ -2103,12 +2237,9 @@ export class PlaywrightExecutor {
             captured = await capture().catch(() => captured)
           }
         }
-        // A short page: its few lines of text (a code to type, a step title, a total) cost agents a second call
-        // in compact mode. Show them at once when they are few and no mode was asked for.
-        const hiddenLines = captured.hiddenText ?? 0
-        if (mode === 'interactive' && options.mode === undefined && !locator && captured.refs.length <= SMALL_PAGE_CONTROLS && hiddenLines <= SMALL_PAGE_TEXT_LINES && (hiddenLines >= HIDDEN_TEXT_NOTE_MIN || (hiddenLines > 0 && !captured.snapshot.trim()))) {
-          mode = 'compact'
-          captured = await capture().catch(() => captured)
+        // Apply effectiveMode if getAriaSnapshot auto-compacted a short page in memory.
+        if (captured.effectiveMode) {
+          mode = captured.effectiveMode
         }
         const { snapshot: rawSnapshot, refs, getSelectorForRef, hiddenText = 0 } = captured
         const snapshotStr = rawSnapshot.toWellFormed?.() ?? rawSnapshot
@@ -2158,8 +2289,21 @@ export class PlaywrightExecutor {
           }
         }
 
-        const probed = await pageProbePromise
+        const [probed, watchVersion] = await Promise.all([pageProbePromise, watchVersionPromise])
         frameNotes = probed.frameNotes
+        if (wantMutationWatch && watchVersion !== undefined) {
+          this.lastSnapshotWatch.set(resolvedPage, {
+            version: watchVersion,
+            requestedKey,
+            snapshotKey,
+            url: resolvedPage.url(),
+            documentGeneration: this.pageDocumentGenerations.get(resolvedPage) || 0,
+            frameNotes,
+            hasFramesOrClosedShadow: Boolean(captured.hasClosedShadow) || resolvedPage.frames().length > 1,
+          })
+        } else if (shouldCacheSnapshot && !search) {
+          this.lastSnapshotWatch.delete(resolvedPage)
+        }
         const stylesBefore = this.snapshotStyles.get(resolvedPage)
         const stylesNow =
           probed.inlineStyles ??
@@ -2903,6 +3047,7 @@ export class PlaywrightExecutor {
       this.navigatedPages = new Set()
       this.navigationStartHosts = new Map()
       this.actionStates = new Map()
+      this.actionFrameSignatures = new Map()
       this.inputChecks = new Map()
       this.completedClicks = new Map()
       this.readValues = []
@@ -3221,6 +3366,7 @@ export class PlaywrightExecutor {
       this.navigatedPages = null
       this.navigationStartHosts = null
       this.actionStates = null
+      this.actionFrameSignatures = null
       this.inputChecks = null
       this.completedClicks = null
       this.readValues = null

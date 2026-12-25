@@ -23,6 +23,10 @@ export interface CreateSmartDiffOptions {
 export function createSmartDiff(options: CreateSmartDiffOptions): SmartDiffResult {
   const { oldContent, newContent, threshold = 0.5, label = 'content' } = options
 
+  if (oldContent === newContent) {
+    return { type: 'no-change', content: newContent }
+  }
+
   const patch = structuredPatch(label, label, oldContent, newContent, 'previous', 'current', {
     context: 3,
   })

@@ -962,6 +962,7 @@ const READ_OWN_TIMEOUT_MS = 10000
 /** ...when an action on its page came at most this long before: a result after a click or a timer. */
 const READ_AFTER_ACTION_MS = 30000
 const lastPageAction = new WeakMap<object, number>()
+const settledPageAction = new WeakMap<object, number>()
 
 /** Requests of each page that are still loading, with when they started. */
 const pendingRequests = new WeakMap<Page, Map<unknown, number>>()
@@ -1240,12 +1241,18 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         }
         if (READ_METHODS.has(method)) {
           // A read right after a click got the page before it changed (a re-sorted table, a new view): let the
-          // page stop changing first, 1 s at most. Its value is kept for the error note if a later step fails.
-          const sinceAction = Date.now() - (lastPageAction.get(this.page()) ?? 0)
-          const settle =
-            sinceAction < READ_SETTLE_AFTER_ACTION_MS
-              ? evaluateIsolated({ target: this.page(), fn: waitForQuietDom, arg: READ_SETTLE_MAX_MS }).catch(() => {})
-              : Promise.resolve()
+          // page stop changing first, 1 s at most, once per action. Its value is kept for the error note if a later step fails.
+          const page = this.page()
+          const actionAt = lastPageAction.get(page) ?? 0
+          const sinceAction = Date.now() - actionAt
+          const needsSettle = actionAt > 0 && sinceAction < READ_SETTLE_AFTER_ACTION_MS && settledPageAction.get(page) !== actionAt
+          const settle = needsSettle
+            ? evaluateIsolated({ target: page, fn: waitForQuietDom, arg: READ_SETTLE_MAX_MS })
+                .then(() => {
+                  if (lastPageAction.get(page) === actionAt) settledPageAction.set(page, actionAt)
+                })
+                .catch(() => {})
+            : Promise.resolve()
           return settle.then(() => runStopped()).then(async (value) => {
             notifyAction(this.page(), 'readValue', [String(this), method, value]).catch(() => {})
             // innerText and textContent leave out text inside shadow roots: a greeting or a counter drawn in one
@@ -1269,7 +1276,10 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         const stopped = stopEarly(this, call, asked, method, () => own.abort(new Error('stopped: missing control')), forced, method === 'selectOption' ? args[0] : undefined)
         // An action that went through: a read with a long timeout right after it waits for its result.
         if (/^(click|dblclick|press|check|uncheck|setChecked|selectOption|fill)$/.test(method)) {
-          stopped.then(() => lastPageAction.set(this.page(), Date.now()), () => {})
+          stopped.then(() => {
+            const page = this.page()
+            lastPageAction.set(page, Math.max(Date.now(), (lastPageAction.get(page) ?? 0) + 1))
+          }, () => {})
         }
         return stopped
       }
