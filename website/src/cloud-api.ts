@@ -17,6 +17,18 @@ import { getDb, requireOrgSession } from './db.ts'
 import { BrowserUseClient, BrowserUseApiError } from './lib/browser-use.ts'
 import type { BrowserSession } from './lib/browser-use.ts'
 import { ACTIVE_SUBSCRIPTION_STATUSES } from './lib/billing-rules.ts'
+import {
+  PENDING_PREFIX,
+  PENDING_STALE_MS,
+  isPendingSessionId,
+  parseCostToCents,
+  runBatchIfNotEmpty,
+  buildPeriodRolloverStatement,
+  buildOrgCostDeltaStatement,
+  orderCandidateSlots,
+  type BatchStatement,
+  type WebsiteDb,
+} from './lib/cloud-billing.ts'
 
 function getBrowserUse() {
   return new BrowserUseClient({ apiKey: env.BROWSER_USE_API_KEY as string })
@@ -33,12 +45,23 @@ const MIN_CREATE_INTERVAL_MS = 10_000
  *  allows up to 240 but we cap lower to limit cost exposure. */
 const MAX_TIMEOUT_MINUTES = 60
 
-const PENDING_PREFIX = 'pending-'
-/** Placeholder rows older than 2 minutes are considered stale (VM creation
- *  should complete in under 60s). Fresh ones are counted as occupied slots. */
-const PENDING_STALE_MS = 2 * 60_000
-
 // ── Types ───────────────────────────────────────────────────────────
+
+type CloudSessionRow = typeof schema.cloudSession.$inferSelect
+
+interface InspectedSession {
+  row: CloudSessionRow
+  vm: BrowserSession
+}
+
+interface OrgSessionsInspection {
+  active: InspectedSession[]
+  stopped: InspectedSession[]
+  deadIds: string[]
+  occupiedSlots: Set<number>
+  freshPendingCount: number
+  transientUnknownCount: number
+}
 
 interface CloudSessionStatus {
   cloudSessionId: string
@@ -68,23 +91,129 @@ function isUniqueConstraintError(cause: unknown): boolean {
   return message.includes('UNIQUE constraint failed') || message.includes('SQLITE_CONSTRAINT_UNIQUE')
 }
 
-function isPendingRow(row: typeof schema.cloudSession.$inferSelect): boolean {
-  return row.browserUseSessionId.startsWith(PENDING_PREFIX)
+/** Inspect all org cloud_session rows against Browser Use without touching D1
+ *  (0 D1 round trips). Classifies pending placeholders, active VMs, stopped VMs,
+ *  confirmed-dead rows (404/400), and transient API errors. */
+async function inspectOrgSessions(
+  rows: CloudSessionRow[],
+  bu: BrowserUseClient,
+  now = Date.now(),
+): Promise<OrgSessionsInspection> {
+  const active: InspectedSession[] = []
+  const stopped: InspectedSession[] = []
+  const deadIds: string[] = []
+  const occupiedSlots = new Set<number>()
+  let freshPendingCount = 0
+  let transientUnknownCount = 0
+
+  const nonPending: CloudSessionRow[] = []
+  for (const row of rows) {
+    if (isPendingSessionId(row.browserUseSessionId)) {
+      if (now - row.createdAt < PENDING_STALE_MS) {
+        freshPendingCount++
+        occupiedSlots.add(row.slotIndex)
+      } else {
+        deadIds.push(row.id)
+      }
+    } else {
+      nonPending.push(row)
+    }
+  }
+
+  const results = await Promise.all(
+    nonPending.map(async (row) => {
+      try {
+        const vm = await bu.getBrowser(row.browserUseSessionId)
+        return { row, vm, err: null as unknown }
+      } catch (err) {
+        return { row, vm: null as BrowserSession | null, err }
+      }
+    }),
+  )
+
+  for (const { row, vm, err } of results) {
+    if (vm) {
+      if (vm.status === 'active') {
+        active.push({ row, vm })
+        occupiedSlots.add(row.slotIndex)
+      } else {
+        stopped.push({ row, vm })
+        deadIds.push(row.id)
+      }
+    } else if (err instanceof BrowserUseApiError && (err.status === 404 || err.status === 400)) {
+      deadIds.push(row.id)
+    } else {
+      // Transient error (500, 429, network): leave row intact and skip its slot
+      occupiedSlots.add(row.slotIndex)
+      transientUnknownCount++
+    }
+  }
+
+  return { active, stopped, deadIds, occupiedSlots, freshPendingCount, transientUnknownCount }
+}
+
+/** Build ordered D1 batch statements for period rollover, stopped-session cost
+ *  deltas, and dead session deletion. Cost deltas must precede deletions so
+ *  the SQLite subquery reads each session's pre-delete watermark. */
+function buildCleanupStatements(
+  db: WebsiteDb,
+  {
+    orgId,
+    stopped,
+    deadIds,
+    periodRolloverStart = null,
+    now = Date.now(),
+  }: {
+    orgId: string
+    stopped: InspectedSession[]
+    deadIds: string[]
+    periodRolloverStart?: number | null
+    now?: number
+  },
+): BatchStatement[] {
+  const statements: BatchStatement[] = []
+  if (periodRolloverStart != null) {
+    statements.push(
+      buildPeriodRolloverStatement(db, { orgId, subscriptionPeriodStart: periodRolloverStart, now }),
+    )
+  }
+  for (const { row, vm } of stopped) {
+    const costStmt = buildOrgCostDeltaStatement(db, {
+      orgId,
+      sessionId: row.id,
+      observedProxyCents: parseCostToCents(vm.proxyCost),
+      observedBrowserCents: parseCostToCents(vm.browserCost),
+      now,
+    })
+    if (costStmt) {
+      statements.push(costStmt)
+    }
+  }
+  if (deadIds.length > 0) {
+    const uniqueIds = [...new Set(deadIds)]
+    statements.push(
+      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, uniqueIds)),
+    )
+  }
+  return statements
 }
 
 /** Claim the first available slot by inserting a placeholder row.
  *  The UNIQUE(orgId, slotIndex) constraint makes this atomic: only one
- *  concurrent request can own each slot. Returns null if all slots taken. */
+ *  concurrent request can own each slot. Tries unoccupied indices first so
+ *  uncontended claims take 1 D1 round trip. Returns null if all slots taken. */
 async function claimSlot({
   orgId,
   maxSessions,
+  occupiedSlots,
 }: {
   orgId: string
   maxSessions: number
-}): Promise<typeof schema.cloudSession.$inferSelect | null> {
+  occupiedSlots: ReadonlySet<number>
+}): Promise<CloudSessionRow | null> {
   const db = getDb()
   const placeholderId = `${PENDING_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  for (let slotIndex = 1; slotIndex <= maxSessions; slotIndex++) {
+  for (const slotIndex of orderCandidateSlots(maxSessions, occupiedSlots)) {
     try {
       const [row] = await db
         .insert(schema.cloudSession)
@@ -99,112 +228,13 @@ async function claimSlot({
   return null
 }
 
-/** Parse Browser Use cost string (e.g. "0.05") to integer cents. */
-function parseCostToCents(cost: string): number {
-  const parsed = parseFloat(cost)
-  if (Number.isNaN(parsed)) return 0
-  return Math.round(parsed * 100)
-}
-
-/** Record final cost deltas for a session being removed, then delete the row.
- *  Atomically increments org proxy and browser spend by their respective deltas.
- *  If no BU session data is available (e.g. VM already gone), skips cost updates. */
-async function recordFinalCostAndDelete({
-  cloudSession,
-  buSession,
-  orgId,
-}: {
-  cloudSession: typeof schema.cloudSession.$inferSelect
-  buSession: BrowserSession | null
-  orgId: string
-}): Promise<void> {
-  const db = getDb()
-  const proxyDelta = buSession
-    ? Math.max(0, parseCostToCents(buSession.proxyCost) - cloudSession.lastProxyCostCents)
-    : 0
-  const browserDelta = buSession
-    ? Math.max(0, parseCostToCents(buSession.browserCost) - cloudSession.lastBrowserCostCents)
-    : 0
-
-  if (proxyDelta > 0 || browserDelta > 0) {
-    // Atomic increment + delete in one batch to avoid partial state
-    await db.batch([
-      db.update(schema.org)
-        .set({
-          ...(proxyDelta > 0 ? { proxySpendCents: orm.sql`${schema.org.proxySpendCents} + ${proxyDelta}` } : {}),
-          ...(browserDelta > 0 ? { browserSpendCents: orm.sql`${schema.org.browserSpendCents} + ${browserDelta}` } : {}),
-          updatedAt: Date.now(),
-        })
-        .where(orm.eq(schema.org.id, orgId)),
-      db.delete(schema.cloudSession)
-        .where(orm.eq(schema.cloudSession.id, cloudSession.id)),
-    ])
-  } else {
-    await db.delete(schema.cloudSession)
-      .where(orm.eq(schema.cloudSession.id, cloudSession.id))
-  }
-}
-
-/** Check if a cloud session's BU VM is still alive. Returns null if dead.
- *  On confirmed 404 or 400 (invalid ID): marks as dead for cleanup.
- *  On transient errors (500, network): leaves the row for next cron/status retry. */
-async function resolveActiveSession(
-  row: typeof schema.cloudSession.$inferSelect,
-  bu: BrowserUseClient,
-  deadIds: string[],
-): Promise<BrowserSession | null> {
-  try {
-    const vm = await bu.getBrowser(row.browserUseSessionId)
-    if (vm.status === 'active') {
-      return vm
-    }
-    // VM is stopped — record final cost and mark as dead
-    await recordFinalCostAndDelete({ cloudSession: row, buSession: vm, orgId: row.orgId })
-    deadIds.push(row.id)
-    return null
-  } catch (err) {
-    // Treat 404 (VM gone) and 400 (malformed ID, e.g. legacy pending-* rows)
-    // as dead. Transient errors (500, rate limit, network) leave the row
-    // intact so the next check can retry.
-    if (err instanceof BrowserUseApiError && (err.status === 404 || err.status === 400)) {
-      deadIds.push(row.id)
-    }
-    return null
-  }
-}
-
-/** Check if a cloud session row represents an occupied slot.
- *  Pending rows younger than PENDING_STALE_MS count as occupied.
- *  Stale pending rows are pushed into deadIds for batch cleanup. */
-function checkSlotOccupied(
-  row: typeof schema.cloudSession.$inferSelect,
-  deadIds: string[],
-): 'occupied' | 'dead' | 'needs-api-check' {
-  if (isPendingRow(row)) {
-    if (Date.now() - row.createdAt < PENDING_STALE_MS) {
-      return 'occupied'
-    }
-    deadIds.push(row.id)
-    return 'dead'
-  }
-  return 'needs-api-check'
-}
-
-/** Delete dead cloud session rows in one statement. Idempotent: concurrent
- *  requests deleting the same row is safe (DELETE by PK is a no-op if gone). */
-async function cleanupDeadSessions(deadIds: string[]): Promise<void> {
-  if (deadIds.length === 0) return
-  const db = getDb()
-  const uniqueIds = [...new Set(deadIds)]
-  await db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, uniqueIds))
-}
-
 // ── Sub-app ─────────────────────────────────────────────────────────
 
 export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
 
   // ── GET /api/cloud/status ───────────────────────────────────────
   // Returns org's active cloud sessions with their VM status.
+  // D1 round trips (excluding auth): 1 read + 0 writes when healthy (or 1 batch write if stopped/stale sessions need cleanup).
   .get('/status', async ({ request }) => {
     const { org } = await requireOrgSession(request)
     const db = getDb()
@@ -215,44 +245,21 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
       orderBy: { createdAt: 'asc' },
     })
 
-    // Check each non-pending session against BU API in parallel, collecting
-    // dead IDs for a single batch-delete at the end.
-    const deadIds: string[] = []
-    const nonPending = sessions.filter((row) => {
-      if (isPendingRow(row)) {
-        if (Date.now() - row.createdAt >= PENDING_STALE_MS) {
-          deadIds.push(row.id)
-        }
-        return false
-      }
-      return true
-    })
-    const vmResults = await Promise.all(
-      nonPending.map((row) => {
-        return resolveActiveSession(row, bu, deadIds)
-      }),
-    )
+    const { active, stopped, deadIds } = await inspectOrgSessions(sessions, bu)
 
-    const result: CloudSessionStatus[] = []
-    for (let i = 0; i < nonPending.length; i++) {
-      const row = nonPending[i]!
-      const vm = vmResults[i]
-      if (vm) {
-        result.push({
-          cloudSessionId: row.id,
-          browserUseSessionId: row.browserUseSessionId,
-          index: row.slotIndex,
-          createdAt: row.createdAt,
-          status: vm.status,
-          cdpUrl: vm.cdpUrl,
-          liveUrl: vm.cdpUrl ? buildLiveUrl(vm.cdpUrl) : null,
-          timeoutAt: vm.timeoutAt,
-        })
-      }
-    }
+    // Single batch for all stopped session costs + dead/stale deletions (0 writes if healthy)
+    await runBatchIfNotEmpty(db, buildCleanupStatements(db, { orgId: org.id, stopped, deadIds }))
 
-    // Batch-delete all dead/stale sessions in one D1 call
-    await cleanupDeadSessions(deadIds)
+    const result: CloudSessionStatus[] = active.map(({ row, vm }) => ({
+      cloudSessionId: row.id,
+      browserUseSessionId: row.browserUseSessionId,
+      index: row.slotIndex,
+      createdAt: row.createdAt,
+      status: vm.status,
+      cdpUrl: vm.cdpUrl,
+      liveUrl: vm.cdpUrl ? buildLiveUrl(vm.cdpUrl) : null,
+      timeoutAt: vm.timeoutAt,
+    }))
 
     return { sessions: result }
   })
@@ -260,6 +267,7 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
   // ── POST /api/cloud/connect ─────────────────────────────────────
   // Create a new Browser Use VM for the org.
   // Returns the cdpUrl for direct CDP connection.
+  // D1 round trips (excluding auth): 3 D1 round trips in common case (1 batch read + 1 slot claim insert + 1 post-create batch update), or 4 when rolling over period / cleaning stopped sessions.
   .route({
     method: 'POST',
     path: '/connect',
@@ -314,26 +322,39 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
         )
       }
 
+      const {
+        active,
+        stopped,
+        deadIds,
+        occupiedSlots,
+        freshPendingCount,
+      } = await inspectOrgSessions(dbSessions, bu)
+
       // Detect billing period rollover and reset spend if needed.
-      // This also handles the case where all sessions were killed by the cron
-      // (no active sessions = cron returns early = period never resets).
-      // Without this, the org would be permanently blocked after a period ends.
+      // Also record newly discovered stopped-session costs and clean up dead
+      // rows in at most 1 D1 batch round trip before enforcing budgets.
       const periodRolledOver = activeSub.currentPeriodStart != null
         && orgRow?.spendPeriodStart !== activeSub.currentPeriodStart
-      let proxySpendCents = orgRow?.proxySpendCents ?? 0
-      let browserSpendCents = orgRow?.browserSpendCents ?? 0
-      if (periodRolledOver) {
-        proxySpendCents = 0
-        browserSpendCents = 0
-        await db.update(schema.org)
-          .set({
-            proxySpendCents: 0,
-            browserSpendCents: 0,
-            spendPeriodStart: activeSub.currentPeriodStart,
-            updatedAt: Date.now(),
-          })
-          .where(orm.eq(schema.org.id, org.id))
+
+      let stoppedProxyDelta = 0
+      let stoppedBrowserDelta = 0
+      for (const { row, vm } of stopped) {
+        stoppedProxyDelta += Math.max(0, parseCostToCents(vm.proxyCost) - row.lastProxyCostCents)
+        stoppedBrowserDelta += Math.max(0, parseCostToCents(vm.browserCost) - row.lastBrowserCostCents)
       }
+
+      await runBatchIfNotEmpty(
+        db,
+        buildCleanupStatements(db, {
+          orgId: org.id,
+          stopped,
+          deadIds,
+          periodRolloverStart: periodRolledOver ? activeSub.currentPeriodStart! : null,
+        }),
+      )
+
+      const proxySpendCents = (periodRolledOver ? 0 : (orgRow?.proxySpendCents ?? 0)) + stoppedProxyDelta
+      const browserSpendCents = (periodRolledOver ? 0 : (orgRow?.browserSpendCents ?? 0)) + stoppedBrowserDelta
 
       // Block new sessions if org exceeded either budget
       if (orgRow && proxySpendCents >= orgRow.proxyBudgetCents) {
@@ -354,27 +375,7 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
       }
 
       const maxSessions = activeSub.quantity
-      // Check each session, collecting dead IDs for batch cleanup.
-      // BU API checks run in parallel; stale pending rows are detected locally.
-      const deadIds: string[] = []
-      let freshPendingCount = 0
-      const buCheckRows: typeof dbSessions = []
-      for (const row of dbSessions) {
-        const status = checkSlotOccupied(row, deadIds)
-        if (status === 'occupied') {
-          freshPendingCount++
-        } else if (status === 'needs-api-check') {
-          buCheckRows.push(row)
-        }
-      }
-      const buResults = await Promise.all(
-        buCheckRows.map((row) => {
-          return resolveActiveSession(row, bu, deadIds)
-        }),
-      )
-      await cleanupDeadSessions(deadIds)
-      const buOccupied = buResults.filter(Boolean).length
-      const activeCount = freshPendingCount + buOccupied
+      const activeCount = freshPendingCount + active.length
 
       if (activeCount >= maxSessions) {
         throw json(
@@ -387,7 +388,7 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
 
       // Claim a slot BEFORE creating the paid VM to prevent concurrent
       // requests from flooding Browser Use with wasted VMs.
-      const cloudSession = await claimSlot({ orgId: org.id, maxSessions })
+      const cloudSession = await claimSlot({ orgId: org.id, maxSessions, occupiedSlots })
       if (!cloudSession) {
         throw json(
           { error: `Cloud session limit reached. Stop an existing session or upgrade your subscription quantity.` },
@@ -421,15 +422,29 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
 
       // Update placeholder with real BU session ID and record creation
       // timestamp for rate limiting in one batch (no extra D1 round trip).
-      const [updateResult] = await db.batch([
-        db.update(schema.cloudSession)
-          .set({ browserUseSessionId: vm.id })
+      let updateResult: CloudSessionRow[]
+      try {
+        ;[updateResult] = await db.batch([
+          db.update(schema.cloudSession)
+            .set({ browserUseSessionId: vm.id })
+            .where(
+              orm.and(
+                orm.eq(schema.cloudSession.id, cloudSession.id),
+                orm.eq(schema.cloudSession.browserUseSessionId, cloudSession.browserUseSessionId),
+              ),
+            )
+            .returning(),
+          db.update(schema.org)
+            .set({ lastCloudCreateAt: Date.now(), updatedAt: Date.now() })
+            .where(orm.eq(schema.org.id, org.id)),
+        ])
+      } catch (cause) {
+        await bu.stopBrowser(vm.id).catch(() => {})
+        await db.delete(schema.cloudSession)
           .where(orm.eq(schema.cloudSession.id, cloudSession.id))
-          .returning(),
-        db.update(schema.org)
-          .set({ lastCloudCreateAt: Date.now(), updatedAt: Date.now() })
-          .where(orm.eq(schema.org.id, org.id)),
-      ])
+          .catch(() => {})
+        throw new Error('Failed to record cloud browser session', { cause })
+      }
 
       if (!updateResult.length) {
         // Placeholder was deleted by concurrent stale cleanup; stop the VM.
@@ -448,6 +463,7 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
 
   // ── POST /api/cloud/disconnect ──────────────────────────────────
   // Stop a cloud browser VM.
+  // D1 round trips (excluding auth): 1 read + 1 batch write (or 1 delete when cost is 0 / pending).
   .route({
     method: 'POST',
     path: '/disconnect',
@@ -468,6 +484,13 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
         throw json({ error: 'cloud session not found' }, { status: 404 })
       }
 
+      // Pending placeholder has no BU VM yet — skip BU API calls and delete row
+      if (isPendingSessionId(cloudSession.browserUseSessionId)) {
+        await db.delete(schema.cloudSession)
+          .where(orm.eq(schema.cloudSession.id, cloudSession.id))
+        return { ok: true }
+      }
+
       // Stop the BU VM and capture final cost before deleting the row.
       // stopBrowser returns the final session state including costs.
       let buSession: BrowserSession | null = null
@@ -482,8 +505,19 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
         }
       }
 
-      // Record final cost delta and delete the session row
-      await recordFinalCostAndDelete({ cloudSession, buSession, orgId: org.id })
+      // Atomic conditional final cost delta + row deletion so concurrent
+      // /disconnect, /status, or cron calls never double-charge.
+      const costStmt = buSession
+        ? buildOrgCostDeltaStatement(db, {
+            orgId: org.id,
+            sessionId: cloudSession.id,
+            observedProxyCents: parseCostToCents(buSession.proxyCost),
+            observedBrowserCents: parseCostToCents(buSession.browserCost),
+          })
+        : null
+      const deleteStmt = db.delete(schema.cloudSession)
+        .where(orm.eq(schema.cloudSession.id, cloudSession.id))
+      await runBatchIfNotEmpty(db, costStmt ? [costStmt, deleteStmt] : [deleteStmt])
 
       return { ok: true }
     },

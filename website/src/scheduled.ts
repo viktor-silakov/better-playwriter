@@ -1,12 +1,16 @@
 // Cron handler that enforces per-org proxy and browser spend budgets.
-// Runs every minute. Does 1 D1 read + 1 batch write per invocation.
+// Runs every minute.
+//
+// D1 round trips: 1 D1 read + 0 writes when idle, 1 batch write for
+// cost/cleanup updates, + 1 batch write only when active VMs are terminated
+// over budget.
 //
 // Flow:
-//   1. Single query: all active cloud_session rows with org spend/budget
-//   2. Parallel Browser Use API calls to read costs per session
-//   3. Compute deltas (current cost - last known cost) for proxy and browser separately
-//   4. Single batch write: update session costs + org cumulative spend
-//   5. If any org exceeds budget or has no subscription: stop VMs + delete rows
+//   1. Single query: non-pending or stale pending cloud_session rows with org + subscription
+//   2. Parallel Browser Use API calls for real sessions (0 calls for stale pending rows)
+//   3. Build race-safe statements: period rollovers, org cost deltas, active watermarks, dead deletions
+//   4. Execute single batch write (no-op if empty)
+//   5. Terminate active VMs for unsubscribed/over-budget orgs, keeping rows on transient stop failures
 //
 // Budget resets each billing period: when subscription.currentPeriodStart
 // changes (new month), both spend counters reset to 0.
@@ -18,27 +22,92 @@ import * as orm from 'drizzle-orm'
 import * as schema from 'db/schema'
 import { getDb } from './db.ts'
 import { BrowserUseClient, BrowserUseApiError } from './lib/browser-use.ts'
+import type { BrowserSession } from './lib/browser-use.ts'
 import { ACTIVE_SUBSCRIPTION_STATUSES } from './lib/billing-rules.ts'
+import {
+  PENDING_PREFIX,
+  PENDING_STALE_MS,
+  isPendingSessionId,
+  parseCostToCents,
+  runBatchIfNotEmpty,
+  buildPeriodRolloverStatement,
+  buildOrgCostDeltaStatement,
+  buildSessionWatermarkStatement,
+  type BatchStatement,
+} from './lib/cloud-billing.ts'
 
 function getBrowserUse() {
   return new BrowserUseClient({ apiKey: env.BROWSER_USE_API_KEY as string })
 }
 
-/** Parse Browser Use cost string (e.g. "0.05") to integer cents. */
-function parseCostToCents(cost: string): number {
-  const parsed = parseFloat(cost)
-  if (Number.isNaN(parsed)) return 0
-  return Math.round(parsed * 100)
+interface InspectedSession {
+  id: string
+  buSessionId: string
+  isActive: boolean
+  currentProxyCents: number
+  prevProxyCostCents: number
+  currentBrowserCents: number
+  prevBrowserCostCents: number
 }
 
+interface OrgBudgetGroup {
+  proxyDeltaCents: number
+  browserDeltaCents: number
+  proxySpendCents: number
+  proxyBudgetCents: number
+  browserSpendCents: number
+  browserBudgetCents: number
+  spendPeriodStart: number | null
+  subscriptionPeriodStart: number | null
+  hasActiveSubscription: boolean
+  sessions: InspectedSession[]
+}
+
+interface KillTarget {
+  id: string
+  buSessionId: string
+  orgId: string
+  currentProxyCents: number
+  currentBrowserCents: number
+}
+
+async function stopAndConfirmSession(
+  bu: BrowserUseClient,
+  target: KillTarget,
+): Promise<{ confirmed: true; target: KillTarget; stoppedVm: BrowserSession | null } | { confirmed: false }> {
+  try {
+    const stoppedVm = await bu.stopBrowser(target.buSessionId)
+    return { confirmed: true, target, stoppedVm }
+  } catch (err) {
+    if (err instanceof BrowserUseApiError && (err.status === 404 || err.status === 400)) {
+      return { confirmed: true, target, stoppedVm: null }
+    }
+    try {
+      const vm = await bu.getBrowser(target.buSessionId)
+      if (vm.status !== 'active') {
+        return { confirmed: true, target, stoppedVm: vm }
+      }
+      // Still active — keep cloud_session so the next cron tick retries stopBrowser
+      return { confirmed: false }
+    } catch (getErr) {
+      if (getErr instanceof BrowserUseApiError && (getErr.status === 404 || getErr.status === 400)) {
+        return { confirmed: true, target, stoppedVm: null }
+      }
+      // Transient failure — keep cloud_session so the next cron tick retries stopBrowser
+      return { confirmed: false }
+    }
+  }
+}
+
+// D1 round trips: 1 D1 read + 0 writes when idle, 1 batch write for cost/cleanup updates, + 1 batch write only when active VMs are terminated over budget.
 export async function enforceProxyBudgets(): Promise<void> {
   const db = getDb()
   const bu = getBrowserUse()
+  const now = Date.now()
 
-  // 1. Single D1 read: all cloud sessions joined with org + subscription data.
-  //    LEFT JOIN subscription so we can detect orgs without active subscriptions.
-  //    Skip pending placeholder rows (they have no real BU VM yet).
-  const rows = await db
+  // 1. Single D1 read: non-pending cloud sessions OR stale pending placeholders,
+  //    joined with org + active subscription data.
+  const rawRows = await db
     .select({
       session: schema.cloudSession,
       orgId: schema.org.id,
@@ -57,51 +126,61 @@ export async function enforceProxyBudgets(): Promise<void> {
       orm.inArray(schema.subscription.status, [...ACTIVE_SUBSCRIPTION_STATUSES]),
     ))
     .where(
-      // Skip pending placeholder rows (they have no real BU VM yet)
-      orm.not(orm.like(schema.cloudSession.browserUseSessionId, 'pending-%')),
+      orm.or(
+        orm.not(orm.like(schema.cloudSession.browserUseSessionId, `${PENDING_PREFIX}%`)),
+        orm.lte(schema.cloudSession.createdAt, now - PENDING_STALE_MS),
+      ),
     )
 
-  if (rows.length === 0) return
+  if (rawRows.length === 0) return
 
-  // 2. Parallel BU API calls to get current costs per session.
-  //    Use allSettled so one failure doesn't block the rest.
+  // Deduplicate joined rows by cloud_session.id in case an org has multiple
+  // active subscription rows, preferring non-null status / latest period start.
+  type JoinedRow = (typeof rawRows)[number]
+  const rowsBySessionId = new Map<string, JoinedRow>()
+  for (const raw of rawRows) {
+    const existing = rowsBySessionId.get(raw.session.id)
+    if (!existing) {
+      rowsBySessionId.set(raw.session.id, raw)
+      continue
+    }
+    const preferIncomingStatus = existing.subscriptionStatus == null && raw.subscriptionStatus != null
+    const sameStatusPresence = (existing.subscriptionStatus != null) === (raw.subscriptionStatus != null)
+    const incomingPeriod = raw.subscriptionPeriodStart ?? -1
+    const existingPeriod = existing.subscriptionPeriodStart ?? -1
+    if (preferIncomingStatus || (sameStatusPresence && incomingPeriod > existingPeriod)) {
+      rowsBySessionId.set(raw.session.id, raw)
+    }
+  }
+  const rows = [...rowsBySessionId.values()]
+
+  // 2. Separate stale pending placeholders (0 BU API calls) and inspect real
+  //    VMs in parallel. Use allSettled so one failure doesn't block the rest.
+  const deadSessionIds: string[] = []
+  const realRows: JoinedRow[] = []
+  for (const row of rows) {
+    if (isPendingSessionId(row.session.browserUseSessionId)) {
+      deadSessionIds.push(row.session.id)
+    } else {
+      realRows.push(row)
+    }
+  }
+
   const buResults = await Promise.allSettled(
-    rows.map((row) => {
+    realRows.map((row) => {
       return bu.getBrowser(row.session.browserUseSessionId)
     }),
   )
 
   // 3. Compute per-session deltas and group by org.
-  const orgDeltas = new Map<string, {
-    proxyDeltaCents: number
-    browserDeltaCents: number
-    proxySpendCents: number
-    proxyBudgetCents: number
-    browserSpendCents: number
-    browserBudgetCents: number
-    spendPeriodStart: number | null
-    subscriptionPeriodStart: number | null
-    hasActiveSubscription: boolean
-    sessionUpdates: Array<{
-      id: string
-      buSessionId: string
-      newProxyCostCents: number
-      prevProxyCostCents: number
-      newBrowserCostCents: number
-      prevBrowserCostCents: number
-    }>
-    killSessionIds: string[]
-  }>()
+  const orgGroups = new Map<string, OrgBudgetGroup>()
 
-  const deadSessionIds: string[] = []
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]!
+  for (let i = 0; i < realRows.length; i++) {
+    const row = realRows[i]!
     const result = buResults[i]!
 
-    // BU API failed. Treat 404 and 400 (malformed ID) as dead.
-    // Transient errors (500, rate limit, network) leave the row intact
-    // so the next cron tick can retry.
+    // Treat 404 and 400 (malformed ID) as dead. Transient errors (500, 429,
+    // network) leave the row intact so the next cron tick can retry.
     if (result.status === 'rejected') {
       const err = result.reason
       if (err instanceof BrowserUseApiError && (err.status === 404 || err.status === 400)) {
@@ -110,19 +189,19 @@ export async function enforceProxyBudgets(): Promise<void> {
       continue
     }
 
-    // Parse costs even for stopped VMs so we capture the final spend
-    // between the last cron tick and when the session ended.
+    // Parse costs even for stopped VMs so we capture final spend since last tick.
     const vm = result.value
     const currentProxyCents = parseCostToCents(vm.proxyCost)
     const currentBrowserCents = parseCostToCents(vm.browserCost)
     const proxyDelta = Math.max(0, currentProxyCents - row.session.lastProxyCostCents)
     const browserDelta = Math.max(0, currentBrowserCents - row.session.lastBrowserCostCents)
+    const isActive = vm.status === 'active'
 
-    if (vm.status !== 'active') {
+    if (!isActive) {
       deadSessionIds.push(row.session.id)
     }
 
-    let orgEntry = orgDeltas.get(row.orgId)
+    let orgEntry = orgGroups.get(row.orgId)
     if (!orgEntry) {
       orgEntry = {
         proxyDeltaCents: 0,
@@ -134,148 +213,158 @@ export async function enforceProxyBudgets(): Promise<void> {
         spendPeriodStart: row.spendPeriodStart,
         subscriptionPeriodStart: row.subscriptionPeriodStart,
         hasActiveSubscription: row.subscriptionStatus != null,
-        sessionUpdates: [],
-        killSessionIds: [],
+        sessions: [],
       }
-      orgDeltas.set(row.orgId, orgEntry)
+      orgGroups.set(row.orgId, orgEntry)
     }
 
     orgEntry.proxyDeltaCents += proxyDelta
     orgEntry.browserDeltaCents += browserDelta
-    orgEntry.sessionUpdates.push({
+    orgEntry.sessions.push({
       id: row.session.id,
       buSessionId: row.session.browserUseSessionId,
-      newProxyCostCents: currentProxyCents,
+      isActive,
+      currentProxyCents,
       prevProxyCostCents: row.session.lastProxyCostCents,
-      newBrowserCostCents: currentBrowserCents,
+      currentBrowserCents,
       prevBrowserCostCents: row.session.lastBrowserCostCents,
     })
   }
 
-  // 4. Build batch writes: update session costs + org spend.
-  //    Detect orgs over budget or without subscription and queue termination.
-  //
-  //    Uses atomic SQL increments for org spend to avoid race conditions
-  //    if two cron invocations overlap. The session baseline update uses a
-  //    conditional WHERE to prevent double-counting: if another invocation
-  //    already advanced the baseline, our update is a no-op.
-  const statements: Parameters<typeof db.batch>[0] = []
+  // 4. Build race-safe D1 statements in transaction order:
+  //    (1) period rollovers -> (2) org cost deltas -> (3) active watermarks -> (4) dead deletions
+  const rolloverStatements: BatchStatement[] = []
+  const costDeltaStatements: BatchStatement[] = []
+  const watermarkStatements: BatchStatement[] = []
+  const sessionsToKill: KillTarget[] = []
 
-  for (const [orgId, entry] of orgDeltas) {
-    // Detect billing period rollover: if the subscription's currentPeriodStart
-    // differs from the org's stored spendPeriodStart, a new billing cycle
-    // started. Reset cumulative spend to 0 and start fresh.
+  for (const [orgId, entry] of orgGroups) {
     const periodRolledOver = entry.subscriptionPeriodStart != null
       && entry.spendPeriodStart !== entry.subscriptionPeriodStart
 
     if (periodRolledOver) {
-      // Reset both spend counters for new billing period, then add this tick's deltas
-      statements.push(
-        db.update(schema.org)
-          .set({
-            proxySpendCents: entry.proxyDeltaCents,
-            browserSpendCents: entry.browserDeltaCents,
-            spendPeriodStart: entry.subscriptionPeriodStart,
-            updatedAt: Date.now(),
-          })
-          .where(orm.eq(schema.org.id, orgId)),
-      )
-    } else {
-      // Atomic increments: safe against overlapping cron invocations.
-      const setFields: Record<string, unknown> = { updatedAt: Date.now() }
-      if (entry.proxyDeltaCents > 0) {
-        setFields.proxySpendCents = orm.sql`${schema.org.proxySpendCents} + ${entry.proxyDeltaCents}`
-      }
-      if (entry.browserDeltaCents > 0) {
-        setFields.browserSpendCents = orm.sql`${schema.org.browserSpendCents} + ${entry.browserDeltaCents}`
-      }
-      if (entry.proxyDeltaCents > 0 || entry.browserDeltaCents > 0) {
-        statements.push(
-          db.update(schema.org)
-            .set(setFields)
-            .where(orm.eq(schema.org.id, orgId)),
-        )
-      }
-    }
-
-    // Conditionally update session baselines: only advance if the baseline
-    // hasn't already been updated by a concurrent cron run. The WHERE clause
-    // on both previous values ensures we don't overwrite values that another
-    // invocation already advanced.
-    for (const su of entry.sessionUpdates) {
-      statements.push(
-        db.update(schema.cloudSession)
-          .set({
-            lastProxyCostCents: su.newProxyCostCents,
-            lastBrowserCostCents: su.newBrowserCostCents,
-          })
-          .where(orm.and(
-            orm.eq(schema.cloudSession.id, su.id),
-            orm.eq(schema.cloudSession.lastProxyCostCents, su.prevProxyCostCents),
-            orm.eq(schema.cloudSession.lastBrowserCostCents, su.prevBrowserCostCents),
-          )),
+      rolloverStatements.push(
+        buildPeriodRolloverStatement(db, {
+          orgId,
+          subscriptionPeriodStart: entry.subscriptionPeriodStart!,
+          now,
+        }),
       )
     }
 
-    // Kill sessions if org has no active subscription (cancelled/expired)
-    if (!entry.hasActiveSubscription) {
-      for (const su of entry.sessionUpdates) {
-        entry.killSessionIds.push(su.id)
+    for (const s of entry.sessions) {
+      const costIncreased = s.currentProxyCents > s.prevProxyCostCents
+        || s.currentBrowserCents > s.prevBrowserCostCents
+
+      if (costIncreased) {
+        const costStmt = buildOrgCostDeltaStatement(db, {
+          orgId,
+          sessionId: s.id,
+          observedProxyCents: s.currentProxyCents,
+          observedBrowserCents: s.currentBrowserCents,
+          now,
+        })
+        if (costStmt) {
+          costDeltaStatements.push(costStmt)
+        }
+        // Only update watermarks for active sessions (already-stopped rows are deleted below).
+        // Active sessions queued for kill still get their watermark saved in case stopBrowser fails.
+        if (s.isActive) {
+          watermarkStatements.push(
+            buildSessionWatermarkStatement(db, {
+              sessionId: s.id,
+              observedProxyCents: s.currentProxyCents,
+              observedBrowserCents: s.currentBrowserCents,
+            }),
+          )
+        }
       }
-      continue
     }
 
-    // Kill sessions if org exceeded either budget. For overlapping cron
-    // safety we read the pessimistic value: current DB spend + our delta.
     const estimatedProxySpend = periodRolledOver
       ? entry.proxyDeltaCents
       : entry.proxySpendCents + entry.proxyDeltaCents
     const estimatedBrowserSpend = periodRolledOver
       ? entry.browserDeltaCents
       : entry.browserSpendCents + entry.browserDeltaCents
-    if (estimatedProxySpend >= entry.proxyBudgetCents || estimatedBrowserSpend >= entry.browserBudgetCents) {
-      for (const su of entry.sessionUpdates) {
-        entry.killSessionIds.push(su.id)
+
+    const shouldKillOrg = !entry.hasActiveSubscription
+      || estimatedProxySpend >= entry.proxyBudgetCents
+      || estimatedBrowserSpend >= entry.browserBudgetCents
+
+    if (shouldKillOrg) {
+      for (const s of entry.sessions) {
+        if (s.isActive) {
+          sessionsToKill.push({
+            id: s.id,
+            buSessionId: s.buSessionId,
+            orgId,
+            currentProxyCents: s.currentProxyCents,
+            currentBrowserCents: s.currentBrowserCents,
+          })
+        }
       }
     }
   }
 
-  // Clean up dead sessions discovered during BU API checks
+  const deleteStatements: BatchStatement[] = []
   if (deadSessionIds.length > 0) {
-    statements.push(
-      db.delete(schema.cloudSession)
-        .where(orm.inArray(schema.cloudSession.id, deadSessionIds)),
+    const uniqueDeadIds = [...new Set(deadSessionIds)]
+    deleteStatements.push(
+      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, uniqueDeadIds)),
     )
   }
 
-  // 5. Execute all D1 writes in one batch call (minimizes D1 round trips).
-  if (statements.length > 0) {
-    await db.batch(statements as [typeof statements[0], ...typeof statements])
-  }
+  // 5. Execute all cost/cleanup D1 writes in 1 batch call (0 writes when idle).
+  await runBatchIfNotEmpty(db, [
+    ...rolloverStatements,
+    ...costDeltaStatements,
+    ...watermarkStatements,
+    ...deleteStatements,
+  ])
 
-  // 6. Kill VMs for over-budget or subscription-less orgs. Done after D1
-  //    writes so the spend is recorded even if the stop calls fail.
-  const killPromises: Promise<unknown>[] = []
-  const killSessionIds: string[] = []
+  // 6. Terminate active VMs for unsubscribed or over-budget orgs. Only delete
+  //    rows confirmed stopped (or 404/400) so transient failures retry next tick.
+  if (sessionsToKill.length === 0) return
 
-  for (const [, entry] of orgDeltas) {
-    if (entry.killSessionIds.length === 0) continue
-    killSessionIds.push(...entry.killSessionIds)
-    for (const su of entry.sessionUpdates) {
-      killPromises.push(
-        bu.stopBrowser(su.buSessionId).catch(() => {
-          // VM might already be stopped
-        }),
-      )
+  const killOutcomes = await Promise.all(
+    sessionsToKill.map((target) => stopAndConfirmSession(bu, target)),
+  )
+
+  const postKillNow = Date.now()
+  const postKillCostStatements: BatchStatement[] = []
+  const confirmedDeleteIds: string[] = []
+
+  for (const outcome of killOutcomes) {
+    if (!outcome.confirmed) continue
+    confirmedDeleteIds.push(outcome.target.id)
+    if (outcome.stoppedVm) {
+      const stoppedProxyCents = parseCostToCents(outcome.stoppedVm.proxyCost)
+      const stoppedBrowserCents = parseCostToCents(outcome.stoppedVm.browserCost)
+      if (
+        stoppedProxyCents > outcome.target.currentProxyCents
+        || stoppedBrowserCents > outcome.target.currentBrowserCents
+      ) {
+        const costStmt = buildOrgCostDeltaStatement(db, {
+          orgId: outcome.target.orgId,
+          sessionId: outcome.target.id,
+          observedProxyCents: stoppedProxyCents,
+          observedBrowserCents: stoppedBrowserCents,
+          now: postKillNow,
+        })
+        if (costStmt) {
+          postKillCostStatements.push(costStmt)
+        }
+      }
     }
   }
 
-  // Wait for all stop calls, then delete the session rows
-  if (killPromises.length > 0) {
-    await Promise.allSettled(killPromises)
+  const postKillStatements: BatchStatement[] = [...postKillCostStatements]
+  if (confirmedDeleteIds.length > 0) {
+    postKillStatements.push(
+      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, confirmedDeleteIds)),
+    )
   }
-  if (killSessionIds.length > 0) {
-    await db.delete(schema.cloudSession)
-      .where(orm.inArray(schema.cloudSession.id, killSessionIds))
-  }
+
+  await runBatchIfNotEmpty(db, postKillStatements)
 }
