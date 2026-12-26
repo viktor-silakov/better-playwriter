@@ -419,7 +419,21 @@ async function createTabInPreferredWindow(options: {
   }
 }
 
-export async function createAttachedTab({
+// Serialize concurrent Target.createTarget flows (tab creation -> debugger attach ->
+// tab-group update) so two parallel clients never interleave chrome.tabs.create,
+// chrome.debugger.attach, and chrome.tabs.group in the same CrBrowserMain tick.
+let createAttachedTabQueue: Promise<void> = Promise.resolve()
+
+function enqueueCreateAttachedTab<T>(op: () => Promise<T>): Promise<T> {
+  const result = createAttachedTabQueue.then(op)
+  createAttachedTabQueue = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
+export function createAttachedTab({
   url,
   groupTitle,
   groupKey,
@@ -434,27 +448,29 @@ export async function createAttachedTab({
   remoteRuntime?: RemoteTunnelRuntime
   skipAttachedEvent?: boolean
 }): Promise<AttachTabResult & { tabId: number }> {
-  const signal = debuggerCancellation.signal
-  const { id: tabId } = await createTabInPreferredWindow({ url, active: false, groupKey, groupTitle })
-  if (tabId === undefined) throw new Error('Failed to create tab - no tab ID returned')
+  return enqueueCreateAttachedTab(async () => {
+    const signal = debuggerCancellation.signal
+    const { id: tabId } = await createTabInPreferredWindow({ url, active: false, groupKey, groupTitle })
+    if (tabId === undefined) throw new Error('Failed to create tab - no tab ID returned')
 
-  try {
-    signal.throwIfAborted()
-    setTabConnecting(tabId, { groupTitle, groupKey, groupColor })
-    if (!skipAttachedEvent) await sleep(100)
-    signal.throwIfAborted()
-    const attach = () => attachTab(tabId, { skipAttachedEvent, signal })
-    const result = remoteRuntime ? await deps.attachForRemote({ runtime: remoteRuntime, tabId, attach }) : await attach()
-    return { ...result, tabId }
-  } catch (error) {
-    if (store.getState().tabs.get(tabId)?.state === 'connecting') detachTab(tabId, false)
-    // The caller never got the tab. Preserve active tabs and tabs that changed URL.
-    const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    if (tab && !tab.active && (tab.pendingUrl || tab.url) === url) {
-      await chrome.tabs.remove(tabId).catch(() => {})
+    try {
+      signal.throwIfAborted()
+      setTabConnecting(tabId, { groupTitle, groupKey, groupColor })
+      if (!skipAttachedEvent) await sleep(100)
+      signal.throwIfAborted()
+      const attach = () => attachTab(tabId, { skipAttachedEvent, signal })
+      const result = remoteRuntime ? await deps.attachForRemote({ runtime: remoteRuntime, tabId, attach }) : await attach()
+      return { ...result, tabId }
+    } catch (error) {
+      if (store.getState().tabs.get(tabId)?.state === 'connecting') detachTab(tabId, false)
+      // The caller never got the tab. Preserve active tabs and tabs that changed URL.
+      const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+      if (tab && !tab.active && (tab.pendingUrl || tab.url) === url) {
+        await chrome.tabs.remove(tabId).catch(() => {})
+      }
+      throw error
     }
-    throw error
-  }
+  })
 }
 
 export async function handleCommand(

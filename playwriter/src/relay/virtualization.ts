@@ -24,6 +24,11 @@ export function createRelayVirtualization({
   // Serialize Page.captureScreenshot per target so concurrent captures do not interleave HIDE/SHOW UI.
   const screenshotQueues = new Map<string, Promise<unknown>>()
   const extensionDownloadBehavior = new Map<string, Protocol.Browser.SetDownloadBehaviorRequest>()
+  // Remember extension connections where Chrome rejects Page.setDownloadBehavior as a
+  // browser-level command so later attaches skip the failing call and log noise.
+  const unsupportedDownloadBehaviorExtensions = new Set<string>()
+  const isBrowserLevelCommandDenied = (message: string) =>
+    /cannot (?:not )?access browser-level commands/i.test(message)
 
   async function applyDownloadBehaviorToTargets({
     extensionId,
@@ -36,6 +41,9 @@ export function createRelayVirtualization({
     source?: CDPCommand['source']
     targetSessionIds?: string[]
   }): Promise<void> {
+    if (unsupportedDownloadBehaviorExtensions.has(extensionId)) {
+      return
+    }
     const pageBehavior: Protocol.Page.SetDownloadBehaviorRequest['behavior'] =
       behavior.behavior === 'allowAndName' ? 'allow' : behavior.behavior
     const pageParams: Protocol.Page.SetDownloadBehaviorRequest = (() => {
@@ -50,6 +58,9 @@ export function createRelayVirtualization({
     }
     await Promise.all(
       sessions.map(async (targetSessionId) => {
+        if (unsupportedDownloadBehaviorExtensions.has(extensionId)) {
+          return
+        }
         try {
           await sendToExtension({
             extensionId,
@@ -63,6 +74,10 @@ export function createRelayVirtualization({
           })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
+          if (isBrowserLevelCommandDenied(message)) {
+            unsupportedDownloadBehaviorExtensions.add(extensionId)
+            return
+          }
           logger?.log(pc.yellow(`[Server] Failed to apply Page.setDownloadBehavior to ${targetSessionId}: ${message}`))
         }
       }),
@@ -325,6 +340,7 @@ export function createRelayVirtualization({
   }
 
   function forgetExtensionRuntimes(extensionId: string): void {
+    unsupportedDownloadBehaviorExtensions.delete(extensionId)
     const prefix = `${extensionId}\0`
     const maps: Array<Map<string, unknown>> = [
       runtimes,
