@@ -119,6 +119,8 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
     enableRuntime,
   } = deps
 
+  const pendingFrameTrees = new Map<string, Promise<unknown>>()
+
   async function routeCdpCommand({
     extensionId,
     method,
@@ -384,6 +386,48 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
           throw new Error(getRemoteExtensionMethodRejection(method)!)
         }
         return REMOVED_GHOST_BROWSER_RESULT
+      }
+
+      case 'Page.getFrameTree': {
+        if (!sessionId || !resolvedExtensionId) {
+          break
+        }
+        const key = `${resolvedExtensionId}\0${sessionId}`
+        const request = sendToExtension({
+          extensionId: resolvedExtensionId,
+          method: 'forwardCDPCommand',
+          params: { sessionId, method, params, source },
+          timeout: timeouts.command,
+        })
+        const settled = request.then(
+          () => undefined,
+          () => undefined,
+        )
+        pendingFrameTrees.set(key, settled)
+        void settled.finally(() => {
+          if (pendingFrameTrees.get(key) === settled) {
+            pendingFrameTrees.delete(key)
+          }
+        })
+        return await request
+      }
+
+      case 'Page.setLifecycleEventsEnabled': {
+        if (!sessionId || !resolvedExtensionId) {
+          break
+        }
+        const enabled = Boolean((params as { enabled?: boolean } | undefined)?.enabled)
+        if (enabled) {
+          const key = `${resolvedExtensionId}\0${sessionId}`
+          const pending = pendingFrameTrees.get(key)
+          if (pending) {
+            await pending
+            // Yield one turn so the Page.getFrameTree response is sent to Playwright
+            // before Chrome emits initial Page.lifecycleEvent("load") for this frame.
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          }
+        }
+        break
       }
 
       case 'Page.navigate': {
