@@ -907,7 +907,7 @@ describe('agent snapshot views', () => {
     `, { timeout: 10000 })
     // A side panel with the dialog role is not a modal: the hint must not blame it.
     expect(hover.text).not.toContain('covered by the dialog')
-    expect(hover.text).toContain("await page.keyboard.press('Enter')")
+    expect(hover.text).toContain('Another element covers the target and no dialog is open. Inspect the covered area with a screenshot.')
     // A click under an open dialog names the dialog, not only the backdrop's markup.
     const covered = await executor.execute(`
       await state.formPage.setContent('<button>Save</button><div role="dialog" aria-modal="true" aria-label="Discard draft?" style="position:fixed;inset:0;background:#fff"><button>Cancel</button></div>')
