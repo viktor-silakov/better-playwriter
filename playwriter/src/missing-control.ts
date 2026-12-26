@@ -314,6 +314,15 @@ export function installPageActionNotice(page: Page): void {
     }
     proto[method] = async function (this: Page, ...args: any[]) {
       const after = await notifyAction(this, method, args)
+      if (method === 'waitForTimeout') {
+        try {
+          return await original.apply(this, args)
+        } finally {
+          if (after) {
+            await after().catch(() => {})
+          }
+        }
+      }
       const result = await original.apply(this, args)
       if (after) {
         await after().catch(() => {})
@@ -342,6 +351,20 @@ export const MISSING_CONTROL_FIRST_LOOK_MS = 2000
 export const MISSING_CONTROL_QUIET_MS = 3000
 const MISSING_CONTROL_LOOK_EVERY_MS = 1000
 const PATCHED = Symbol.for('better-playwriter.missingControlStop')
+const DIAGNOSTIC_EVALUATE_TIMEOUT_MS = 500
+/** Unpatched Locator.prototype.evaluate saved before installMissingControlStop wraps it. */
+const rawLocatorEvaluates = new WeakMap<object, (...args: any[]) => Promise<any>>()
+
+function evaluateDiagnostic<R = unknown>(
+  target: Locator,
+  fn: (...args: any[]) => R,
+  arg?: unknown,
+  timeout = DIAGNOSTIC_EVALUATE_TIMEOUT_MS,
+): Promise<R> {
+  const proto = Object.getPrototypeOf(target)
+  const raw = (proto && rawLocatorEvaluates.get(proto)) || target.evaluate
+  return raw.call(target, fn, arg, { timeout }) as Promise<R>
+}
 // Calls that wait for their element. Reads are in it: a read of a missing element waits as long as a click.
 const STOPPED_METHODS = [
   'waitFor',
@@ -746,11 +769,7 @@ async function pageVeil(locator: Locator): Promise<string> {
 }
 
 async function closerOf(locator: Locator, selector: string): Promise<string> {
-  return (await lookupFrame(locator)
-    .locator(selector)
-    .first()
-    .evaluate(overlayCloser, selector, { timeout: 1500 })
-    .catch(() => '')) as string
+  return (await evaluateDiagnostic(lookupFrame(locator).locator(selector).first(), overlayCloser, selector, 1500).catch(() => '')) as string
 }
 
 /** Calls that type into a field: they wait for it to be editable. */
@@ -806,32 +825,29 @@ async function otherWaysToFind(locator: Locator, asked: { role: string; literal?
       }
       // On screen, but under aria-hidden="true": a full-page overlay (an ad between pages, a popup) marks the rest
       // of the page so while it is open. Role queries skip it; a hint about the field above sent agents astray.
-      const veiled = await frame
-        .getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true })
-        .first()
-        .evaluate(
-          (el: any) => {
-            const doc = el.ownerDocument
-            const view = doc.defaultView
-            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return null
-            let hidden: any = null
-            for (let node = el; node && node !== doc.documentElement; node = node.parentElement) {
-              if (node.getAttribute('aria-hidden') === 'true') hidden = node
-            }
-            if (!hidden) return null
-            const selectorOf = (node: any) =>
-              node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
-            let overlay: any = null
-            for (let node = doc.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
-              if (/^(fixed|absolute)$/.test(view.getComputedStyle(node).position)) overlay = node
-            }
-            if (overlay && hidden.contains(overlay)) overlay = null
-            return { hidden: selectorOf(hidden), overlay: overlay ? selectorOf(overlay) : '' }
-          },
-          undefined,
-          { timeout: 2000 },
-        )
-        .catch(() => null)
+      const veiled = await evaluateDiagnostic(
+        frame.getByRole(asked.role as Parameters<Page['getByRole']>[0], { name, exact: true, includeHidden: true }).first(),
+        (el: any) => {
+          const doc = el.ownerDocument
+          const view = doc.defaultView
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return null
+          let hidden: any = null
+          for (let node = el; node && node !== doc.documentElement; node = node.parentElement) {
+            if (node.getAttribute('aria-hidden') === 'true') hidden = node
+          }
+          if (!hidden) return null
+          const selectorOf = (node: any) =>
+            node.id ? `#${node.id}` : `${node.tagName.toLowerCase()}${typeof node.className === 'string' && node.className.trim() ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`
+          let overlay: any = null
+          for (let node = doc.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2); node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+            if (/^(fixed|absolute)$/.test(view.getComputedStyle(node).position)) overlay = node
+          }
+          if (overlay && hidden.contains(overlay)) overlay = null
+          return { hidden: selectorOf(hidden), overlay: overlay ? selectorOf(overlay) : '' }
+        },
+        undefined,
+        2000,
+      ).catch(() => null)
       if (veiled) {
         const closer = veiled.overlay ? await closerOf(locator, veiled.overlay) : ''
         return veiled.overlay
@@ -1066,7 +1082,9 @@ function stopEarly(
       if (seen && seen.count > 0 && EDIT_METHODS.has(method)) {
         // The field is there but does not take typing: fill() would retry until its timeout.
         const locked = await scriptActions
-          .exit(() => locator.first().evaluate((el: any) => (el.readOnly ? 'read-only' : el.disabled || el.getAttribute('aria-disabled') === 'true' ? 'disabled' : '')))
+          .exit(() =>
+            evaluateDiagnostic(locator.first(), (el: any) => (el.readOnly ? 'read-only' : el.disabled || el.getAttribute('aria-disabled') === 'true' ? 'disabled' : '')),
+          )
           .catch(() => '')
         if (settled) break
         if (!locked) {
@@ -1083,18 +1101,22 @@ function stopEarly(
         // A select that has none of the asked options: selectOption would wait out its timeout for them.
         const missing = await scriptActions
           .exit(() =>
-            locator.first().evaluate((el: any, asked: any) => {
-              if (!el.options) return null
-              const list = Array.isArray(asked) ? asked : [asked]
-              const options = [...el.options].map((option: any) => ({ label: option.label.trim(), value: option.value }))
-              const found = (item: any) =>
-                typeof item === 'string'
-                  ? options.some((option) => option.value === item || option.label === item)
-                  : typeof item === 'object' && item
-                    ? options.some((option, index) => (item.value === undefined || option.value === item.value) && (item.label === undefined || option.label === item.label) && (item.index === undefined || index === item.index))
-                    : true
-              return list.filter((item) => !found(item)).length ? options.slice(0, 15).map((option) => option.label || option.value) : null
-            }, wanted),
+            evaluateDiagnostic(
+              locator.first(),
+              (el: any, asked: any) => {
+                if (!el.options) return null
+                const list = Array.isArray(asked) ? asked : [asked]
+                const options = [...el.options].map((option: any) => ({ label: option.label.trim(), value: option.value }))
+                const found = (item: any) =>
+                  typeof item === 'string'
+                    ? options.some((option) => option.value === item || option.label === item)
+                    : typeof item === 'object' && item
+                      ? options.some((option, index) => (item.value === undefined || option.value === item.value) && (item.label === undefined || option.label === item.label) && (item.index === undefined || index === item.index))
+                      : true
+                return list.filter((item) => !found(item)).length ? options.slice(0, 15).map((option) => option.label || option.value) : null
+              },
+              wanted,
+            ),
           )
           .catch(() => null)
         if (settled) break
@@ -1108,7 +1130,7 @@ function stopEarly(
         previous = undefined
       } else if (seen && seen.count > 0 && POINTER_METHODS.has(method) && !forced) {
         // Another element lies over the target, often a dialog left open: click() would retry until its timeout.
-        const cover = await scriptActions.exit(() => locator.first().evaluate(coveringElement)).catch(() => '')
+        const cover = await scriptActions.exit(() => evaluateDiagnostic(locator.first(), coveringElement)).catch(() => '')
         if (settled) break
         if (!cover || cover !== coveredBy) {
           coveredBy = cover || undefined
@@ -1178,6 +1200,9 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
   proto[PATCHED] = true
   // A diagnostic samples the match at wait completion. Only an agent's own read waits for DOM quiet.
   const readText: Locator['textContent'] = proto.textContent
+  if (typeof proto.evaluate === 'function') {
+    rawLocatorEvaluates.set(proto, proto.evaluate)
+  }
   for (const method of STOPPED_METHODS) {
     const original = proto[method]
     if (typeof original !== 'function') {
@@ -1217,7 +1242,10 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
           // Typing into a field that keeps its value (a date picker, a masked input): say so. Text next to the old
           // text counts only after a select-all: an append on purpose (End, then typing) is no slip.
           const selected = selectAllPressed.delete(this.page().keyboard)
-          const read = () => scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
+          const read = async () => {
+            if ((await scriptActions.exit(() => this.count()).catch(() => 0)) === 0) return null
+            return scriptActions.exit(() => evaluateDiagnostic(this.first(), (el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
+          }
           return read().then((before) =>
             runStopped().then(async (result) => {
               const after = before !== null ? await read() : null
@@ -1233,7 +1261,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
         }
         if (method === 'fill' && typeof args[0] === 'string' && args[0]) {
           return runStopped().then(async (result) => {
-            const value = await scriptActions.exit(() => this.first().evaluate((el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
+            const value = await scriptActions.exit(() => evaluateDiagnostic(this.first(), (el: any) => ('value' in el ? String(el.value) : null))).catch(() => null)
             // Checked again when the call ends: a date picker often takes the value back on blur.
             await notifyAction(this.page(), value === '' ? 'fillHadNoEffect' : 'filled', [String(this), this])
             return result
@@ -1258,7 +1286,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
             // innerText and textContent leave out text inside shadow roots: a greeting or a counter drawn in one
             // looked missing, and agents spent a call finding it.
             if ((method === 'innerText' || method === 'textContent') && typeof value === 'string') {
-              const hidden = await scriptActions.exit(() => this.first().evaluate(shadowTexts, 4)).catch(() => [] as string[])
+              const hidden = await scriptActions.exit(() => evaluateDiagnostic(this.first(), shadowTexts, 4)).catch(() => [] as string[])
               const missing = hidden.filter((text) => !value.includes(text))
               if (missing.length) await notifyAction(this.page(), 'shadowText', [String(this), method, missing]).catch(() => {})
             }
@@ -1334,7 +1362,7 @@ export function installMissingControlStop(locator: Locator, runWithSignal: RunWi
                 ['source', this],
                 ['target', target],
               ] as const) {
-                const cover = await side.first().evaluate(coveringElement, undefined, { timeout: 2000 }).catch(() => '')
+                const cover = await evaluateDiagnostic(side.first(), coveringElement, undefined, 2000).catch(() => '')
                 if (cover && !/a part of the same control/.test(cover)) return `its ${end} is covered by ${cover}`
               }
               return ''

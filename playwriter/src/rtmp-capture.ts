@@ -25,8 +25,71 @@ const AUDIO_LATENCY_MS = 150
 const AUDIO_MAX_QUEUE_MS = 400
 /** Never buffer unbounded in this process: the encoder is too slow or stalled. */
 const MAX_PIPE_BUFFERED_BYTES = 64 * 1024 * 1024
+/** Fixed-size silence chunk so a large time jump never allocates an unbounded Buffer. */
+const AUDIO_SILENCE_CHUNK_BYTES = 64 * 1024
+const AUDIO_SILENCE_CHUNK = Buffer.alloc(AUDIO_SILENCE_CHUNK_BYTES)
+const DEFAULT_DETACH_TIMEOUT_MS = 3_000
+export const MIN_STREAM_FPS = 1
+export const MAX_STREAM_FPS = 120
 const STDERR_TAIL_SIZE = 20
 const DEFAULT_JPEG_QUALITY = 90
+
+function assertPositiveFinite(name: string, value: number): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid ${name}: expected a finite number > 0, got ${value}`)
+  }
+}
+
+function assertPositiveInteger(name: string, value: number): void {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid ${name}: expected a positive integer, got ${value}`)
+  }
+}
+
+export function assertValidStreamFps(fps: number): void {
+  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < MIN_STREAM_FPS || fps > MAX_STREAM_FPS) {
+    throw new Error(`Invalid fps: expected a finite number between ${MIN_STREAM_FPS} and ${MAX_STREAM_FPS}, got ${fps}`)
+  }
+}
+
+export function validateStreamNumericOptions(options: {
+  width: number
+  height: number
+  fps: number
+  videoBitrateKbps: number
+  audioBitrateKbps: number
+  keyframeSeconds: number
+}): void {
+  assertPositiveInteger('width', options.width)
+  assertPositiveInteger('height', options.height)
+  assertValidStreamFps(options.fps)
+  assertPositiveFinite('videoBitrateKbps', options.videoBitrateKbps)
+  assertPositiveFinite('audioBitrateKbps', options.audioBitrateKbps)
+  assertPositiveFinite('keyframeSeconds', options.keyframeSeconds)
+}
+
+function raceWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+  if (!(ms > 0)) {
+    return promise.then(
+      () => {},
+      () => {},
+    )
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false
+    const finish = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    timer.unref?.()
+    promise.then(finish, finish)
+  })
+}
 
 /** ffmpeg inputs: JPEG frames on stdin, optional s16le PCM on fd 3. */
 function captureInputArgs(options: { fps: number; audio: boolean; inputThreadQueue: boolean }): string[] {
@@ -71,15 +134,57 @@ export interface StreamFfmpegOptions {
  * - multiple destinations use the tee muxer with onfail=ignore + use_fifo, so a
  *   dead or stalled endpoint does not stop the others
  */
+/**
+ * Snapshot an untrusted rtmpUrls input into a fresh plain string[] using only
+ * indexed access so non-Array iterables, custom `.map` overrides, and post-check
+ * array mutations cannot bypass destination validation.
+ */
+export function snapshotRtmpUrls(raw: unknown, emptyError?: () => Error): string[] {
+  if (!Array.isArray(raw)) {
+    throw new TypeError('rtmpUrls must be a non-empty array of strings')
+  }
+  const len = raw.length
+  if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) {
+    throw new TypeError('rtmpUrls must be a non-empty array of strings')
+  }
+  if (len === 0) {
+    throw emptyError ? emptyError() : new TypeError('rtmpUrls must be a non-empty array of strings')
+  }
+  const urls: string[] = []
+  for (let i = 0; i < len; i += 1) {
+    const item = raw[i]
+    if (item === undefined || item === null || typeof item === 'symbol') {
+      throw new TypeError('rtmpUrls must be a non-empty array of strings')
+    }
+    urls.push(String(item))
+  }
+  return urls
+}
+
+/** Reject empty destinations, control chars, or leading '-' ffmpeg flags. */
+export function assertSafeStreamDestination(dest: string): void {
+  if (typeof dest !== 'string' || dest.trim().length === 0) {
+    throw new Error('Invalid stream destination: destination must be a non-empty string')
+  }
+  if (/[\r\n\0]/.test(dest)) {
+    throw new Error('Invalid stream destination: control characters (\\r, \\n, \\0) are not allowed')
+  }
+  if (dest.startsWith('-')) {
+    throw new Error('Invalid stream destination: destination cannot start with "-"')
+  }
+}
+
 export function buildStreamFfmpegArgs(options: StreamFfmpegOptions): string[] {
-  const { rtmpUrls, width, height, fps, videoBitrateKbps, audioBitrateKbps, audio, preset, codec, keyframeSeconds } = options
+  const { width, height, fps, videoBitrateKbps, audioBitrateKbps, audio, preset, codec, keyframeSeconds } = options
   const inputThreadQueue = options.inputThreadQueue ?? true
 
-  if (rtmpUrls.length === 0) {
-    throw new Error('At least one RTMP destination is required')
+  const rtmpUrls = snapshotRtmpUrls(options.rtmpUrls, () => new Error('At least one RTMP destination is required'))
+  validateStreamNumericOptions({ width, height, fps, videoBitrateKbps, audioBitrateKbps, keyframeSeconds })
+  for (const url of rtmpUrls) {
+    assertSafeStreamDestination(url)
   }
 
-  const gop = Math.round(fps * keyframeSeconds)
+  const gop = Math.max(1, Math.round(fps * keyframeSeconds))
   const inputArgs = audio
     ? captureInputArgs({ fps, audio: true, inputThreadQueue })
     : [...captureInputArgs({ fps, audio: false, inputThreadQueue }), '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo']
@@ -222,6 +327,7 @@ interface PageCaptureOptions {
   audio: boolean
   size: { width: number; height: number }
   quality?: number
+  detachTimeoutMs?: number
   buildArgs: (input: { width: number; height: number; fps: number; audio: boolean }) => string[]
   /** Applied to stderr lines before they are kept (hide RTMP stream keys) */
   redact?: (line: string) => string
@@ -245,6 +351,7 @@ export class PageCapture {
   private readonly audioIn: Writable | null
   private readonly logger?: Logger
   private readonly redact: (line: string) => string
+  private readonly detachTimeoutMs: number
   private readonly stderrTail: string[] = []
   private clockStart = performance.now()
   private ticker: ReturnType<typeof setInterval> | null = null
@@ -259,6 +366,7 @@ export class PageCapture {
   private failure: Error | null = null
   private finishing = false
   private killed = false
+  private processClosed = false
   private resolveDone!: (result: CaptureResult) => void
 
   private constructor(options: {
@@ -275,6 +383,7 @@ export class PageCapture {
     this.height = size.height
     this.logger = opts.logger
     this.redact = opts.redact || ((line) => line)
+    this.detachTimeoutMs = opts.detachTimeoutMs ?? DEFAULT_DETACH_TIMEOUT_MS
     this.session = session
     this.ffmpeg = ffmpeg
     this.videoIn = ffmpeg.stdin!
@@ -293,6 +402,9 @@ export class PageCapture {
 
   static async start(opts: PageCaptureOptions): Promise<PageCapture> {
     const { page, fps, audio, size } = opts
+    assertPositiveInteger('width', size.width)
+    assertPositiveInteger('height', size.height)
+    assertValidStreamFps(fps)
     const session = await getCDPSessionForPage({ page })
     const args = opts.buildArgs({ width: size.width, height: size.height, fps, audio })
     opts.logger?.log(`[capture] ffmpeg ${args.map(opts.redact || ((arg) => arg)).join(' ')}`)
@@ -317,11 +429,16 @@ export class PageCapture {
     capture.wireProcess()
     try {
       await capture.attachPage()
-      capture.startTicker()
     } catch (error) {
       await capture.abort()
       throw new Error('Could not start page capture', { cause: error })
     }
+    if (capture.error || capture.processClosed || capture.isStopped()) {
+      const startError = capture.error ?? new Error('ffmpeg exited before the capture started')
+      await capture.abort()
+      throw startError
+    }
+    capture.startTicker()
     return capture
   }
 
@@ -331,26 +448,31 @@ export class PageCapture {
       this.finishing = true
       this.stopTicker()
       this.tick({ final: true })
-      void this.detach().finally(() => {
-        this.videoIn.end()
-        this.audioIn?.end()
-        this.killAfter(30_000)
-      })
+      this.videoIn.end()
+      this.audioIn?.end()
+      this.killAfter(30_000)
+      void this.detach()
     }
     return this.done
   }
 
   /** Stop without finishing the output. */
-  abort(): Promise<CaptureResult> {
+  async abort(): Promise<CaptureResult> {
     if (!this.finishing) {
       this.finishing = true
       this.stopTicker()
-      void this.detach()
     }
     this.killed = true
     this.failure ||= new Error('Capture was cancelled')
-    this.ffmpeg.kill('SIGKILL')
-    return this.done
+    if (!this.processClosed) {
+      this.ffmpeg.kill('SIGKILL')
+    }
+    const [result] = await Promise.all([this.done, this.detach()])
+    return result
+  }
+
+  private isStopped(): boolean {
+    return Boolean(this.failure || this.finishing || this.killed || this.processClosed)
   }
 
   get error(): Error | null {
@@ -366,6 +488,7 @@ export class PageCapture {
     this.audioIn?.on('error', () => {})
     this.wireStderr()
     this.ffmpeg.once('close', (code, signal) => {
+      this.processClosed = true
       this.stopTicker()
       const error = (() => {
         if (this.failure) {
@@ -393,6 +516,9 @@ export class PageCapture {
   }
 
   private startTicker(): void {
+    if (this.isStopped()) {
+      return
+    }
     this.clockStart = performance.now()
     this.ticker = setInterval(() => {
       this.tick({ final: false })
@@ -408,6 +534,9 @@ export class PageCapture {
 
   /** Hook the page: frame source, close listeners, audio tap. */
   private async attachPage(): Promise<void> {
+    if (this.isStopped()) {
+      return
+    }
     const page = this.page
 
     const onClose = () => {
@@ -422,6 +551,9 @@ export class PageCapture {
     })
 
     await this.attachScreencast()
+    if (this.isStopped()) {
+      return
+    }
     if (this.audio) {
       await this.attachAudio()
     }
@@ -455,38 +587,51 @@ export class PageCapture {
       await session.send('Page.stopScreencast')
     })
     await this.sendScreencast({ page, session })
-    if (this.stats.capturedFrames > capturedFrames) {
+    if (this.isStopped() || this.stats.capturedFrames > capturedFrames) {
       return
     }
     // Start screencast first: it wakes the compositor on pages where screenshots stall.
     // A live frame makes the seed optional; a late seed must not overwrite newer frames.
-    await Promise.race([
-      firstFrame,
-      this.screenshot().then((frame) => {
-        if (!this.finishing && this.stats.capturedFrames === capturedFrames) {
-          this.latestFrame = frame
-        }
-      }),
-    ])
+    const seedPromise = this.screenshot().then((frame) => {
+      if (!this.isStopped() && this.stats.capturedFrames === capturedFrames) {
+        this.latestFrame = frame
+      }
+    })
+    try {
+      await Promise.race([
+        firstFrame,
+        this.done,
+        seedPromise,
+      ])
+    } finally {
+      seedPromise.catch(() => {})
+    }
   }
 
   private async attachAudio(): Promise<void> {
+    if (this.isStopped()) {
+      return
+    }
     const { session } = this
     const bindingName = `__playwriterAudio_${crypto.randomUUID().replace(/-/g, '')}`
     const source = `${getAudioTapCode()}\n;globalThis.__playwriterAudioTap(${JSON.stringify(bindingName)})`
 
     const onBinding = (event: { name: string; payload: string }) => {
-      if (event.name !== bindingName) {
+      if (event.name !== bindingName || this.isStopped()) {
         return
       }
       const pcm = (() => {
         try {
-          return (JSON.parse(event.payload) as { pcm?: string }).pcm
+          const parsed: unknown = JSON.parse(event.payload)
+          if (!parsed || typeof parsed !== 'object') {
+            return undefined
+          }
+          return (parsed as { pcm?: unknown }).pcm
         } catch {
           return undefined
         }
       })()
-      if (!pcm || this.finishing) {
+      if (typeof pcm !== 'string' || !pcm || this.finishing) {
         return
       }
       const chunk = Buffer.from(pcm, 'base64')
@@ -495,16 +640,26 @@ export class PageCapture {
       this.stats.audioChunks += 1
     }
     session.on('Runtime.bindingCalled', onBinding)
-    await session.send('Runtime.addBinding', { name: bindingName })
-    const { identifier } = await session.send('Page.addScriptToEvaluateOnNewDocument', { source })
     this.pageCleanups.push(async () => {
       session.off('Runtime.bindingCalled', onBinding)
+    })
+    await session.send('Runtime.addBinding', { name: bindingName })
+    this.pageCleanups.push(async () => {
+      await session.send('Runtime.removeBinding', { name: bindingName })
+    })
+    if (this.isStopped()) {
+      return
+    }
+    const { identifier } = await session.send('Page.addScriptToEvaluateOnNewDocument', { source })
+    this.pageCleanups.push(async () => {
       await Promise.allSettled([
         session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }),
         session.send('Runtime.evaluate', { expression: `globalThis.__playwriterAudioTapStop?.(${JSON.stringify(bindingName)})` }),
-        session.send('Runtime.removeBinding', { name: bindingName }),
       ])
     })
+    if (this.isStopped()) {
+      return
+    }
     await session.send('Runtime.evaluate', { expression: source })
   }
 
@@ -531,17 +686,35 @@ export class PageCapture {
 
   private detachPromise: Promise<void> | null = null
 
-  /** Final cleanup. Runs once. */
+  /** Drain all registered page cleanups in reverse order, serialized across calls. */
   private detach(): Promise<void> {
-    this.detachPromise ||= this.detachPage()
-    return this.detachPromise
-  }
-
-  private async detachPage(): Promise<void> {
-    const cleanups = this.pageCleanups.splice(0).reverse()
-    for (const cleanup of cleanups) {
-      await cleanup().catch(() => {})
+    if (this.detachPromise) {
+      return this.detachPromise
     }
+    if (this.pageCleanups.length === 0) {
+      return Promise.resolve()
+    }
+    const promise = (async () => {
+      try {
+        while (this.pageCleanups.length > 0) {
+          const cleanups = this.pageCleanups.splice(0).reverse()
+          await raceWithTimeout(
+            Promise.allSettled(
+              cleanups.map(async (cleanup) => {
+                try {
+                  await cleanup()
+                } catch {}
+              }),
+            ),
+            this.detachTimeoutMs,
+          )
+        }
+      } finally {
+        this.detachPromise = null
+      }
+    })()
+    this.detachPromise = promise
+    return promise
   }
 
   private killAfter(ms: number): void {
@@ -581,28 +754,44 @@ export class PageCapture {
     })
   }
 
+  private failIfPipeBackedUp(): boolean {
+    const buffered = this.videoIn.writableLength + (this.audioIn?.writableLength || 0)
+    if (buffered > MAX_PIPE_BUFFERED_BYTES) {
+      this.failure = new Error(`ffmpeg is too slow: ${buffered} bytes buffered. Lower fps or maxSize.`)
+      this.logger?.error('[capture]', this.failure.message)
+      this.stopTicker()
+      this.ffmpeg.kill('SIGKILL')
+      return true
+    }
+    return false
+  }
+
   /** Write every output frame slot and audio sample due up to now. */
   private tick({ final }: { final: boolean }): void {
-    if (this.failure) {
+    if (this.failure || this.processClosed) {
       return
     }
     const elapsedMs = performance.now() - this.clockStart
     const frameTarget = Math.floor((elapsedMs * this.fps) / 1000)
     while (this.stats.videoFrames < frameTarget) {
+      if (this.failIfPipeBackedUp()) {
+        return
+      }
       this.videoIn.write(this.latestFrame)
       this.stats.videoFrames += 1
+      if (this.failIfPipeBackedUp()) {
+        return
+      }
     }
     this.adaptFrameRate()
     if (this.audioIn) {
       const audioMs = final ? elapsedMs : elapsedMs - AUDIO_LATENCY_MS
       this.writeAudio(Math.floor((audioMs * AUDIO_SAMPLE_RATE) / 1000))
+      if (this.failure) {
+        return
+      }
     }
-    const buffered = this.videoIn.writableLength + (this.audioIn?.writableLength || 0)
-    if (buffered > MAX_PIPE_BUFFERED_BYTES) {
-      this.failure = new Error(`ffmpeg is too slow: ${buffered} bytes buffered. Lower fps or maxSize.`)
-      this.logger?.error('[capture]', this.failure.message)
-      this.ffmpeg.kill('SIGKILL')
-    }
+    this.failIfPipeBackedUp()
   }
 
   /**
@@ -637,9 +826,14 @@ export class PageCapture {
     }
     let needed = (targetSamples - this.samplesWritten) * AUDIO_BYTES_PER_SAMPLE
     while (needed > 0) {
+      if (this.failIfPipeBackedUp()) {
+        return
+      }
       const chunk = this.audioQueue[0]
-      const bytes = chunk ? Math.min(chunk.length, needed) : needed
-      audioIn.write(chunk ? chunk.subarray(0, bytes) : Buffer.alloc(bytes))
+      const bytes = chunk
+        ? Math.min(chunk.length, needed, AUDIO_SILENCE_CHUNK_BYTES)
+        : Math.min(AUDIO_SILENCE_CHUNK_BYTES, needed)
+      audioIn.write(chunk ? chunk.subarray(0, bytes) : AUDIO_SILENCE_CHUNK.subarray(0, bytes))
       if (chunk && bytes === chunk.length) {
         this.audioQueue.shift()
       } else if (chunk) {
@@ -650,6 +844,9 @@ export class PageCapture {
       }
       this.samplesWritten += bytes / AUDIO_BYTES_PER_SAMPLE
       needed -= bytes
+      if (this.failIfPipeBackedUp()) {
+        return
+      }
     }
   }
 }

@@ -217,6 +217,8 @@ export interface AriaSnapshotResult {
   effectiveMode?: SnapshotMode
   /** True when any DOM node in the captured document has a closed shadow root. */
   hasClosedShadow?: boolean
+  /** True when any non-Playwriter DOM node in the captured document has an open or closed shadow root. */
+  hasShadowRoot?: boolean
 }
 
 type LabelBox = {
@@ -701,6 +703,30 @@ export function collapseLongOptionLists(nodes: SnapshotNode[]): SnapshotNode[] {
   })
 }
 
+const EMPTY_NAMES = new Set<string>()
+
+function mergeNameSets(results: Array<{ names: Set<string> }>): Set<string> {
+  let largest: Set<string> | undefined
+  let largestIdx = -1
+  for (let i = 0; i < results.length; i++) {
+    const set = results[i]!.names
+    if (set.size > (largest?.size ?? 0)) {
+      largest = set
+      largestIdx = i
+    }
+  }
+  if (!largest) {
+    return new Set<string>()
+  }
+  for (let i = 0; i < results.length; i++) {
+    if (i === largestIdx) continue
+    for (const childName of results[i]!.names) {
+      largest.add(childName)
+    }
+  }
+  return largest
+}
+
 export function filterInteractiveSnapshotTree(options: {
   node: SnapshotNode
   ancestorNames: string[]
@@ -722,6 +748,7 @@ export function filterInteractiveSnapshotTree(options: {
   const nextAncestors = hasName ? [...options.ancestorNames, name] : options.ancestorNames
 
   const isLabel = LABEL_ROLES.has(role)
+  const skipNames = Boolean(options.includeSignals)
   const isSignal = options.includeSignals && (SIGNAL_ROLES.has(role) || options.node.live)
   const signalContext = options.signalContext || !!isSignal
   const nextLabelContext = options.labelContext || isLabel || signalContext
@@ -742,12 +769,7 @@ export function filterInteractiveSnapshotTree(options: {
   const childNodes = childResults.flatMap((result) => {
     return result.nodes
   })
-  const childNames = childResults.reduce((acc, result) => {
-    result.names.forEach((childName) => {
-      acc.add(childName)
-    })
-    return acc
-  }, new Set<string>())
+  const childNames = skipNames ? EMPTY_NAMES : mergeNameSets(childResults)
 
   if (options.node.ignored) {
     return { nodes: options.includeSignals ? childNodes : shiftIndent(childNodes, 1), names: childNames }
@@ -766,14 +788,15 @@ export function filterInteractiveSnapshotTree(options: {
     if (isRedundantText) {
       return { nodes: childNodes, names: childNames }
     }
-    const names = new Set(childNames)
-    names.add(name)
+    if (!skipNames) {
+      childNames.add(name)
+    }
     const textNode: SnapshotNode = { role: 'text', name, children: [] }
-    return { nodes: [textNode], names }
+    return { nodes: [textNode], names: childNames }
   }
 
   const hasChildren = childNodes.length > 0
-  const nameToUse = !options.includeSignals && hasName && (childNames.has(name) || isSubstringOfAny(name, childNames)) ? '' : name
+  const nameToUse = !skipNames && hasName && (childNames.has(name) || isSubstringOfAny(name, childNames)) ? '' : name
   const hasNameToUse = nameToUse.length > 0
   const isWrapper = SKIP_WRAPPER_ROLES.has(role)
   const isInteractive = INTERACTIVE_ROLES.has(role)
@@ -825,11 +848,10 @@ export function filterInteractiveSnapshotTree(options: {
     backendNodeId: options.node.backendNodeId,
     children: childNodes,
   }
-  const names = new Set(childNames)
-  if (hasNameToUse) {
-    names.add(nameToUse)
+  if (!skipNames && hasNameToUse) {
+    childNames.add(nameToUse)
   }
-  return { nodes: [nodeEntry], names }
+  return { nodes: [nodeEntry], names: childNames }
 }
 
 export function filterFullSnapshotTree(options: {
@@ -850,6 +872,7 @@ export function filterFullSnapshotTree(options: {
   const name = options.node.name
   const hasName = name.length > 0
   const nextAncestors = hasName ? [...options.ancestorNames, name] : options.ancestorNames
+  const skipNames = Boolean(options.preserveSignals)
   const isSignal = options.preserveSignals && (SIGNAL_ROLES.has(role) || options.node.live)
   const signalContext = options.signalContext || isSignal
 
@@ -868,12 +891,7 @@ export function filterFullSnapshotTree(options: {
   const childNodes = childResults.flatMap((result) => {
     return result.nodes
   })
-  const childNames = childResults.reduce((acc, result) => {
-    result.names.forEach((childName) => {
-      acc.add(childName)
-    })
-    return acc
-  }, new Set<string>())
+  const childNames = skipNames ? EMPTY_NAMES : mergeNameSets(childResults)
 
   if (options.node.ignored) {
     return { nodes: shiftIndent(childNodes, 1), names: childNames }
@@ -889,14 +907,15 @@ export function filterFullSnapshotTree(options: {
     if (isRedundantText) {
       return { nodes: childNodes, names: childNames }
     }
-    const names = new Set(childNames)
-    names.add(name)
+    if (!skipNames) {
+      childNames.add(name)
+    }
     const textNode: SnapshotNode = { role: 'text', name, children: [] }
-    return { nodes: [textNode], names }
+    return { nodes: [textNode], names: childNames }
   }
 
   const hasChildren = childNodes.length > 0
-  const nameToUse = !options.preserveSignals && hasName && (childNames.has(name) || isSubstringOfAny(name, childNames)) ? '' : name
+  const nameToUse = !skipNames && hasName && (childNames.has(name) || isSubstringOfAny(name, childNames)) ? '' : name
   const hasNameToUse = nameToUse.length > 0
   const isWrapper = SKIP_WRAPPER_ROLES.has(role)
   const isInteractive = INTERACTIVE_ROLES.has(role)
@@ -935,11 +954,10 @@ export function filterFullSnapshotTree(options: {
     backendNodeId: options.node.backendNodeId,
     children: childNodes,
   }
-  const names = new Set(childNames)
-  if (hasNameToUse) {
-    names.add(nameToUse)
+  if (!skipNames && hasNameToUse) {
+    childNames.add(nameToUse)
   }
-  return { nodes: [nodeEntry], names }
+  return { nodes: [nodeEntry], names: childNames }
 }
 
 function buildLocatorLineText({ line, locator }: { line: SnapshotLine; locator: string }): string {
@@ -1664,11 +1682,14 @@ export async function getAriaSnapshot({
           return [...buildBackendIdSet(nodeId, childrenByParent, domById)]
         }),
     )
-    // Ignore Playwriter's own closed shadow roots (in-page toolbar) when checking if the page uses closed shadow DOM.
+    // Ignore Playwriter's own shadow roots (in-page toolbar) when checking if the page uses shadow DOM.
     const hasClosedShadow = domNodes.some(
       (node) =>
         (node.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed') &&
         !playwriterUiBackendIds.has(node.backendNodeId),
+    )
+    const hasShadowRoot = domNodes.some(
+      (node) => (node.shadowRoots ?? []).length > 0 && !playwriterUiBackendIds.has(node.backendNodeId),
     )
 
     const axById = new Map<Protocol.Accessibility.AXNodeId, Protocol.Accessibility.AXNode>()
@@ -2063,6 +2084,7 @@ export async function getAriaSnapshot({
       hiddenText,
       effectiveMode,
       hasClosedShadow,
+      hasShadowRoot,
     }
   } finally {
     await releaseDomains?.then((release) => release(), () => {})

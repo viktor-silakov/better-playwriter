@@ -48,12 +48,33 @@ export interface ScriptInfo {
 export class Debugger {
   private cdp: ICDPSession
   private debuggerEnabled = false
+  private disposed = false
   private paused = false
   private currentCallFrames: Protocol.Debugger.CallFrame[] = []
   private breakpoints = new Map<string, BreakpointInfo>()
   private scripts = new Map<string, ScriptInfo>()
   private xhrBreakpoints = new Set<string>()
   private blackboxPatterns: string[] = []
+  private pendingEnableCleanups = new Set<() => void>()
+
+  private readonly onPaused = (params: Protocol.Debugger.PausedEvent) => {
+    this.paused = true
+    this.currentCallFrames = params.callFrames
+  }
+
+  private readonly onResumed = () => {
+    this.paused = false
+    this.currentCallFrames = []
+  }
+
+  private readonly onScriptParsed = (params: Protocol.Debugger.ScriptParsedEvent) => {
+    if (params.url && !params.url.startsWith('chrome') && !params.url.startsWith('devtools')) {
+      this.scripts.set(params.scriptId, {
+        scriptId: params.scriptId,
+        url: params.url,
+      })
+    }
+  }
 
   /**
    * Creates a new Debugger instance.
@@ -74,24 +95,30 @@ export class Debugger {
   }
 
   private setupEventListeners() {
-    this.cdp.on('Debugger.paused', (params) => {
-      this.paused = true
-      this.currentCallFrames = params.callFrames
-    })
+    this.cdp.on('Debugger.paused', this.onPaused)
+    this.cdp.on('Debugger.resumed', this.onResumed)
+    this.cdp.on('Debugger.scriptParsed', this.onScriptParsed)
+  }
 
-    this.cdp.on('Debugger.resumed', () => {
-      this.paused = false
-      this.currentCallFrames = []
-    })
-
-    this.cdp.on('Debugger.scriptParsed', (params) => {
-      if (params.url && !params.url.startsWith('chrome') && !params.url.startsWith('devtools')) {
-        this.scripts.set(params.scriptId, {
-          scriptId: params.scriptId,
-          url: params.url,
-        })
-      }
-    })
+  /**
+   * Detaches CDP event listeners, cancels any pending enable wait, and clears internal state.
+   */
+  dispose(): void {
+    this.disposed = true
+    this.debuggerEnabled = false
+    for (const cleanup of [...this.pendingEnableCleanups]) {
+      cleanup()
+    }
+    this.pendingEnableCleanups.clear()
+    this.cdp.off('Debugger.paused', this.onPaused)
+    this.cdp.off('Debugger.resumed', this.onResumed)
+    this.cdp.off('Debugger.scriptParsed', this.onScriptParsed)
+    this.paused = false
+    this.currentCallFrames = []
+    this.breakpoints.clear()
+    this.scripts.clear()
+    this.xhrBreakpoints.clear()
+    this.blackboxPatterns = []
   }
 
   /**
@@ -127,6 +154,7 @@ export class Debugger {
         clearTimeout(quietTimer)
         clearTimeout(maxTimer)
         this.cdp.off('Debugger.scriptParsed', onParsed)
+        this.pendingEnableCleanups.delete(finish)
         resolve()
       }
       const onParsed = () => {
@@ -134,12 +162,15 @@ export class Debugger {
         quietTimer = setTimeout(finish, 100)
       }
       const maxTimer = setTimeout(finish, 500)
+      this.pendingEnableCleanups.add(finish)
       this.cdp.on('Debugger.scriptParsed', onParsed)
       if (this.scripts.size > 0) {
         quietTimer = setTimeout(finish, 100)
       }
     })
-    this.debuggerEnabled = true
+    if (!this.disposed) {
+      this.debuggerEnabled = true
+    }
   }
 
   /**

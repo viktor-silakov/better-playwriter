@@ -30,7 +30,7 @@ import type {
   RelayTimeouts,
   SendToPlaywrightFn,
 } from './context.js'
-import type { RelayAppEnv } from './http-security.js'
+import { ALLOWED_HOSTS, isLoopbackRemoteAddress, parseHostname, type RelayAppEnv } from './http-security.js'
 
 type ForwardCdpParams = {
   method: string
@@ -381,26 +381,40 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
       onOpen(ws) {
         const stableKey = stableKeyOverride || relayState.buildStableExtensionKey(initialInfo, connectionId)
 
-        // Check for existing connection with same stableKey and close it
+        // Check for existing connection with same stableKey and prepare to replace it
         const existingExt = relayState.findExtensionByStableKey(store.getState(), stableKey)
-        if (existingExt && existingExt.id !== connectionId) {
-          logger?.log(pc.yellow(`Replacing extension connection for ${stableKey} (${existingExt.id} -> ${connectionId})`))
-          if (existingExt.ws) {
-            existingExt.ws.close(4001, 'Extension Replaced')
-          }
-        }
+        const replacedExtensionId = existingExt && existingExt.id !== connectionId ? existingExt.id : undefined
 
-        // State transition: add extension with ws handle included.
-        // Existing same-stableKey entry stays until old socket onClose.
+        // State transition: add extension with ws handle included, and immediately
+        // rebind clients from the replaced extension so commands route to the new
+        // socket without waiting for the old socket's onClose event.
         store.setState((s) => {
-          return relayState.addExtension(s, {
+          const added = relayState.addExtension(s, {
             id: connectionId,
             info: initialInfo,
             stableKey,
             ws,
             capabilities: initialCapabilities,
           })
+          if (!replacedExtensionId) {
+            return added
+          }
+          return relayState.rebindClientsToExtension(added, {
+            fromExtensionId: replacedExtensionId,
+            toExtensionId: connectionId,
+          })
         })
+
+        if (replacedExtensionId) {
+          const previousDownloadBehavior = extensionDownloadBehavior.get(replacedExtensionId)
+          if (previousDownloadBehavior && !extensionDownloadBehavior.has(connectionId)) {
+            extensionDownloadBehavior.set(connectionId, previousDownloadBehavior)
+          }
+          logger?.log(pc.yellow(`Replacing extension connection for ${stableKey} (${replacedExtensionId} -> ${connectionId})`))
+          if (existingExt?.ws) {
+            existingExt.ws.close(4001, 'Extension Replaced')
+          }
+        }
 
         if (diagnostics && labelKey) {
           openedAt = performance.now()
@@ -711,11 +725,20 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
             const alreadyConnected = currentExtState?.connectedTargets.has(targetParams.sessionId) ?? false
 
             // Tabs carry their creator's key from the extension. Iframes belong to their parent tab.
+            // Remote extensions namespace incoming keys with `remote:` to isolate them from local tabs;
+            // strip that prefix on the dialing relay so ownership matches this relay's session keys.
+            const normalizedOwnerKey =
+              currentExtState &&
+              relayState.isRemoteExtension(currentExtState) &&
+              typeof ownerKey === 'string' &&
+              ownerKey.startsWith('remote:')
+                ? ownerKey.slice('remote:'.length)
+                : ownerKey
             const parentSessionId = iframeOwnerSessionId ?? incomingSessionId
             const targetOwnerKey =
               targetParams.targetInfo.type === 'iframe' && parentSessionId
                 ? currentExtState?.connectedTargets.get(parentSessionId)?.ownerKey
-                : ownerKey
+                : normalizedOwnerKey
 
             // State transition: add/update target
             store.setState((s) =>
@@ -960,7 +983,11 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
         const successorExtension = closingExtension ? successorCandidates[0] : undefined
 
         forgetExtensionRuntimes(connectionId)
+        const closingDownloadBehavior = extensionDownloadBehavior.get(connectionId)
         extensionDownloadBehavior.delete(connectionId)
+        if (successorExtension && closingDownloadBehavior && !extensionDownloadBehavior.has(successorExtension.id)) {
+          extensionDownloadBehavior.set(successorExtension.id, closingDownloadBehavior)
+        }
         humanInput.forget({ extensionId: connectionId })
 
         // Chrome-side screencasts end with this connection's debugger sessions
@@ -1021,12 +1048,34 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
         // even if the server is exposed via 0.0.0.0.
         const info = getConnInfo(c)
         const remoteAddress = info.remote.address
-        const isLocalhost = remoteAddress === '127.0.0.1' || remoteAddress === '::1'
+        const isLocalhost = isLoopbackRemoteAddress(remoteAddress)
 
         if (!isLocalhost) {
           logger?.log(pc.red(`Rejecting /extension WebSocket from remote IP: ${remoteAddress}`))
           diagnostics?.('extension.open', 'forbidden')
           return c.text('Forbidden - Extension must be local', 403)
+        }
+
+        const hasForwardingHeaders = Boolean(
+          c.req.header('x-forwarded-for') ||
+            c.req.header('x-forwarded-host') ||
+            c.req.header('forwarded') ||
+            c.req.header('cf-connecting-ip'),
+        )
+        if (hasForwardingHeaders) {
+          logger?.log(pc.red('Rejecting /extension WebSocket: proxy forwarding headers are not allowed'))
+          diagnostics?.('extension.open', 'forbidden')
+          return c.text('Forbidden - Extension must be local', 403)
+        }
+
+        const hostHeader = c.req.header('host')
+        if (hostHeader !== undefined) {
+          const hostname = parseHostname(hostHeader)
+          if (!hostname || !ALLOWED_HOSTS.has(hostname)) {
+            logger?.log(pc.red(`Rejecting /extension WebSocket with unexpected Host header: ${hostHeader || 'none'}`))
+            diagnostics?.('extension.open', 'forbidden')
+            return c.text('Forbidden - Invalid Host header', 403)
+          }
         }
 
         // 2. Origin Validation: Prevent browser-based attacks (CSRF).

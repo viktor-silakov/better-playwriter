@@ -51,9 +51,10 @@ export function getAuth() {
       deviceAuthorization({ verificationUri: '/device', schema: {} }),
       bearer(),
       apiKey({
-        // Requests with x-api-key header automatically resolve to a session,
-        // so all existing requireSession/requireOrgSession calls work transparently.
-        enableSessionForAPIKeys: true,
+        // Never allow x-api-key to impersonate a full BetterAuth session on
+        // /api/auth/*, dashboard, device, or billing routes. Cloud API routes
+        // explicitly verify x-api-key via auth.api.verifyApiKey().
+        enableSessionForAPIKeys: false,
         defaultPrefix: 'pw_',
         // Disable rate limiting: the drizzle adapter doesn't support the
         // incrementOne atomic counter that the rate limiter needs, causing
@@ -84,10 +85,14 @@ export async function getSession(request: RequestHeaders): Promise<Session | nul
   const hasAuthorization = request.headers.has('authorization')
   if (!hasCookie && !hasAuthorization) return null
 
+  const headers = new Headers(request.headers)
+  // Defense-in-depth: never pass x-api-key into BetterAuth session resolution.
+  headers.delete('x-api-key')
+
   const auth = getAuth()
   let session: Awaited<ReturnType<typeof auth.api.getSession>>
   try {
-    session = await auth.api.getSession({ headers: request.headers })
+    session = await auth.api.getSession({ headers })
   } catch (cause) {
     // Stale or corrupt BetterAuth cookies can make getSession throw
     // FAILED_TO_GET_SESSION. Treat that as logged out so protected pages
@@ -118,29 +123,39 @@ export async function requireSession(request: RequestHeaders): Promise<Session> 
 /** Like getSession but also accepts x-api-key header.
  *  Only use this for cloud API routes, not for dashboard/device/billing. */
 export async function getSessionWithApiKey(request: RequestHeaders): Promise<Session | null> {
-  const hasCookie = request.headers.has('cookie')
-  const hasAuthorization = request.headers.has('authorization')
-  const hasApiKey = request.headers.has('x-api-key')
-  if (!hasCookie && !hasAuthorization && !hasApiKey) return null
+  if (request.headers.has('x-api-key')) {
+    const key = request.headers.get('x-api-key')?.trim()
+    if (!key) return null
 
-  const auth = getAuth()
-  let session: Awaited<ReturnType<typeof auth.api.getSession>>
-  try {
-    session = await auth.api.getSession({ headers: request.headers })
-  } catch (cause) {
-    console.error('Failed to get auth session:', cause)
-    return null
+    const auth = getAuth()
+    let verified: Awaited<ReturnType<typeof auth.api.verifyApiKey>>
+    try {
+      verified = await auth.api.verifyApiKey({ body: { key } })
+    } catch (cause) {
+      console.error('Failed to verify API key:', cause)
+      return null
+    }
+    if (!verified.valid || !verified.key?.referenceId) return null
+
+    const db = getDb()
+    const owner = await db.query.user.findFirst({
+      where: { id: verified.key.referenceId },
+      columns: { id: true, name: true, email: true, image: true },
+    })
+    if (!owner) return null
+
+    return {
+      userId: owner.id,
+      user: {
+        id: owner.id,
+        name: owner.name,
+        email: owner.email,
+        image: owner.image ?? null,
+      },
+    }
   }
-  if (!session) return null
-  return {
-    userId: session.user.id,
-    user: {
-      id: session.user.id,
-      name: session.user.name,
-      email: session.user.email,
-      image: session.user.image ?? null,
-    },
-  }
+
+  return getSession(request)
 }
 
 // ── Org helpers ─────────────────────────────────────────────────────
@@ -158,6 +173,17 @@ export async function requireOrgSession(request: RequestHeaders): Promise<{
   if (!session) {
     throw json({ error: 'unauthorized' }, { status: 401 })
   }
+  const org = await ensureOrg(session.userId, session.user.name)
+  return { session, org }
+}
+
+/** Require a browser/bearer session (never x-api-key) + ensure org.
+ *  Used by dashboard and billing actions so API keys cannot access billing. */
+export async function requireOrgBrowserSession(request: RequestHeaders): Promise<{
+  session: Session
+  org: OrgInfo
+}> {
+  const session = await requireSession(request)
   const org = await ensureOrg(session.userId, session.user.name)
   return { session, org }
 }

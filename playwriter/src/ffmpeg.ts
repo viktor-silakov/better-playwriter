@@ -469,14 +469,55 @@ function buildSegmentFilter({
 // Public API
 // ---------------------------------------------------------------------------
 
+function assertFiniteNumber(value: unknown, label: string): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error(`Invalid ${label}: expected a finite number, got ${String(value)}`)
+    }
+    return value
+}
+
+function assertPositiveNumber(value: unknown, label: string): number {
+    const n = assertFiniteNumber(value, label)
+    if (n <= 0) {
+        throw new Error(`Invalid ${label}: must be > 0, got ${n}`)
+    }
+    return n
+}
+
+function assertNonNegativeNumber(value: unknown, label: string): number {
+    const n = assertFiniteNumber(value, label)
+    if (n < 0) {
+        throw new Error(`Invalid ${label}: must be >= 0, got ${n}`)
+    }
+    return n
+}
+
 export async function concatenateVideos(
     options: ConcatenateOptions,
 ): Promise<void> {
     const { outputDimensions, frameRate, inputFiles, outputFile, signal } =
         options
 
-    if (!outputDimensions || !frameRate || !inputFiles || !outputFile) {
+    if (!outputDimensions || frameRate === undefined || !inputFiles || !outputFile) {
         throw new Error('Missing required parameters')
+    }
+    if (!Array.isArray(inputFiles) || inputFiles.length === 0) {
+        throw new Error('At least one input file is required')
+    }
+    const width = assertPositiveNumber(outputDimensions.width, 'outputDimensions.width')
+    const height = assertPositiveNumber(outputDimensions.height, 'outputDimensions.height')
+    const validatedFrameRate = assertPositiveNumber(frameRate, 'frameRate')
+
+    for (const file of inputFiles) {
+        if (file.start !== undefined) {
+            assertNonNegativeNumber(file.start, 'input file start')
+        }
+        if (file.end !== undefined) {
+            assertNonNegativeNumber(file.end, 'input file end')
+        }
+        if (file.start !== undefined && file.end !== undefined && file.end <= file.start) {
+            throw new Error(`Input file end (${file.end}) must be greater than start (${file.start})`)
+        }
     }
 
     const timerId = `concat-${inputFiles.length}-videos-${path.basename(outputFile)}`
@@ -504,7 +545,7 @@ export async function concatenateVideos(
         }
 
         filterComplexParts.push(
-            `${trimmedVideo},fps=${frameRate},scale=${outputDimensions.width}:${outputDimensions.height}[v${index}]`,
+            `${trimmedVideo},fps=${validatedFrameRate},scale=${width}:${height}[v${index}]`,
         )
         videoStreamParts.push(`[v${index}]`)
     })
@@ -559,9 +600,9 @@ export async function speedUpSections(
         throw new Error('At least one speed section is required')
     }
     for (const s of sections) {
-        if (s.speed <= 0) {
-            throw new Error(`Speed must be > 0, got ${s.speed}`)
-        }
+        assertNonNegativeNumber(s.start, 'section start')
+        assertFiniteNumber(s.end, 'section end')
+        assertPositiveNumber(s.speed, 'section speed')
         if (s.end <= s.start) {
             throw new Error(
                 `Section end (${s.end}) must be greater than start (${s.start})`,
@@ -574,11 +615,18 @@ export async function speedUpSections(
     // Probe input when needed for defaults or for passthrough optimization
     const dims = options.outputDimensions
     const fps = options.frameRate
-    const probed = (!dims || !fps) ? await probeVideo(inputFile) : undefined
+    if (dims !== undefined) {
+        assertPositiveNumber(dims.width, 'outputDimensions.width')
+        assertPositiveNumber(dims.height, 'outputDimensions.height')
+    }
+    if (fps !== undefined) {
+        assertPositiveNumber(fps, 'frameRate')
+    }
+    const probed = (!dims || fps === undefined) ? await probeVideo(inputFile) : undefined
 
-    const width = dims?.width ?? probed!.width
-    const height = dims?.height ?? probed!.height
-    const frameRate = fps ?? probed!.frameRate
+    const width = assertPositiveNumber(dims?.width ?? probed!.width, 'width')
+    const height = assertPositiveNumber(dims?.height ?? probed!.height, 'height')
+    const frameRate = assertPositiveNumber(fps ?? probed!.frameRate, 'frameRate')
 
     const encoder = await detectEncoder()
     const encodingArgs = buildEncodingArgs(encoder)
@@ -768,6 +816,13 @@ export async function createDemoVideo(
         speed = 6,
         signal,
     } = options
+
+    assertNonNegativeNumber(durationMs, 'durationMs')
+    assertPositiveNumber(speed, 'speed')
+    for (const t of executionTimestamps) {
+        assertFiniteNumber(t.start, 'executionTimestamp start')
+        assertFiniteNumber(t.end, 'executionTimestamp end')
+    }
 
     const outputFile = options.outputFile ?? (() => {
         const ext = path.extname(recordingPath)

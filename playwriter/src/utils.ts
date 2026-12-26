@@ -109,17 +109,47 @@ export const LOG_CDP_FILE_PATH =
 /** Logs hold cookies, typed text and page content: only this OS user may read them. */
 export const PRIVATE_FILE_MODE = 0o600
 const PRIVATE_DIR_MODE = 0o700
+const IGNORED_CHMOD_CODES = new Set(['EPERM', 'ENOSYS', 'ENOTSUP'])
+
+/** Best-effort chmod: skipped on Windows and ignores unsupported/permission errors. */
+export function tryChmodSync(targetPath: string, mode: number): void {
+  if (process.platform === 'win32') {
+    return
+  }
+  try {
+    fs.chmodSync(targetPath, mode)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (!code || !IGNORED_CHMOD_CODES.has(code)) {
+      throw error
+    }
+  }
+}
+
+export async function tryChmodAsync(targetPath: string, mode: number): Promise<void> {
+  if (process.platform === 'win32') {
+    return
+  }
+  try {
+    await fs.promises.chmod(targetPath, mode)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (!code || !IGNORED_CHMOD_CODES.has(code)) {
+      throw error
+    }
+  }
+}
 
 /** Create a log file's folder and make the file private. Only the default data directory is chmodded. */
 export function preparePrivateLogFile(filePath: string): void {
   const dir = path.dirname(filePath)
   fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE })
   if (path.resolve(dir) === DEFAULT_DATA_DIR) {
-    fs.chmodSync(dir, PRIVATE_DIR_MODE)
+    tryChmodSync(dir, PRIVATE_DIR_MODE)
   }
   fs.writeFileSync(filePath, '', { mode: PRIVATE_FILE_MODE })
   // writeFileSync only applies the mode to new files
-  fs.chmodSync(filePath, PRIVATE_FILE_MODE)
+  tryChmodSync(filePath, PRIVATE_FILE_MODE)
 }
 
 const packageJsonPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json')

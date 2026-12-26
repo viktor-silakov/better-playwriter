@@ -286,8 +286,16 @@ export function createCliRoutes(deps: RelayCliRoutesDeps) {
       }
       // Counted until the response is written, so a drain never exits before the caller has its result.
       activeExecutes++
+      let finished = false
+      const finishOnce = () => {
+        if (finished) return
+        finished = true
+        finishExecute()
+      }
       const outgoing = (c.env as Partial<HttpBindings> | undefined)?.outgoing
-      outgoing?.once('close', finishExecute)
+      if (outgoing && !outgoing.closed) {
+        outgoing.once('close', finishOnce)
+      }
       try {
         const body: {
           sessionId: string | number
@@ -415,8 +423,8 @@ export function createCliRoutes(deps: RelayCliRoutesDeps) {
         logger?.error('Execute endpoint error:', error)
         return c.json({ text: `Server error: ${error.message}`, images: [], screenshots: [], isError: true }, 500)
       } finally {
-        if (!outgoing) {
-          finishExecute()
+        if (!outgoing || outgoing.closed) {
+          finishOnce()
         }
       }
     })

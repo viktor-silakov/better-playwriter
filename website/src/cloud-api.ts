@@ -22,13 +22,16 @@ import {
   PENDING_STALE_MS,
   isPendingSessionId,
   parseCostToCents,
+  chunkIds,
   runBatchIfNotEmpty,
   buildPeriodRolloverStatement,
   buildOrgCostDeltaStatement,
+  buildSessionWatermarkStatement,
   orderCandidateSlots,
   type BatchStatement,
   type WebsiteDb,
 } from './lib/cloud-billing.ts'
+import { stopAndConfirmSession } from './scheduled.ts'
 
 function getBrowserUse() {
   return new BrowserUseClient({ apiKey: env.BROWSER_USE_API_KEY as string })
@@ -155,7 +158,7 @@ async function inspectOrgSessions(
 /** Build ordered D1 batch statements for period rollover, stopped-session cost
  *  deltas, and dead session deletion. Cost deltas must precede deletions so
  *  the SQLite subquery reads each session's pre-delete watermark. */
-function buildCleanupStatements(
+export function buildCleanupStatements(
   db: WebsiteDb,
   {
     orgId,
@@ -189,10 +192,9 @@ function buildCleanupStatements(
       statements.push(costStmt)
     }
   }
-  if (deadIds.length > 0) {
-    const uniqueIds = [...new Set(deadIds)]
+  for (const chunk of chunkIds(deadIds, 90)) {
     statements.push(
-      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, uniqueIds)),
+      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, chunk)),
     )
   }
   return statements
@@ -491,22 +493,42 @@ export const cloudApp = new Spiceflow({ basePath: '/api/cloud' })
         return { ok: true }
       }
 
-      // Stop the BU VM and capture final cost before deleting the row.
-      // stopBrowser returns the final session state including costs.
-      let buSession: BrowserSession | null = null
-      try {
-        buSession = await bu.stopBrowser(cloudSession.browserUseSessionId)
-      } catch {
-        // VM might already be stopped; try to get final state
-        try {
-          buSession = await bu.getBrowser(cloudSession.browserUseSessionId)
-        } catch {
-          // VM is gone, no cost data available
+      // Stop the BU VM and confirm it is no longer active before deleting
+      // the local row. On transient failure or if the VM is still active,
+      // retain the row (still recording any observed cost delta + advancing
+      // watermark) and return 502 so the caller/cron can retry safely.
+      const outcome = await stopAndConfirmSession(bu, cloudSession.browserUseSessionId)
+
+      if (!outcome.confirmed) {
+        if (outcome.activeVm) {
+          const observedProxyCents = parseCostToCents(outcome.activeVm.proxyCost)
+          const observedBrowserCents = parseCostToCents(outcome.activeVm.browserCost)
+          const costIncreased = observedProxyCents > cloudSession.lastProxyCostCents
+            || observedBrowserCents > cloudSession.lastBrowserCostCents
+          if (costIncreased) {
+            const costStmt = buildOrgCostDeltaStatement(db, {
+              orgId: org.id,
+              sessionId: cloudSession.id,
+              observedProxyCents,
+              observedBrowserCents,
+            })
+            const watermarkStmt = buildSessionWatermarkStatement(db, {
+              sessionId: cloudSession.id,
+              observedProxyCents,
+              observedBrowserCents,
+            })
+            await runBatchIfNotEmpty(db, costStmt ? [costStmt, watermarkStmt] : [watermarkStmt])
+          }
         }
+        throw json(
+          { error: 'Failed to confirm cloud browser stopped. Please retry disconnect.' },
+          { status: 502 },
+        )
       }
 
       // Atomic conditional final cost delta + row deletion so concurrent
       // /disconnect, /status, or cron calls never double-charge.
+      const buSession = outcome.stoppedVm
       const costStmt = buSession
         ? buildOrgCostDeltaStatement(db, {
             orgId: org.id,

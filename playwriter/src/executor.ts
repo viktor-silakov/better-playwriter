@@ -17,6 +17,7 @@ import { createRequire, isBuiltin } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { setImmediate as nextTurn } from 'node:timers/promises'
+import * as acorn from 'acorn'
 import { createSmartDiff } from './diff-utils.js'
 import { sleep } from './utils.js'
 import type { TabGroupColor } from './protocol.js'
@@ -305,6 +306,192 @@ function createModuleNotAllowedError(specifier: string): Error {
   )
 }
 
+function collectPatternNames(node: any, names: string[]): void {
+  if (!node || typeof node !== 'object') return
+  switch (node.type) {
+    case 'Identifier':
+      names.push(node.name)
+      return
+    case 'ObjectPattern':
+      for (const prop of node.properties ?? []) {
+        collectPatternNames(prop.type === 'RestElement' ? prop.argument : prop.value, names)
+      }
+      return
+    case 'ArrayPattern':
+      for (const elem of node.elements ?? []) {
+        collectPatternNames(elem, names)
+      }
+      return
+    case 'AssignmentPattern':
+      collectPatternNames(node.left, names)
+      return
+    case 'RestElement':
+      collectPatternNames(node.argument, names)
+      return
+  }
+}
+
+function collectSandboxModuleEdits(
+  node: unknown,
+  edits: Array<{ start: number; end: number; text: string }>,
+  visited: Set<object>,
+  fileUrl: string,
+): void {
+  if (!node || typeof node !== 'object' || visited.has(node)) return
+  visited.add(node)
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectSandboxModuleEdits(item, edits, visited, fileUrl)
+    }
+    return
+  }
+  const rec = node as Record<string, any>
+  if (typeof rec.type !== 'string') return
+  if (rec.type === 'ImportExpression' && typeof rec.start === 'number') {
+    edits.push({ start: rec.start, end: rec.start + 6, text: '__pwImport' })
+  } else if (rec.type === 'MetaProperty' && rec.meta?.name === 'import' && rec.property?.name === 'meta') {
+    edits.push({ start: rec.start, end: rec.end, text: `({ url: ${JSON.stringify(fileUrl)} })` })
+    return
+  }
+  for (const key of Object.keys(rec)) {
+    const child = rec[key]
+    if (
+      Array.isArray(child) ||
+      (child && typeof child === 'object' && typeof (child as { type?: unknown }).type === 'string')
+    ) {
+      collectSandboxModuleEdits(child, edits, visited, fileUrl)
+    }
+  }
+}
+
+function getExportIdentifierName(node: any): string {
+  return node?.type === 'Literal' ? String(node.value) : String(node?.name ?? '')
+}
+
+/**
+ * Transform a local JS/ESM file so it executes inside the VM sandbox rather than
+ * Node's host ESM loader. Static `import` / `export` statements and dynamic
+ * `import()` expressions are routed through `__pwImport` (which enforces
+ * `ALLOWED_MODULES` and `ScopedFS`).
+ */
+function transformLocalModuleForSandbox(source: string, filePath: string): { code: string; isEsm: boolean } {
+  const fileUrl = pathToFileURL(filePath).href
+  let ast: acorn.Program
+  let parsedAsModule = true
+  try {
+    ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module' })
+  } catch {
+    parsedAsModule = false
+    ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true })
+  }
+
+  const edits: Array<{ start: number; end: number; text: string }> = []
+  const visited = new Set<object>()
+  let isEsm = false
+  let importCounter = 0
+
+  for (const stmt of ast.body as any[]) {
+    if (!parsedAsModule) {
+      collectSandboxModuleEdits(stmt, edits, visited, fileUrl)
+      continue
+    }
+    if (stmt.type === 'ImportDeclaration') {
+      isEsm = true
+      const tmp = `__pwImp_${importCounter++}`
+      const lines = [`const ${tmp} = await __pwImport(${JSON.stringify(String(stmt.source.value))});`]
+      for (const spec of stmt.specifiers ?? []) {
+        if (spec.type === 'ImportDefaultSpecifier') {
+          lines.push(`const ${spec.local.name} = ('default' in ${tmp} ? ${tmp}.default : ${tmp});`)
+        } else if (spec.type === 'ImportNamespaceSpecifier') {
+          lines.push(`const ${spec.local.name} = ${tmp};`)
+        } else if (spec.type === 'ImportSpecifier') {
+          const imported = getExportIdentifierName(spec.imported)
+          lines.push(`const ${spec.local.name} = ${tmp}[${JSON.stringify(imported)}];`)
+        }
+      }
+      edits.push({ start: stmt.start, end: stmt.end, text: lines.join(' ') })
+      continue
+    }
+    if (stmt.type === 'ExportAllDeclaration') {
+      isEsm = true
+      const tmp = `__pwImp_${importCounter++}`
+      const lines = [`const ${tmp} = await __pwImport(${JSON.stringify(String(stmt.source.value))});`]
+      if (stmt.exported) {
+        const exported = getExportIdentifierName(stmt.exported)
+        lines.push(`__pwExports[${JSON.stringify(exported)}] = ${tmp};`)
+      } else {
+        lines.push(`for (const __pwK of Object.keys(${tmp})) { if (__pwK !== 'default') __pwExports[__pwK] = ${tmp}[__pwK]; }`)
+      }
+      edits.push({ start: stmt.start, end: stmt.end, text: lines.join(' ') })
+      continue
+    }
+    if (stmt.type === 'ExportNamedDeclaration') {
+      isEsm = true
+      if (stmt.source) {
+        const tmp = `__pwImp_${importCounter++}`
+        const lines = [`const ${tmp} = await __pwImport(${JSON.stringify(String(stmt.source.value))});`]
+        for (const spec of stmt.specifiers ?? []) {
+          const local = getExportIdentifierName(spec.local)
+          const exported = getExportIdentifierName(spec.exported)
+          lines.push(`__pwExports[${JSON.stringify(exported)}] = ${tmp}[${JSON.stringify(local)}];`)
+        }
+        edits.push({ start: stmt.start, end: stmt.end, text: lines.join(' ') })
+      } else if (stmt.declaration) {
+        edits.push({ start: stmt.start, end: stmt.declaration.start, text: '' })
+        const names: string[] = []
+        if (stmt.declaration.type === 'VariableDeclaration') {
+          for (const decl of stmt.declaration.declarations ?? []) {
+            collectPatternNames(decl.id, names)
+          }
+        } else if (stmt.declaration.id?.name) {
+          names.push(stmt.declaration.id.name)
+        }
+        if (names.length > 0) {
+          const bindings = names
+            .map((name) => `Object.defineProperty(__pwExports, ${JSON.stringify(name)}, { enumerable: true, configurable: true, get: () => ${name} });`)
+            .join(' ')
+          edits.push({ start: stmt.end, end: stmt.end, text: `; ${bindings}` })
+        }
+        collectSandboxModuleEdits(stmt.declaration, edits, visited, fileUrl)
+      } else {
+        const bindings = (stmt.specifiers ?? [])
+          .map((spec: any) => {
+            const local = getExportIdentifierName(spec.local)
+            const exported = getExportIdentifierName(spec.exported)
+            return `Object.defineProperty(__pwExports, ${JSON.stringify(exported)}, { enumerable: true, configurable: true, get: () => ${local} });`
+          })
+          .join(' ')
+        edits.push({ start: stmt.start, end: stmt.end, text: bindings })
+      }
+      continue
+    }
+    if (stmt.type === 'ExportDefaultDeclaration') {
+      isEsm = true
+      const decl = stmt.declaration
+      if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id?.name) {
+        edits.push({ start: stmt.start, end: decl.start, text: '' })
+        edits.push({ start: stmt.end, end: stmt.end, text: `; __pwExports.default = ${decl.id.name};` })
+      } else {
+        edits.push({ start: stmt.start, end: decl.start, text: '__pwExports.default = (' })
+        edits.push({ start: decl.end, end: decl.end, text: ');' })
+      }
+      collectSandboxModuleEdits(decl, edits, visited, fileUrl)
+      continue
+    }
+    collectSandboxModuleEdits(stmt, edits, visited, fileUrl)
+  }
+
+  if (edits.length === 0) {
+    return { code: source, isEsm }
+  }
+  edits.sort((a, b) => b.start - a.start || b.end - a.end)
+  let out = source
+  for (const edit of edits) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end)
+  }
+  return { code: out, isEsm }
+}
+
 export class PlaywrightExecutor {
   private isConnected = false
   private browser: Browser | null = null
@@ -335,6 +522,7 @@ export class PlaywrightExecutor {
     Page,
     {
       version: number
+      stateFingerprint: string
       requestedKey: string
       snapshotKey: string
       url: string
@@ -510,28 +698,59 @@ export class PlaywrightExecutor {
     if (!Number.isFinite(ms) || ms < FIXED_WAIT_HINT_MIN_MS || this.fixedWaitHintShown) {
       return undefined
     }
+    const signal = scriptSignal.getStore()
+    if (signal?.aborted || this.disposing || page.isClosed()) {
+      return undefined
+    }
     const started = Date.now()
     let lastChange = started
     let last = ''
     let done = false
-    const sampling = (async () => {
-      while (!done && Date.now() - started < ms) {
-        const size = await evaluateIsolated({
-          target: page,
-          fn: () => {
-            const doc = (globalThis as any).document
-            return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
-          },
-        }).catch(() => last)
-        if (size !== last) {
-          last = size
-          lastChange = Date.now()
+    const wakeController = new AbortController()
+    const onSignalAbort = () => wakeController.abort()
+    signal?.addEventListener('abort', onSignalAbort, { once: true })
+    const sleepCancelable = (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        if (done || wakeController.signal.aborted || signal?.aborted || this.disposing || page.isClosed()) {
+          resolve()
+          return
         }
-        await sleep(250)
+        const onWake = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          wakeController.signal.removeEventListener('abort', onWake)
+          resolve()
+        }, delayMs)
+        wakeController.signal.addEventListener('abort', onWake, { once: true })
+      })
+    const sampling = (async () => {
+      try {
+        while (!done && !signal?.aborted && !this.disposing && !page.isClosed() && Date.now() - started < ms) {
+          const size = await evaluateIsolated({
+            target: page,
+            fn: () => {
+              const doc = (globalThis as any).document
+              return `${doc.getElementsByTagName('*').length}:${doc.body?.textContent?.length ?? 0}`
+            },
+          }).catch(() => last)
+          if (done || signal?.aborted || this.disposing || page.isClosed()) {
+            break
+          }
+          if (size !== last) {
+            last = size
+            lastChange = Date.now()
+          }
+          await sleepCancelable(250)
+        }
+      } finally {
+        signal?.removeEventListener('abort', onSignalAbort)
       }
     })()
     return async () => {
       done = true
+      wakeController.abort()
       await sampling
       const stillAfter = lastChange - started
       if (ms - stillAfter >= FIXED_WAIT_HINT_SPARE_MS && !this.fixedWaitHintShown) {
@@ -543,121 +762,202 @@ export class PlaywrightExecutor {
     }
   }
 
+  private async runBoundedProbe<T>(
+    signal: AbortSignal | undefined,
+    fn: (probeSignal: AbortSignal) => Promise<T>,
+    fallback: T,
+    timeoutMs = 2000,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      return fallback
+    }
+    const probeSignal = signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs)
+    const chromium = await getChromium({ patchright: this.patchright })
+    if (probeSignal.aborted) {
+      return fallback
+    }
+    let onAbort: (() => void) | undefined
+    const probePromise = chromium.runWithAbortSignal(probeSignal, () => fn(probeSignal))
+    probePromise.catch(() => {})
+    try {
+      return await Promise.race([
+        probePromise,
+        new Promise<T>((resolve) => {
+          if (probeSignal.aborted) {
+            resolve(fallback)
+            return
+          }
+          onAbort = () => resolve(fallback)
+          probeSignal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ])
+    } catch {
+      return fallback
+    } finally {
+      if (onAbort) {
+        probeSignal.removeEventListener('abort', onAbort)
+      }
+    }
+  }
+
+  private sleepWithProbeSignal(ms: number, signal: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal.aborted) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   /** One line per page that this execute acted on, with what changed: address, new status, dialogs, focus. */
-  private async describeActionEffects(): Promise<string> {
+  private async describeActionEffects(signal?: AbortSignal): Promise<string> {
     const states = this.actionStates ?? new Map<Page, PageActionState | undefined>()
-    if (states.size === 0 && !this.mousePages?.size) {
+    if ((states.size === 0 && !this.mousePages?.size) || signal?.aborted) {
       return ''
     }
-    const checkChildFramesChanged = async (page: Page): Promise<boolean> => {
-      const frameMap = this.actionFrameSignatures?.get(page)
-      if (!frameMap || frameMap.size === 0) return false
-      const checks = await Promise.all(
-        [...frameMap.entries()].map(async ([targetFrame, beforeSig]) => {
-          if (!beforeSig || targetFrame.isDetached()) return false
-          const afterSig = await captureFrameActionSignature(targetFrame).catch(() => undefined)
-          return Boolean(afterSig && afterSig !== beforeSig)
-        }),
-      )
-      return checks.some(Boolean)
-    }
-    // Run lost-input, held-mouse, undone-fill checks in parallel with per-page action state checks.
-    const [lostInputLines, heldMouseLines, undoneFillLines, pageLines] = await Promise.all([
-      this.describeLostInput(),
-      this.describeHeldMouse(),
-      this.describeUndoneFills(),
-      Promise.all(
-        [...states.entries()].map(async ([page, before]): Promise<string | undefined> => {
-          if (!before || page.isClosed()) {
-            return undefined
-          }
-          // An action's effect, such as a status or a dialog, comes a moment after it returns.
-          const lastActionAt = this.lastActionAt.get(page) ?? 0
-          let since = Date.now() - lastActionAt
-          if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
-          let [after, frameSignatureChanged] = await Promise.all([
-            capturePageActionState(page).catch(() => undefined),
-            checkChildFramesChanged(page),
-          ])
-          if (!after) {
-            return undefined
-          }
-          let parts = describeStateChange(before, after)
-          // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
-          // keep the full window when nothing changed yet, since some forms update after a short request.
-          since = Date.now() - lastActionAt
-          // A click can spend its entire feedback window waiting for the control to become actionable.
-          // The page may create its first live region only after the click is delivered.
-          const completedClickAt = this.completedClicks?.get(page)
-          const clickedAt = completedClickAt !== undefined ? this.lastClickAt.get(page) : undefined
-          const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
-          const slowClick = completedClickAt !== undefined && completedClickAt - lastActionAt >= ACTION_EFFECT_WAIT_MS
-          const confirmStatus =
-            clickedAt !== undefined &&
-            clickedAt >= lastActionAt &&
-            (slowClick || before.hasLiveRegion || after.hasLiveRegion) &&
-            (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS)) &&
-            before.url === after.url &&
-            before.dialogs.join('\n') === after.dialogs.join('\n')
-          const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
-          // When the DOM signature (or targeted child frame) already changed on a non-click action
-          // (fill, select, upload, check) and no live region or in-flight request is pending, the effect
-          // has already landed; skip sleeping out the rest of the 400ms no-change window.
-          // Clicks keep the full window unless a status/dialog/URL already appeared (parts.length > 0),
-          // because a button can change its own caption immediately and insert a status message ~240ms later.
-          const domAlreadyChanged =
-            !this.completedClicks?.has(page) &&
-            (Boolean(before.signature && before.signature !== after.signature) || frameSignatureChanged) &&
-            getNetworkActivity(page).inFlight === 0
-          if (remaining > 0 && (confirmStatus || (!parts.length && !domAlreadyChanged))) {
-            await sleep(remaining)
-            ;[after, frameSignatureChanged] = await Promise.all([
-              capturePageActionState(page).catch(() => undefined),
-              frameSignatureChanged ? Promise.resolve(true) : checkChildFramesChanged(page),
-            ])
-            if (!after) return undefined
-            parts = describeStateChange(before, after)
-          }
-          if (after.liveRegionBusy && clickedAt !== undefined) parts.push('live region is still busy')
-          parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
-          const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
-          if (bars) parts.push(bars)
-          // A submit or a button that did nothing at all: agents read on as if it had worked.
-          if (
-            !parts.length &&
-            !frameSignatureChanged &&
-            this.completedClicks?.has(page) &&
-            before.signature &&
-            before.signature === after.signature
-          ) {
-            parts.push('nothing on the page changed')
-          }
-          if (parts.length > 0) {
-            return `[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`
-          }
-          return undefined
-        }),
-      ),
-    ])
-    const lines: string[] = [...lostInputLines, ...heldMouseLines, ...undoneFillLines, ...pageLines.filter((line): line is string => Boolean(line))]
-    return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+    return this.runBoundedProbe(
+      signal,
+      async (probeSignal) => {
+        const checkChildFramesChanged = async (page: Page): Promise<boolean> => {
+          if (probeSignal.aborted) return false
+          const frameMap = this.actionFrameSignatures?.get(page)
+          if (!frameMap || frameMap.size === 0) return false
+          const checks = await Promise.all(
+            [...frameMap.entries()].map(async ([targetFrame, beforeSig]) => {
+              if (probeSignal.aborted || !beforeSig || targetFrame.isDetached()) return false
+              const afterSig = await captureFrameActionSignature(targetFrame).catch(() => undefined)
+              return Boolean(afterSig && afterSig !== beforeSig)
+            }),
+          )
+          return checks.some(Boolean)
+        }
+        // Run lost-input, held-mouse, undone-fill checks in parallel with per-page action state checks.
+        const [lostInputLines, heldMouseLines, undoneFillLines, pageLines] = await Promise.all([
+          this.describeLostInput(probeSignal),
+          this.describeHeldMouse(probeSignal),
+          this.describeUndoneFills(probeSignal),
+          Promise.all(
+            [...states.entries()].map(async ([page, before]): Promise<string | undefined> => {
+              if (probeSignal.aborted || !before || page.isClosed()) {
+                return undefined
+              }
+              // An action's effect, such as a status or a dialog, comes a moment after it returns.
+              const lastActionAt = this.lastActionAt.get(page) ?? 0
+              let since = Date.now() - lastActionAt
+              if (since < ACTION_EFFECT_EARLY_MS) {
+                await this.sleepWithProbeSignal(ACTION_EFFECT_EARLY_MS - since, probeSignal)
+                if (probeSignal.aborted) return undefined
+              }
+              let [after, frameSignatureChanged] = await Promise.all([
+                capturePageActionState(page).catch(() => undefined),
+                checkChildFramesChanged(page),
+              ])
+              if (!after || probeSignal.aborted) {
+                return undefined
+              }
+              let parts = describeStateChange(before, after)
+              // Most useful actions change the page right away. Return their feedback as soon as it is confirmed;
+              // keep the full window when nothing changed yet, since some forms update after a short request.
+              since = Date.now() - lastActionAt
+              // A click can spend its entire feedback window waiting for the control to become actionable.
+              // The page may create its first live region only after the click is delivered.
+              const completedClickAt = this.completedClicks?.get(page)
+              const clickedAt = completedClickAt !== undefined ? this.lastClickAt.get(page) : undefined
+              const focusOnly = parts.length === 1 && after.focus && after.focus !== before.focus
+              const slowClick = completedClickAt !== undefined && completedClickAt - lastActionAt >= ACTION_EFFECT_WAIT_MS
+              const confirmStatus =
+                clickedAt !== undefined &&
+                clickedAt >= lastActionAt &&
+                (slowClick || before.hasLiveRegion || after.hasLiveRegion) &&
+                (!parts.length || after.liveRegionBusy || (focusOnly && clickedAt - lastActionAt >= ACTION_EFFECT_WAIT_MS)) &&
+                before.url === after.url &&
+                before.dialogs.join('\n') === after.dialogs.join('\n')
+              const remaining = ACTION_EFFECT_WAIT_MS - (confirmStatus ? Date.now() - clickedAt : since)
+              // When the DOM signature (or targeted child frame) already changed on a non-click action
+              // (fill, select, upload, check) and no live region or in-flight request is pending, the effect
+              // has already landed; skip sleeping out the rest of the 400ms no-change window.
+              // Clicks keep the full window unless a status/dialog/URL already appeared (parts.length > 0),
+              // because a button can change its own caption immediately and insert a status message ~240ms later.
+              const domAlreadyChanged =
+                !this.completedClicks?.has(page) &&
+                (Boolean(before.signature && before.signature !== after.signature) || frameSignatureChanged) &&
+                getNetworkActivity(page).inFlight === 0
+              if (remaining > 0 && (confirmStatus || (!parts.length && !domAlreadyChanged))) {
+                await this.sleepWithProbeSignal(remaining, probeSignal)
+                if (probeSignal.aborted) return undefined
+                ;[after, frameSignatureChanged] = await Promise.all([
+                  capturePageActionState(page).catch(() => undefined),
+                  frameSignatureChanged ? Promise.resolve(true) : checkChildFramesChanged(page),
+                ])
+                if (!after || probeSignal.aborted) return undefined
+                parts = describeStateChange(before, after)
+              }
+              if (after.liveRegionBusy && clickedAt !== undefined) parts.push('live region is still busy')
+              parts.push(...(this.answeredDialogs?.get(page) ?? []).slice(0, 3))
+              const bars = before.styles && after.styles ? describeBarChanges(before.styles, after.styles) : ''
+              if (bars) parts.push(bars)
+              // A submit or a button that did nothing at all: agents read on as if it had worked.
+              if (
+                !parts.length &&
+                !frameSignatureChanged &&
+                this.completedClicks?.has(page) &&
+                before.signature &&
+                before.signature === after.signature
+              ) {
+                parts.push('nothing on the page changed')
+              }
+              if (parts.length > 0) {
+                return `[After your actions${states.size > 1 ? ` on ${shortUrl(after.url, after.url)}` : ''}: ${parts.join(' · ')}]`
+              }
+              return undefined
+            }),
+          ),
+        ])
+        if (probeSignal.aborted) return ''
+        const lines: string[] = [...lostInputLines, ...heldMouseLines, ...undoneFillLines, ...pageLines.filter((line): line is string => Boolean(line))]
+        return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+      },
+      '',
+    )
   }
 
   /** Invalid fields and error texts observed after waiting for navigation. */
-  private async describeNavigationMessages(): Promise<string> {
+  private async describeNavigationMessages(signal?: AbortSignal): Promise<string> {
     const pages = [...(this.actionStates?.keys() ?? [])].filter((page) => !page.isClosed()).slice(0, 3)
-    const states = await Promise.all(pages.map((page) => capturePageActionState(page).catch(() => undefined)))
-    const shown = states.flatMap((state) => [...(state?.invalid ?? []).map((name) => `invalid field "${name}"`), ...(state?.errors ?? []).map((text) => `error "${text}"`)]).slice(0, 3)
-    return shown.length ? ` The page shows ${shown.join(', ')}.` : ''
+    if (pages.length === 0 || signal?.aborted) {
+      return ''
+    }
+    return this.runBoundedProbe(
+      signal,
+      async (probeSignal) => {
+        if (probeSignal.aborted) return ''
+        const states = await Promise.all(pages.map((page) => capturePageActionState(page).catch(() => undefined)))
+        if (probeSignal.aborted) return ''
+        const shown = states.flatMap((state) => [...(state?.invalid ?? []).map((name) => `invalid field "${name}"`), ...(state?.errors ?? []).map((text) => `error "${text}"`)]).slice(0, 3)
+        return shown.length ? ` The page shows ${shown.join(', ')}.` : ''
+      },
+      '',
+    )
   }
 
   /** A drag done in this call that left Chrome in a drag: input stops reaching the page until the mouse is let go. */
-  private async describeHeldMouse(): Promise<string[]> {
+  private async describeHeldMouse(signal?: AbortSignal): Promise<string[]> {
     const lines: string[] = []
     for (const page of this.mousePages ?? []) {
+      if (signal?.aborted) break
       if (page.isClosed() || this.inputChecks?.get(page)?.reported) continue
       if (await inputComesThrough(page)) continue
+      if (signal?.aborted) break
       await releaseMouse(page)
+      if (signal?.aborted) break
       lines.push(
         (await inputComesThrough(page))
           ? '[WARNING: a drag in this call left the mouse held and the page stopped taking input; the mouse is released now. If the drop did not happen, the page may need its drag events from a script (dragstart, dragover, drop with a DataTransfer).]'
@@ -668,9 +968,10 @@ export class PlaywrightExecutor {
   }
 
   /** Fields this call filled that are empty again now: a widget (a date picker) took the value back on blur. */
-  private async describeUndoneFills(): Promise<string[]> {
+  private async describeUndoneFills(signal?: AbortSignal): Promise<string[]> {
     const undone: string[] = []
     for (const { page, locator, text, url, at } of this.filledFields ?? []) {
+      if (signal?.aborted) break
       // A form that sent its values (a click after the fill) or moved on clears its fields: that is no lost value.
       if (page.isClosed() || page.url() !== url || (this.lastClickAt.get(page) ?? 0) > at || (this.lastDocumentAt.get(page) ?? 0) > (this.lastActionAt.get(page) ?? 0)) continue
       const value = await scriptActions
@@ -687,23 +988,38 @@ export class PlaywrightExecutor {
    * drag left down blocks them, and letting go of it fixes that. Chrome also stops passing input to some pages'
    * renderer for good (seen after a navigation inside the page): a new tab gets it again, a reload does not.
    */
-  private async describeLostInput(): Promise<string[]> {
+  private async describeLostInput(signal?: AbortSignal): Promise<string[]> {
     const lines: string[] = []
     for (const [page, check] of this.inputChecks ?? []) {
+      if (signal?.aborted) break
       // A new document has a new counter; a page that loaded one took the input that loaded it.
       if (!check?.done || check.reported || page.isClosed() || (this.lastDocumentAt.get(page) ?? 0) > check.at) continue
       const lastActionAt = this.lastActionAt.get(page) ?? 0
       let since = Date.now() - lastActionAt
-      if (since < ACTION_EFFECT_EARLY_MS) await sleep(ACTION_EFFECT_EARLY_MS - since)
+      if (since < ACTION_EFFECT_EARLY_MS) {
+        if (signal) {
+          await this.sleepWithProbeSignal(ACTION_EFFECT_EARLY_MS - since, signal)
+        } else {
+          await sleep(ACTION_EFFECT_EARLY_MS - since)
+        }
+        if (signal?.aborted) break
+      }
       let count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
+      if (signal?.aborted) break
       since = Date.now() - lastActionAt
       if (count === check.base && since < ACTION_EFFECT_WAIT_MS) {
-        await sleep(ACTION_EFFECT_WAIT_MS - since)
+        if (signal) {
+          await this.sleepWithProbeSignal(ACTION_EFFECT_WAIT_MS - since, signal)
+        } else {
+          await sleep(ACTION_EFFECT_WAIT_MS - since)
+        }
+        if (signal?.aborted) break
         count = (await evaluateIsolated({ target: page, fn: readTrustedInput }).catch(() => -1)) as number
       }
-      if (count !== check.base) continue
+      if (signal?.aborted || count !== check.base) continue
       check.reported = true
       await releaseMouse(page)
+      if (signal?.aborted) break
       const back = await inputComesThrough(page)
       lines.push(
         back
@@ -753,7 +1069,11 @@ export class PlaywrightExecutor {
   private pendingOperations = 0
   private lastActivityAt = Date.now()
   private disposing = false
+  private disposeController = new AbortController()
   private disposePromise: Promise<void> | null = null
+  /** Persistent capture APIs so recording/streaming spans multiple execute() calls in one session. */
+  private recordingApi: (ReturnType<typeof createRecordingApi> & { cancelAll?: () => Promise<void> }) | null = null
+  private streamApiPromise: Promise<ReturnType<typeof createStreamApi> & { stopAll?: () => Promise<void> }> | null = null
   /** Pending agent timers, cleared on reset and dispose. */
   private sandboxTimers = new Set<ReturnType<typeof setTimeout>>()
   private sandboxTimerGlobals = this.createSandboxTimerGlobals()
@@ -874,12 +1194,128 @@ export class PlaywrightExecutor {
       return originalRequire(id)
     }) as NodeRequire
 
-    sandboxedRequire.resolve = originalRequire.resolve
-    sandboxedRequire.cache = originalRequire.cache
-    sandboxedRequire.extensions = originalRequire.extensions
-    sandboxedRequire.main = originalRequire.main
+    const sandboxedResolve = ((id: string, options?: { paths?: string[] }) => {
+      if (!ALLOWED_MODULES.has(id)) {
+        throw createModuleNotAllowedError(id)
+      }
+      return originalRequire.resolve(id, options)
+    }) as NodeRequire['resolve']
+    sandboxedResolve.paths = (id: string) => {
+      if (!ALLOWED_MODULES.has(id)) {
+        throw createModuleNotAllowedError(id)
+      }
+      return originalRequire.resolve.paths(id)
+    }
+
+    sandboxedRequire.resolve = sandboxedResolve
+    sandboxedRequire.cache = Object.create(null)
+    sandboxedRequire.extensions = Object.create(null)
+    sandboxedRequire.main = undefined
 
     return sandboxedRequire
+  }
+
+  private getCaptureLogger() {
+    return {
+      log: (...args: unknown[]) => {
+        this.logger.log('[playwriter]', ...args)
+      },
+      error: (...args: unknown[]) => {
+        this.logger.error('[playwriter]', ...args)
+      },
+    }
+  }
+
+  private validateStreamDestination(dest: string): void {
+    if (typeof dest !== 'string' || !dest.trim()) {
+      throw new Error('Invalid stream destination: must be a non-empty rtmp:// or rtmps:// URL')
+    }
+    if (dest.trim() !== dest || dest.startsWith('-') || /[\x00-\x1f\x7f]/.test(dest)) {
+      throw new Error('Invalid stream destination: must not start with "-" or contain control characters')
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(dest)
+    } catch {
+      throw new Error('Invalid stream destination: must be a valid rtmp:// or rtmps:// URL')
+    }
+    if ((parsed.protocol !== 'rtmp:' && parsed.protocol !== 'rtmps:') || !parsed.hostname) {
+      throw new Error(`Invalid stream destination protocol "${parsed.protocol}": only rtmp:// and rtmps:// URLs are allowed`)
+    }
+  }
+
+  private getRecordingApi() {
+    if (!this.recordingApi) {
+      const options = {
+        ghostCursorController: this.ghostCursorController,
+        logger: this.getCaptureLogger(),
+        cwd: this.sessionCwd,
+        validatePath: (resolvedPath: string) => {
+          this.scopedFs.assertPathAllowed(resolvedPath)
+        },
+        onWarning: (message: string) => {
+          this.enqueueWarning(message)
+        },
+        onStart: () => {
+          this.recordingStartedAt = Date.now()
+          this.executionTimestamps = []
+        },
+        onFinish: () => {
+          this.recordingStartedAt = null
+          this.executionTimestamps = []
+        },
+        getExecutionTimestamps: () => {
+          return this.executionTimestamps
+        },
+      }
+      this.recordingApi = createRecordingApi(options as Parameters<typeof createRecordingApi>[0]) as ReturnType<
+        typeof createRecordingApi
+      > & { cancelAll?: () => Promise<void> }
+    }
+    return this.recordingApi
+  }
+
+  private getStreamApi() {
+    if (!this.streamApiPromise) {
+      this.streamApiPromise = import('./screen-stream.js')
+        .then(({ createStreamApi }) => {
+          const options = {
+            logger: this.getCaptureLogger(),
+            validateDestination: (dest: string) => {
+              this.validateStreamDestination(dest)
+            },
+          }
+          return createStreamApi(options as Parameters<typeof createStreamApi>[0]) as ReturnType<
+            typeof createStreamApi
+          > & { stopAll?: () => Promise<void> }
+        })
+        .catch((error) => {
+          this.streamApiPromise = null
+          throw error
+        })
+    }
+    return this.streamApiPromise
+  }
+
+  private async stopActiveCaptures(): Promise<void> {
+    const recordingApi = this.recordingApi
+    this.recordingApi = null
+    if (recordingApi) {
+      await recordingApi.cancelAll?.().catch((error) => {
+        this.logger.error('Error cancelling active recordings:', error)
+      })
+    }
+    const streamApiPromise = this.streamApiPromise
+    this.streamApiPromise = null
+    if (streamApiPromise) {
+      await streamApiPromise
+        .then((api) => api.stopAll?.())
+        .catch((error) => {
+          this.logger.error('Error stopping active streams:', error)
+        })
+    }
+    this.recordingStartedAt = null
+    this.executionTimestamps = []
   }
 
   private clearExecutionState() {
@@ -918,6 +1354,9 @@ export class PlaywrightExecutor {
     this.pendingOperations++
     const run = async () => {
       try {
+        if (this.disposing && !allowDuringDispose) {
+          throw new Error('Session is being deleted')
+        }
         return await operation()
       } finally {
         this.pendingOperations--
@@ -1891,6 +2330,7 @@ export class PlaywrightExecutor {
   }
 
   private async resetInternal(): Promise<{ context: BrowserContext }> {
+    await this.stopActiveCaptures()
     this.suppressPageCloseWarnings = true
     try {
       if (this.isHeadlessMode()) {
@@ -1962,6 +2402,9 @@ export class PlaywrightExecutor {
     const handoffPages = new Set<Page>()
 
     const abortController = new AbortController()
+    const effectiveSignal = signal
+      ? AbortSignal.any([signal, this.disposeController.signal])
+      : this.disposeController.signal
     const callIntervals = new Set<ReturnType<typeof setTimeout>>()
     let phase: 'queue' | 'connection' | undefined = 'queue'
     let scriptWatchdogError: CodeExecutionTimeoutError | undefined
@@ -1976,17 +2419,17 @@ export class PlaywrightExecutor {
     }
 
     try {
-      // The caller left while this execute waited for the session lock.
-      if (signal?.aborted) {
+      // The caller left or the session was disposed while this execute waited for the session lock.
+      if (effectiveSignal.aborted) {
         throw new ExecuteCancelledError()
       }
       phase = undefined
       onStart?.()
       phase = 'connection'
       const connectStartedAt = Date.now()
-      const { context } = await this.ensureConnection({ timeout: Math.max(1, timeout), signal })
+      const { context } = await this.ensureConnection({ timeout: Math.max(1, timeout), signal: effectiveSignal })
       phase = undefined
-      if (signal?.aborted) {
+      if (effectiveSignal.aborted) {
         throw new ExecuteCancelledError()
       }
       remainingTimeout = Math.max(1, timeout - (Date.now() - connectStartedAt))
@@ -2092,7 +2535,13 @@ export class PlaywrightExecutor {
             getNetworkActivity(resolvedPage).inFlight === 0
           ) {
             const currentWatch = await readSnapshotMutationWatch(resolvedPage, wantInlineStyles).catch(() => undefined)
-            if (currentWatch && !currentWatch.busy && currentWatch.version === watchState.version) {
+            if (
+              currentWatch &&
+              !currentWatch.busy &&
+              !currentWatch.hasShadowRoot &&
+              currentWatch.version === watchState.version &&
+              currentWatch.stateFingerprint === watchState.stateFingerprint
+            ) {
               const stylesBefore = this.snapshotStyles.get(resolvedPage)
               const stylesNow = currentWatch.inlineStyles
               if (stylesNow) this.snapshotStyles.set(resolvedPage, stylesNow)
@@ -2289,17 +2738,21 @@ export class PlaywrightExecutor {
           }
         }
 
-        const [probed, watchVersion] = await Promise.all([pageProbePromise, watchVersionPromise])
+        const [probed, watchInstall] = await Promise.all([pageProbePromise, watchVersionPromise])
         frameNotes = probed.frameNotes
-        if (wantMutationWatch && watchVersion !== undefined) {
+        if (wantMutationWatch && watchInstall !== undefined) {
+          const hasShadowRoot =
+            Boolean(captured.hasClosedShadow || (captured as { hasShadowRoot?: boolean }).hasShadowRoot) ||
+            watchInstall.hasShadowRoot
           this.lastSnapshotWatch.set(resolvedPage, {
-            version: watchVersion,
+            version: watchInstall.version,
+            stateFingerprint: watchInstall.stateFingerprint,
             requestedKey,
             snapshotKey,
             url: resolvedPage.url(),
             documentGeneration: this.pageDocumentGenerations.get(resolvedPage) || 0,
             frameNotes,
-            hasFramesOrClosedShadow: Boolean(captured.hasClosedShadow) || resolvedPage.frames().length > 1,
+            hasFramesOrClosedShadow: hasShadowRoot || resolvedPage.frames().length > 1,
           })
         } else if (shouldCacheSnapshot && !search) {
           this.lastSnapshotWatch.delete(resolvedPage)
@@ -2596,9 +3049,63 @@ export class PlaywrightExecutor {
       const resizedImageCollector: Array<{ data: string; mimeType: string }> = []
 
       const resizeImageForAgentFn: typeof resizeImageForAgent = async (options) => {
-        const result = await resizeImageForAgent(options)
+        const baseCwd = this.sessionCwd || process.cwd()
+        const rawInput: unknown = options?.input
+        let resolvedInput: string | Buffer
+        if (Buffer.isBuffer(rawInput)) {
+          resolvedInput = rawInput
+        } else if (rawInput instanceof URL) {
+          const filePath = fileURLToPath(rawInput)
+          resolvedInput = this.scopedFs.assertPathAllowed(path.resolve(baseCwd, filePath))
+        } else if (typeof rawInput === 'string') {
+          resolvedInput = this.scopedFs.assertPathAllowed(path.resolve(baseCwd, rawInput))
+        } else {
+          throw new TypeError('resizeImageForAgent options.input must be a string, URL, or Buffer')
+        }
+
+        const rawOutput: unknown = options?.output
+        let resolvedOutput: string | undefined
+        if (rawOutput === undefined) {
+          resolvedOutput = undefined
+        } else if (rawOutput instanceof URL) {
+          const filePath = fileURLToPath(rawOutput)
+          resolvedOutput = this.scopedFs.assertPathAllowed(path.resolve(baseCwd, filePath))
+        } else if (typeof rawOutput === 'string') {
+          resolvedOutput = this.scopedFs.assertPathAllowed(path.resolve(baseCwd, rawOutput))
+        } else {
+          throw new TypeError('resizeImageForAgent options.output must be a string or URL')
+        }
+
+        const result = await resizeImageForAgent({
+          ...options,
+          input: resolvedInput,
+          output: resolvedOutput,
+        })
         resizedImageCollector.push({ data: result.buffer.toString('base64'), mimeType: result.mimeType })
         return result
+      }
+
+      const createDemoVideoFn: typeof createDemoVideo = async (options) => {
+        const baseCwd = this.sessionCwd || process.cwd()
+        const rawRecordingPath = options.recordingPath
+        const resolvedRecordingPath = this.scopedFs.assertPathAllowed(
+          path.resolve(baseCwd, String(rawRecordingPath)),
+        )
+        const rawOutputFileOption = options.outputFile
+        const rawOutputFile =
+          rawOutputFileOption ??
+          (() => {
+            const ext = path.extname(resolvedRecordingPath)
+            const base = path.basename(resolvedRecordingPath, ext)
+            const dir = path.dirname(resolvedRecordingPath)
+            return path.join(dir, `${base}-demo${ext}`)
+          })()
+        const resolvedOutputFile = this.scopedFs.assertPathAllowed(path.resolve(baseCwd, String(rawOutputFile)))
+        return createDemoVideo({
+          ...options,
+          recordingPath: resolvedRecordingPath,
+          outputFile: resolvedOutputFile,
+        })
       }
 
       const screenshotWithAccessibilityLabelsFn = async (options: {
@@ -2680,41 +3187,6 @@ export class PlaywrightExecutor {
         await ghostCursorController.hide({ page: targetPage })
       }
 
-      // Native screen recording
-      const captureLogger = {
-        log: (...args: unknown[]) => {
-          this.logger.log('[playwriter]', ...args)
-        },
-        error: (...args: unknown[]) => {
-          this.logger.error('[playwriter]', ...args)
-        },
-      }
-      const recordingApi = createRecordingApi({
-        ghostCursorController,
-        logger: captureLogger,
-        cwd: self.sessionCwd,
-        onWarning: (message) => {
-          self.enqueueWarning(message)
-        },
-        onStart: () => {
-          self.recordingStartedAt = Date.now()
-          self.executionTimestamps = []
-        },
-        onFinish: () => {
-          self.recordingStartedAt = null
-          self.executionTimestamps = []
-        },
-        getExecutionTimestamps: () => {
-          return self.executionTimestamps
-        },
-      })
-
-      let streamApi: Promise<ReturnType<typeof createStreamApi>> | undefined
-      const getStreamApi = () => {
-        streamApi ??= import('./screen-stream.js').then(({ createStreamApi }) => createStreamApi({ logger: captureLogger }))
-        return streamApi
-      }
-
       const sandboxedGetBuiltinModule = (id: string) => {
         if (!ALLOWED_MODULES.has(id)) {
           throw createModuleNotAllowedError(id)
@@ -2732,57 +3204,118 @@ export class PlaywrightExecutor {
       }
 
       const sandboxEntryPath = path.join(this.sessionCwd || process.cwd(), SANDBOX_FILENAME)
-      const sandboxedDynamicImport = async (rawSpecifier: unknown, _options?: unknown): Promise<unknown> => {
+      const sandboxModuleCache = new Map<string, unknown>()
+      let vmContext!: vm.Context
+
+      const loadLocalModuleInSandbox = async (filePath: string): Promise<unknown> => {
+        const allowed = this.scopedFs.assertPathAllowed(filePath)
+        const realPath = fs.realpathSync(allowed)
+        this.scopedFs.assertPathAllowed(realPath)
+        const cached = sandboxModuleCache.get(realPath)
+        if (cached) {
+          return cached
+        }
+
+        const source = fs.readFileSync(realPath, 'utf8')
+        if (path.extname(realPath).toLowerCase() === '.json') {
+          const ns = Object.freeze({ default: JSON.parse(source) })
+          sandboxModuleCache.set(realPath, ns)
+          return ns
+        }
+
+        const { code: transformed, isEsm } = transformLocalModuleForSandbox(source, realPath)
+        const esmExports: Record<string, unknown> = Object.create(null)
+        const cjsModule = { exports: {} as Record<string, unknown> }
+        sandboxModuleCache.set(realPath, isEsm ? esmExports : cjsModule.exports)
+
+        const localImport = (spec: unknown) => sandboxedDynamicImport(spec, undefined, realPath)
+        const wrapper = `(async (__pwExports, module, exports, require, __filename, __dirname, __pwImport) => {\n${transformed}\n})`
+        const modScript = new vm.Script(wrapper, { filename: realPath })
+        const fn = modScript.runInContext(vmContext, { timeout: remainingTimeout, displayErrors: true }) as Function
+        try {
+          await fn(
+            esmExports,
+            cjsModule,
+            cjsModule.exports,
+            this.sandboxedRequire,
+            realPath,
+            path.dirname(realPath),
+            localImport,
+          )
+        } catch (error) {
+          sandboxModuleCache.delete(realPath)
+          throw error
+        }
+
+        if (isEsm) {
+          return esmExports
+        }
+        const exported = cjsModule.exports
+        const result =
+          exported && typeof exported === 'object'
+            ? { ...exported, default: exported }
+            : { default: exported }
+        sandboxModuleCache.set(realPath, result)
+        return result
+      }
+
+      const loadAllowedBuiltin = async (id: string, displaySpecifier = id): Promise<unknown> => {
+        if (!ALLOWED_MODULES.has(id)) {
+          throw createModuleNotAllowedError(displaySpecifier)
+        }
+        if (id === 'fs' || id === 'node:fs') {
+          return { ...this.scopedFs, promises: this.scopedFs.promises, default: this.scopedFs }
+        }
+        if (id === 'fs/promises' || id === 'node:fs/promises') {
+          return { ...this.scopedFs.promises, default: this.scopedFs.promises }
+        }
+        if (id === 'v8' || id === 'node:v8') {
+          const safeV8 = createSafeV8Module()
+          return { ...safeV8, default: safeV8 }
+        }
+        return import(id.startsWith('node:') ? id : `node:${id}`)
+      }
+
+      const sandboxedDynamicImport = async (
+        rawSpecifier: unknown,
+        _options?: unknown,
+        fromPath = sandboxEntryPath,
+      ): Promise<unknown> => {
         const specifier = String(rawSpecifier)
 
         if (/^(?:data|https?):/i.test(specifier)) {
           throw createModuleNotAllowedError(specifier)
         }
 
-        if (specifier === 'fs' || specifier === 'node:fs') {
-          return { ...this.scopedFs, promises: this.scopedFs.promises, default: this.scopedFs }
-        }
-        if (specifier === 'fs/promises' || specifier === 'node:fs/promises') {
-          return { ...this.scopedFs.promises, default: this.scopedFs.promises }
-        }
-        if (specifier === 'v8' || specifier === 'node:v8') {
-          const safeV8 = createSafeV8Module()
-          return { ...safeV8, default: safeV8 }
-        }
-
         if (specifier.startsWith('node:') || isBuiltin(specifier)) {
-          if (!ALLOWED_MODULES.has(specifier)) {
-            throw createModuleNotAllowedError(specifier)
-          }
-          return import(specifier.startsWith('node:') ? specifier : `node:${specifier}`)
+          return loadAllowedBuiltin(specifier)
         }
 
         if (specifier.startsWith('file:')) {
           const filePath = fileURLToPath(specifier)
-          const allowed = this.scopedFs.assertPathAllowed(filePath)
-          return import(pathToFileURL(allowed).href)
+          return loadLocalModuleInSandbox(filePath)
         }
 
         if (
           specifier.startsWith('./') ||
           specifier.startsWith('../') ||
           specifier === '.' ||
-          specifier === '..' ||
-          path.isAbsolute(specifier) ||
-          isWindowsAbsolutePath(specifier)
+          specifier === '..'
         ) {
-          const allowed = this.scopedFs.assertPathAllowed(specifier)
-          return import(pathToFileURL(allowed).href)
+          const resolvedLocal = path.resolve(path.dirname(fromPath), specifier)
+          return loadLocalModuleInSandbox(resolvedLocal)
         }
 
-        const resolved = createRequire(sandboxEntryPath).resolve(specifier)
-        if (isBuiltin(resolved) || resolved.startsWith('node:')) {
-          if (!ALLOWED_MODULES.has(resolved)) {
-            throw createModuleNotAllowedError(specifier)
-          }
-          return import(resolved.startsWith('node:') ? resolved : `node:${resolved}`)
+        if (path.isAbsolute(specifier) || isWindowsAbsolutePath(specifier)) {
+          return loadLocalModuleInSandbox(specifier)
         }
-        return import(pathToFileURL(resolved).href)
+
+        const resolved = createRequire(fromPath).resolve(specifier)
+        if (resolved.startsWith('node:') || isBuiltin(resolved)) {
+          return loadAllowedBuiltin(resolved, specifier)
+        }
+        this.scopedFs.assertPathAllowed(resolved)
+        return loadLocalModuleInSandbox(resolved)
       }
 
       const DEFAULT_INSPECT_PROPS = ['overflow-y', 'overflow-x', 'position', 'max-height', 'display', 'flex-direction', 'flex-shrink']
@@ -2963,15 +3496,45 @@ export class PlaywrightExecutor {
           return clearHandoff(options)
         },
         recording: {
-          start: recordingApi.start,
-          stop: recordingApi.stop,
+          start: async (opts: Parameters<ReturnType<typeof createRecordingApi>['start']>[0]) => {
+            if (!opts) {
+              return self.getRecordingApi().start(opts)
+            }
+            const rawOutputPath = opts.outputPath
+            const resolvedOutput = rawOutputPath
+              ? self.scopedFs.assertPathAllowed(path.resolve(self.sessionCwd || process.cwd(), String(rawOutputPath)))
+              : rawOutputPath
+            return self.getRecordingApi().start({ ...opts, outputPath: resolvedOutput })
+          },
+          stop: (opts?: CaptureTargetOptions) => self.getRecordingApi().stop(opts),
         },
         stream: {
-          start: async (options: Omit<StartStreamOptions, 'logger'>) => (await getStreamApi()).start(options),
-          stop: async (options?: CaptureTargetOptions) => (await getStreamApi()).stop(options),
-          status: async (options?: CaptureTargetOptions) => (await getStreamApi()).status(options),
+          start: async (options: Omit<StartStreamOptions, 'logger'>) => {
+            const rawRtmpUrls: unknown = options?.rtmpUrls
+            if (rawRtmpUrls === undefined) {
+              return (await self.getStreamApi()).start(
+                options ? { ...options, rtmpUrls: undefined as unknown as string[] } : options,
+              )
+            }
+            if (!Array.isArray(rawRtmpUrls)) {
+              throw new TypeError('rtmpUrls must be a non-empty array of strings')
+            }
+            const len = rawRtmpUrls.length
+            if (!Number.isInteger(len) || len <= 0) {
+              throw new TypeError('rtmpUrls must be a non-empty array of strings')
+            }
+            const rtmpUrls: string[] = []
+            for (let i = 0; i < len; i += 1) {
+              const dest = String(rawRtmpUrls[i])
+              self.validateStreamDestination(dest)
+              rtmpUrls.push(dest)
+            }
+            return (await self.getStreamApi()).start({ ...options, rtmpUrls })
+          },
+          stop: async (options?: CaptureTargetOptions) => (await self.getStreamApi()).stop(options),
+          status: async (options?: CaptureTargetOptions) => (await self.getStreamApi()).status(options),
         },
-        createDemoVideo,
+        createDemoVideo: createDemoVideoFn,
         resetPlaywright: async () => {
           const { context: newContext } = await self.resetInternal()
           vmContextObj.context = newContext
@@ -2985,36 +3548,146 @@ export class PlaywrightExecutor {
         __pwImport: sandboxedDynamicImport,
         ...usefulGlobals,
         ...callTimerGlobals,
-        // Expose process with safety overrides:
-        // - cwd() returns the session's cwd instead of the relay server's cwd
-        // - exit() is blocked to prevent killing the relay server
-        // - chdir() is blocked to prevent affecting other sessions
-        // - getBuiltinModule() is blocked because it bypasses ALLOWED_MODULES (issue #105)
-        //   Uses getOwnPropertyDescriptor trap too, otherwise
-        //   Object.getOwnPropertyDescriptor(process, 'getBuiltinModule').value() bypasses get trap
-        process: new Proxy(process, {
-          get(target, prop, receiver) {
-            if (prop === 'cwd') return () => self.sessionCwd || target.cwd()
-            if (prop === 'exit') return () => { throw new Error('process.exit() is not allowed in the sandbox') }
-            if (prop === 'chdir') return () => { throw new Error('process.chdir() is not allowed in the sandbox, use a new session with a different cwd instead') }
-            if (prop === 'getBuiltinModule') return sandboxedGetBuiltinModule
-            return Reflect.get(target, prop, receiver)
-          },
-          // Prevent Object.getOwnPropertyDescriptor(process, 'getBuiltinModule').value()
-          // from bypassing the Proxy get trap
-          getOwnPropertyDescriptor(target, prop) {
-            const desc = Object.getOwnPropertyDescriptor(target, prop)
-            if (!desc) return desc
-            if (prop === 'getBuiltinModule') {
-              return { ...desc, value: sandboxedGetBuiltinModule }
-            }
-            return desc
-          },
-        }),
+        // Expose a strict allowlist facade for process backed by a null-prototype target:
+        // - Zero pass-through to host `process` for unknown properties (returns undefined)
+        // - Safe read-only metadata/copies and bound diagnostic helpers only
+        // - Explicit blocked stubs for dangerous/EventEmitter/internal methods in both get and getOwnPropertyDescriptor
+        // - Rejects all mutations (set, defineProperty, deleteProperty, setPrototypeOf)
+        process: (() => {
+          const baseCwd = self.sessionCwd || process.cwd()
+          const blocked = (name: string, detail?: string) => () => {
+            throw new Error(detail ?? `process.${name}() is not allowed in the sandbox`)
+          }
+          const safeHrtime = Object.freeze(
+            Object.assign(
+              (time?: [number, number]) => process.hrtime(time),
+              { bigint: () => process.hrtime.bigint() },
+            ),
+          )
+          const safeMemoryUsage = Object.freeze(
+            Object.assign(
+              () => process.memoryUsage(),
+              { rss: () => process.memoryUsage.rss() },
+            ),
+          )
+          const facadeTarget: Record<PropertyKey, unknown> = Object.create(null)
+          const entries: Record<string, unknown> = {
+            // Safe read-only properties and bound methods
+            env: Object.freeze({ ...process.env }),
+            platform: process.platform,
+            arch: process.arch,
+            version: process.version,
+            versions: Object.freeze({ ...process.versions }),
+            argv: Object.freeze([...process.argv]),
+            execArgv: Object.freeze([...process.execArgv]),
+            pid: process.pid,
+            ppid: process.ppid,
+            title: process.title,
+            release: Object.freeze({ ...process.release }),
+            features: Object.freeze({ ...(process as unknown as { features?: Record<string, unknown> }).features }),
+            cwd: () => baseCwd,
+            hrtime: safeHrtime,
+            uptime: () => process.uptime(),
+            memoryUsage: safeMemoryUsage,
+            cpuUsage: (prev?: NodeJS.CpuUsage) => process.cpuUsage(prev),
+            nextTick: process.nextTick.bind(process),
+            getBuiltinModule: sandboxedGetBuiltinModule,
+            // Explicitly hidden sensitive properties
+            report: undefined,
+            mainModule: undefined,
+            _events: undefined,
+            // Explicitly blocked process/EventEmitter/internal methods
+            exit: blocked('exit'),
+            reallyExit: blocked('reallyExit'),
+            abort: blocked('abort'),
+            kill: blocked('kill'),
+            _kill: blocked('_kill'),
+            chdir: blocked(
+              'chdir',
+              'process.chdir() is not allowed in the sandbox, use a new session with a different cwd instead',
+            ),
+            binding: blocked('binding'),
+            _linkedBinding: blocked('_linkedBinding'),
+            dlopen: blocked('dlopen'),
+            execve: blocked('execve'),
+            loadEnvFile: blocked('loadEnvFile'),
+            _fatalException: blocked('_fatalException'),
+            setUncaughtExceptionCaptureCallback: blocked('setUncaughtExceptionCaptureCallback'),
+            _debugProcess: blocked('_debugProcess'),
+            _debugEnd: blocked('_debugEnd'),
+            umask: blocked('umask'),
+            setuid: blocked('setuid'),
+            seteuid: blocked('seteuid'),
+            setgid: blocked('setgid'),
+            setegid: blocked('setegid'),
+            setgroups: blocked('setgroups'),
+            initgroups: blocked('initgroups'),
+            emit: blocked('emit'),
+            on: blocked('on'),
+            once: blocked('once'),
+            off: blocked('off'),
+            addListener: blocked('addListener'),
+            removeListener: blocked('removeListener'),
+            removeAllListeners: blocked('removeAllListeners'),
+            prependListener: blocked('prependListener'),
+            prependOnceListener: blocked('prependOnceListener'),
+            listeners: blocked('listeners'),
+            rawListeners: blocked('rawListeners'),
+            _getActiveHandles: blocked('_getActiveHandles'),
+            _getActiveRequests: blocked('_getActiveRequests'),
+            _tickCallback: blocked('_tickCallback'),
+            _rawDebug: blocked('_rawDebug'),
+            openStdin: blocked('openStdin'),
+            ref: blocked('ref'),
+            unref: blocked('unref'),
+            setSourceMapsEnabled: blocked('setSourceMapsEnabled'),
+          }
+          for (const [key, value] of Object.entries(entries)) {
+            Object.defineProperty(facadeTarget, key, {
+              value,
+              writable: false,
+              enumerable: true,
+              configurable: false,
+            })
+          }
+          Object.freeze(facadeTarget)
+          return new Proxy(facadeTarget, {
+            get(target, prop) {
+              if (Object.prototype.hasOwnProperty.call(target, prop)) {
+                return target[prop]
+              }
+              return undefined
+            },
+            getOwnPropertyDescriptor(target, prop) {
+              if (Object.prototype.hasOwnProperty.call(target, prop)) {
+                return Object.getOwnPropertyDescriptor(target, prop)
+              }
+              return undefined
+            },
+            has(target, prop) {
+              return Object.prototype.hasOwnProperty.call(target, prop)
+            },
+            ownKeys(target) {
+              return Reflect.ownKeys(target)
+            },
+            set() {
+              return false
+            },
+            defineProperty() {
+              return false
+            },
+            deleteProperty() {
+              return false
+            },
+            setPrototypeOf() {
+              return false
+            },
+          })
+        })(),
       }
 
       if (diagnostics) observeToolMethods(vmContextObj, toolHelpers)
-      const vmContext = vm.createContext(vmContextObj)
+      vmContext = vm.createContext(vmContextObj)
       // No default page: reading `page` throws so agents pick or create their own tab.
       // The getter lives on the global's prototype, inside the context: vm swallows errors thrown by
       // sandbox getters (host-side always, own properties of globalThis too since Node 26), and the
@@ -3060,7 +3733,7 @@ export class PlaywrightExecutor {
         let onCallerAbort: (() => void) | undefined
         try {
           const chromium = await getChromium({ patchright: this.patchright })
-          if (signal?.aborted) {
+          if (effectiveSignal.aborted) {
             throw new ExecuteCancelledError()
           }
           // Runs in this executor's async context, so a forgotten await becomes a warning in this session.
@@ -3095,13 +3768,17 @@ export class PlaywrightExecutor {
               onCallerAbort = () => {
                 stop(new ExecuteCancelledError())
               }
-              signal?.addEventListener('abort', onCallerAbort, { once: true })
+              if (effectiveSignal.aborted) {
+                onCallerAbort()
+              } else {
+                effectiveSignal.addEventListener('abort', onCallerAbort, { once: true })
+              }
             }),
           ])
         } finally {
           clearTimeout(timer)
           if (onCallerAbort) {
-            signal?.removeEventListener('abort', onCallerAbort)
+            effectiveSignal.removeEventListener('abort', onCallerAbort)
           }
           // Record timestamp even on error — the execution still occupied real time
           // that should not be sped up in the demo video.
@@ -3131,9 +3808,9 @@ export class PlaywrightExecutor {
         }
       }
 
-      await this.reportBotChallenges({ pages: this.navigatedPages, deadline: challengeDeadline(), signal })
+      await this.reportBotChallenges({ pages: this.navigatedPages, deadline: challengeDeadline(), signal: effectiveSignal })
       this.reportHostChanges()
-      const actionEffects = await this.describeActionEffects().catch(() => '')
+      const actionEffects = await this.describeActionEffects(effectiveSignal).catch(() => '')
 
       const responseText = boundExecuteOutput({
         before: this.flushOutputForScope(outputScope) + actionEffects + formatConsoleLogs({ logs: consoleLogs }),
@@ -3168,7 +3845,7 @@ export class PlaywrightExecutor {
         error?.name === 'AbortError'
 
       if (diagnostics) {
-        const outcome = signal?.aborted || error instanceof ExecuteCancelledError
+        const outcome = effectiveSignal.aborted || error instanceof ExecuteCancelledError
           ? 'cancelled'
           : isExecutionTimeout ? 'timeout' : diagnosticFailure(error)
         let terminalStage: ExecuteTerminalStage | undefined
@@ -3202,7 +3879,7 @@ export class PlaywrightExecutor {
           pages: new Set([...this.navigatedPages, ...statePages]),
           // The call already failed, often by timing out behind a captcha: allow one probe even with no time left.
           deadline: Math.max(challengeDeadline(), Date.now() + PROBE_TIMEOUT_MS),
-          signal,
+          signal: effectiveSignal,
         })
       }
 
@@ -3231,7 +3908,7 @@ export class PlaywrightExecutor {
           ? await this.describeAttributeMiss(String(error.message)).catch(() => '')
           : ''
       const navigationMessages = /^page\.(?:waitForURL|waitForNavigation): Timeout/m.test(String(error?.message))
-        ? await this.describeNavigationMessages().catch(() => '')
+        ? await this.describeNavigationMessages(effectiveSignal).catch(() => '')
         : ''
       const resetHint = (() => {
         const message = error instanceof Error ? error.message : String(error)
@@ -3465,9 +4142,11 @@ export class PlaywrightExecutor {
     }
 
     this.disposing = true
+    this.disposeController.abort(new ExecuteCancelledError())
     this.disposePromise = this.runExclusive({
       allowDuringDispose: true,
       operation: async () => {
+        await this.stopActiveCaptures()
         if (this.isHeadlessMode()) {
           await this.closeHeadlessContext()
         } else {

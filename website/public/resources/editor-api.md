@@ -51,13 +51,24 @@ export interface EditResult {
 export declare class Editor {
     private cdp;
     private enabled;
+    private disposed;
     private scripts;
     private stylesheets;
     private sourceCache;
+    private pendingEnableCleanups;
+    private readonly onScriptParsed;
+    private readonly onStyleSheetAdded;
+    private readonly onFrameNavigated;
+    private readonly onExecutionContextsCleared;
     constructor({ cdp }: {
         cdp: ICDPSession;
     });
     private setupEventListeners;
+    private setCachedSource;
+    /**
+     * Detaches CDP event listeners, cancels any pending enable wait, and clears cached resources.
+     */
+    dispose(): void;
     /**
      * Enables the editor. Must be called before other methods.
      * Scripts are collected from Debugger.scriptParsed events.

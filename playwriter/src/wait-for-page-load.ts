@@ -152,6 +152,27 @@ export function evaluatePageLoadState(arg: {
   }
 }
 
+const CLEANUP_TIMEOUT_MS = 500
+const WAIT_EVAL_TIMEOUT_ERROR = 'waitForPageLoad evaluation timed out'
+
+async function raceWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(WAIT_EVAL_TIMEOUT_ERROR))
+    }, ms)
+    timer.unref?.()
+  })
+  promise.catch(() => {})
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 export async function waitForPageLoad(options: WaitForPageLoadOptions): Promise<WaitForPageLoadResult> {
   const waitId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
   try {
@@ -159,20 +180,23 @@ export async function waitForPageLoad(options: WaitForPageLoadOptions): Promise<
   } finally {
     // The observer only serves the waits in progress. Left behind, it would run on every DOM change.
     if ((options.quietMs ?? 500) > 0) {
-      await evaluateIsolated({
-        target: options.page,
-        fn: (id) => {
-          const scope = globalThis as any
-          const watch = scope.__playwriterDomWatch
-          if (!watch) return
-          delete watch.users[id]
-          if (Object.keys(watch.users).length === 0) {
-            watch.observer?.disconnect()
-            delete scope.__playwriterDomWatch
-          }
-        },
-        arg: waitId,
-      }).catch(() => {})
+      await raceWithTimeout(
+        evaluateIsolated({
+          target: options.page,
+          fn: (id) => {
+            const scope = globalThis as any
+            const watch = scope.__playwriterDomWatch
+            if (!watch) return
+            delete watch.users[id]
+            if (Object.keys(watch.users).length === 0) {
+              watch.observer?.disconnect()
+              delete scope.__playwriterDomWatch
+            }
+          },
+          arg: waitId,
+        }),
+        CLEANUP_TIMEOUT_MS,
+      ).catch(() => {})
     }
   }
 }
@@ -214,17 +238,21 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
     quietForMs: number
     resourceQuietForMs: number
   }> => {
-    const result = await evaluateIsolated({
-      target: page,
-      fn: evaluatePageLoadState,
-      arg: {
-        filteredExtensions: FILTERED_EXTENSIONS,
-        stuckThreshold: 10000,
-        slowResourceThreshold: 3000,
-        watchDom: quietMs > 0,
-        waitId,
-      },
-    })
+    const remainingMs = Math.max(1, timeout - (Date.now() - startTime))
+    const result = await raceWithTimeout(
+      evaluateIsolated({
+        target: page,
+        fn: evaluatePageLoadState,
+        arg: {
+          filteredExtensions: FILTERED_EXTENSIONS,
+          stuckThreshold: 10000,
+          slowResourceThreshold: 3000,
+          watchDom: quietMs > 0,
+          waitId,
+        },
+      }),
+      remainingMs,
+    )
 
     return result
   }
@@ -248,7 +276,10 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
   }
 
   // Not ready yet - wait minWait to let JS settle and catch late-starting requests
-  await sleep(minWait)
+  const remainingBeforeMinWait = timeout - (Date.now() - startTime)
+  if (remainingBeforeMinWait > 0) {
+    await sleep(Math.min(minWait, remainingBeforeMinWait))
+  }
 
   while (Date.now() - startTime < timeout) {
     try {
@@ -268,6 +299,9 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
     } catch (e) {
       // Only a navigation is worth waiting out. A crashed or closed page would fail until the timeout.
       const message = e instanceof Error ? e.message : String(e)
+      if (message === WAIT_EVAL_TIMEOUT_ERROR) {
+        break
+      }
       if (page.isClosed() || !NAVIGATED_ERROR.test(message)) {
         return {
           success: false,
@@ -283,7 +317,11 @@ async function waitForPageLoadInner(options: WaitForPageLoadOptions & { waitId?:
       lastPendingRequests = ['the page navigated during the wait']
     }
 
-    await sleep(pollInterval)
+    const remaining = timeout - (Date.now() - startTime)
+    if (remaining <= 0) {
+      break
+    }
+    await sleep(Math.min(pollInterval, remaining))
   }
 
   timedOut = true

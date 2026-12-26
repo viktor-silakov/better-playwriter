@@ -29,6 +29,7 @@ import {
   PENDING_STALE_MS,
   isPendingSessionId,
   parseCostToCents,
+  chunkIds,
   runBatchIfNotEmpty,
   buildPeriodRolloverStatement,
   buildOrgCostDeltaStatement,
@@ -71,30 +72,41 @@ interface KillTarget {
   currentBrowserCents: number
 }
 
-async function stopAndConfirmSession(
+export type StopSessionOutcome =
+  | { confirmed: true; stoppedVm: BrowserSession | null }
+  | { confirmed: false; activeVm: BrowserSession | null; error?: unknown }
+
+/** Stop a Browser Use VM and confirm it is no longer active before allowing
+ *  callers to delete the local cloud_session row. Confirmed when stopBrowser
+ *  returns status !== 'active', fallback getBrowser reports status !== 'active',
+ *  or Browser Use returns 404/400 (already gone / invalid ID). */
+export async function stopAndConfirmSession(
   bu: BrowserUseClient,
-  target: KillTarget,
-): Promise<{ confirmed: true; target: KillTarget; stoppedVm: BrowserSession | null } | { confirmed: false }> {
+  buSessionId: string,
+): Promise<StopSessionOutcome> {
   try {
-    const stoppedVm = await bu.stopBrowser(target.buSessionId)
-    return { confirmed: true, target, stoppedVm }
+    const stoppedVm = await bu.stopBrowser(buSessionId)
+    if (stoppedVm.status !== 'active') {
+      return { confirmed: true, stoppedVm }
+    }
+    return { confirmed: false, activeVm: stoppedVm }
   } catch (err) {
     if (err instanceof BrowserUseApiError && (err.status === 404 || err.status === 400)) {
-      return { confirmed: true, target, stoppedVm: null }
+      return { confirmed: true, stoppedVm: null }
     }
     try {
-      const vm = await bu.getBrowser(target.buSessionId)
+      const vm = await bu.getBrowser(buSessionId)
       if (vm.status !== 'active') {
-        return { confirmed: true, target, stoppedVm: vm }
+        return { confirmed: true, stoppedVm: vm }
       }
-      // Still active — keep cloud_session so the next cron tick retries stopBrowser
-      return { confirmed: false }
+      // Still active — keep cloud_session so caller/cron retries stopBrowser
+      return { confirmed: false, activeVm: vm, error: err }
     } catch (getErr) {
       if (getErr instanceof BrowserUseApiError && (getErr.status === 404 || getErr.status === 400)) {
-        return { confirmed: true, target, stoppedVm: null }
+        return { confirmed: true, stoppedVm: null }
       }
-      // Transient failure — keep cloud_session so the next cron tick retries stopBrowser
-      return { confirmed: false }
+      // Transient failure — keep cloud_session so caller/cron retries stopBrowser
+      return { confirmed: false, activeVm: null, error: getErr }
     }
   }
 }
@@ -307,13 +319,9 @@ export async function enforceProxyBudgets(): Promise<void> {
     }
   }
 
-  const deleteStatements: BatchStatement[] = []
-  if (deadSessionIds.length > 0) {
-    const uniqueDeadIds = [...new Set(deadSessionIds)]
-    deleteStatements.push(
-      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, uniqueDeadIds)),
-    )
-  }
+  const deleteStatements: BatchStatement[] = chunkIds(deadSessionIds, 90).map((chunk) =>
+    db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, chunk)),
+  )
 
   // 5. Execute all cost/cleanup D1 writes in 1 batch call (0 writes when idle).
   await runBatchIfNotEmpty(db, [
@@ -328,26 +336,29 @@ export async function enforceProxyBudgets(): Promise<void> {
   if (sessionsToKill.length === 0) return
 
   const killOutcomes = await Promise.all(
-    sessionsToKill.map((target) => stopAndConfirmSession(bu, target)),
+    sessionsToKill.map(async (target) => ({
+      target,
+      outcome: await stopAndConfirmSession(bu, target.buSessionId),
+    })),
   )
 
   const postKillNow = Date.now()
   const postKillCostStatements: BatchStatement[] = []
   const confirmedDeleteIds: string[] = []
 
-  for (const outcome of killOutcomes) {
+  for (const { target, outcome } of killOutcomes) {
     if (!outcome.confirmed) continue
-    confirmedDeleteIds.push(outcome.target.id)
+    confirmedDeleteIds.push(target.id)
     if (outcome.stoppedVm) {
       const stoppedProxyCents = parseCostToCents(outcome.stoppedVm.proxyCost)
       const stoppedBrowserCents = parseCostToCents(outcome.stoppedVm.browserCost)
       if (
-        stoppedProxyCents > outcome.target.currentProxyCents
-        || stoppedBrowserCents > outcome.target.currentBrowserCents
+        stoppedProxyCents > target.currentProxyCents
+        || stoppedBrowserCents > target.currentBrowserCents
       ) {
         const costStmt = buildOrgCostDeltaStatement(db, {
-          orgId: outcome.target.orgId,
-          sessionId: outcome.target.id,
+          orgId: target.orgId,
+          sessionId: target.id,
           observedProxyCents: stoppedProxyCents,
           observedBrowserCents: stoppedBrowserCents,
           now: postKillNow,
@@ -359,12 +370,12 @@ export async function enforceProxyBudgets(): Promise<void> {
     }
   }
 
-  const postKillStatements: BatchStatement[] = [...postKillCostStatements]
-  if (confirmedDeleteIds.length > 0) {
-    postKillStatements.push(
-      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, confirmedDeleteIds)),
-    )
-  }
+  const postKillStatements: BatchStatement[] = [
+    ...postKillCostStatements,
+    ...chunkIds(confirmedDeleteIds, 90).map((chunk) =>
+      db.delete(schema.cloudSession).where(orm.inArray(schema.cloudSession.id, chunk)),
+    ),
+  ]
 
   await runBatchIfNotEmpty(db, postKillStatements)
 }

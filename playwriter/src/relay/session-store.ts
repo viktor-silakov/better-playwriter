@@ -23,6 +23,11 @@ export type RelaySessionStoreDeps = {
     extensionId?: string | null
     targetSessionId?: string
   }) => void
+  releaseClientTargets?: (options: {
+    clientId: string
+    extensionId: string
+    sessionIds: Iterable<string>
+  }) => void
   logger?: { log(...args: any[]): void; error(...args: any[]): void }
 }
 
@@ -35,6 +40,7 @@ export function createRelaySessionStore({
   getExtensionConnection,
   scopedRecorderClients,
   sendToPlaywright,
+  releaseClientTargets,
   logger,
 }: RelaySessionStoreDeps) {
   const savedSessionsFile = sessionCounterFile ? sessionCounterFile.replace(/(\.json)?$/, '.sessions.json') : undefined
@@ -145,9 +151,12 @@ export function createRelaySessionStore({
   }
 
   function assignedTabSession(extension: relayState.ExtensionEntry, target: relayState.ConnectedTarget): string | undefined {
-    if (!assignedTabs.size) return
+    if (!assignedTabs.size || relayState.isRemoteExtension(extension)) return
+    const visited = new Set<string>()
     let ancestor: relayState.ConnectedTarget | undefined = target
     while (ancestor) {
+      if (visited.has(ancestor.sessionId)) return
+      visited.add(ancestor.sessionId)
       const sessionId = assignedTabs.get(assignmentKey(extension.stableKey, ancestor.targetId))
       if (sessionId) return sessionId
       const { parentSessionId, targetInfo: { openerId } } = ancestor
@@ -190,14 +199,27 @@ export function createRelaySessionStore({
     previous: string | undefined,
     next: string | null,
   ): void {
+    const detachedSessionIds = relayState.findDetachedTargetSessionIds(store.getState(), {
+      extensionId: extension.id,
+      sessionId: target.sessionId,
+    })
+    const targetSessionIds = detachedSessionIds.length > 0 ? detachedSessionIds : [target.sessionId]
     for (const client of store.getState().playwrightClients.values()) {
       if (client.extensionId !== extension.id || scopedRecorderClients.has(client.id)) continue
       const sawTarget = !previous || client.sessionId === previous
       const seesTarget = !next || client.sessionId === next
       if (sawTarget === seesTarget) continue
+      if (!seesTarget) {
+        releaseClientTargets?.({
+          clientId: client.id,
+          extensionId: extension.id,
+          sessionIds: targetSessionIds,
+        })
+      }
       sendToPlaywright({
         clientId: client.id,
         source: 'server',
+        extensionId: extension.id,
         message: seesTarget
           ? { method: 'Target.attachedToTarget', params: {
             sessionId: target.sessionId,

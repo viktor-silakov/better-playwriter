@@ -61,17 +61,19 @@ export type AttachTabOptions = {
 export type DebuggerSessionDeps = {
   sendMessage: (message: any) => void
   ensureLocalRelayConnection: () => Promise<void>
+  isLocalRelayOpen: () => boolean
   isPreserveTabsOnDetach: () => boolean
   getRemoteTunnel: () => RemoteTunnelRuntime | null
   attachForRemote: <T>(args: { runtime: RemoteTunnelRuntime; tabId: number; attach: () => Promise<T> }) => Promise<T>
   forgetRemoteTab: (tabId: number) => void
-  stopRemoteControl: () => boolean
+  stopRemoteControl: (options?: { resumeAutoAttach?: boolean }) => boolean
   trackPendingGroupRemoval: (tabId: number) => void
 }
 
 let deps: DebuggerSessionDeps = {
   sendMessage: () => {},
   ensureLocalRelayConnection: async () => {},
+  isLocalRelayOpen: () => false,
   isPreserveTabsOnDetach: () => false,
   getRemoteTunnel: () => null,
   attachForRemote: async ({ attach }) => attach(),
@@ -100,6 +102,7 @@ export const inFlightTabAttaches = new Map<number, Promise<AttachTabResult>>()
 const tabReattaches = new Map<number, Promise<boolean>>()
 
 let debuggerCancellation = new AbortController()
+let startupResetPromise: Promise<void> = Promise.resolve()
 
 // Tabs the user attached with an icon click while on one of our extension pages. A CDP client
 // there runs with this extension's privileges, so only the user can grant it, never an agent
@@ -110,12 +113,20 @@ export function getDebuggerCancellationSignal(): AbortSignal {
   return debuggerCancellation.signal
 }
 
+export function getStartupResetPromise(): Promise<void> {
+  return startupResetPromise
+}
+
 export function isUserApprovedExtensionPageTab(tabId: number): boolean {
   return userApprovedExtensionPageTabs.has(tabId)
 }
 
 export function addUserApprovedExtensionPageTab(tabId: number): void {
   userApprovedExtensionPageTabs.add(tabId)
+}
+
+export function clearUserApprovedExtensionPageTab(tabId: number): void {
+  userApprovedExtensionPageTabs.delete(tabId)
 }
 
 /**
@@ -206,12 +217,19 @@ export function getCallStack(): string {
 export function detachDebuggerForReconnect(tabId: number): Promise<void> {
   const pending = pendingDebuggerDetaches.get(tabId)
   if (pending) return pending
-  const detach = chrome.debugger
-    .detach({ tabId })
-    .catch((err) => {
-      logger.debug('Error detaching from tab:', tabId, err.message)
-    })
-    .finally(() => pendingDebuggerDetaches.delete(tabId))
+  // Bound stalled Chrome detaches below the 15s handshake timeout while giving
+  // legitimate detaches and relay-restart windows ample time to finish.
+  const detach = withTimeout(
+    chrome.debugger.detach({ tabId }).catch((err) => {
+      logger.debug('Error detaching from tab:', tabId, err?.message ?? String(err))
+    }),
+    10_000,
+    undefined,
+  ).finally(() => {
+    if (pendingDebuggerDetaches.get(tabId) === detach) {
+      pendingDebuggerDetaches.delete(tabId)
+    }
+  })
   pendingDebuggerDetaches.set(tabId, detach)
   return detach
 }
@@ -445,6 +463,10 @@ export async function handleCommand(
 ): Promise<any> {
   if (msg.method !== 'forwardCDPCommand') return
 
+  if (remoteRuntime && deps.getRemoteTunnel() !== remoteRuntime) {
+    throw new Error('Remote control was stopped by the user.')
+  }
+
   // Tunneled relays: reject whole-profile destructive commands before routing.
   if (remoteRuntime) {
     const rejection = getRemoteCdpCommandRejection(msg.params.method)
@@ -474,6 +496,9 @@ export async function handleCommand(
   // Hold commands while reattachTab restores the session (same sessionId), Chrome would reject them.
   if (targetTabId) {
     await tabReattaches.get(targetTabId)
+    if (remoteRuntime && deps.getRemoteTunnel() !== remoteRuntime) {
+      throw new Error('Remote control was stopped by the user.')
+    }
   }
 
   const debuggee = targetTabId ? { tabId: targetTabId } : undefined
@@ -625,7 +650,7 @@ export function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method:
   }
 
   const tab = source.tabId ? store.getState().tabs.get(source.tabId) : undefined
-  if (!tab) return
+  if (!tab || (!source.sessionId && !tab.sessionId)) return
 
   if (method === 'Page.screencastFrame' && typeof params?.sessionId === 'number') {
     // Central ACK ownership lets slow tunnel viewers drop frames without stalling Chrome.
@@ -689,6 +714,7 @@ export function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method:
     const mainTab = getTabBySessionId(params.sessionId)
     if (mainTab) {
       logger.debug('Main tab detached via CDP event:', mainTab.tabId, 'sessionId:', params.sessionId)
+      clearUserApprovedExtensionPageTab(mainTab.tabId)
       emitChildDetachesForTab(mainTab.tabId)
       store.setState((state) => {
         const newTabs = new Map(state.tabs)
@@ -741,15 +767,34 @@ export function onDebuggerDetach(
       ),
     )
     debuggerCancellation = new AbortController()
-    deps.stopRemoteControl()
-    for (const [detachedTabId, tab] of store.getState().tabs.entries()) {
+    for (const detachedTabId of store.getState().tabs.keys()) {
       pausedAutoAttachTabs.add(detachedTabId)
       clearAutomaticTab(detachedTabId)
+    }
+    for (const autoTabId of Array.from(automaticTabs.keys())) {
+      pausedAutoAttachTabs.add(autoTabId)
+      clearAutomaticTab(autoTabId)
+    }
+    deps.stopRemoteControl({ resumeAutoAttach: false })
+    for (const [detachedTabId, tab] of store.getState().tabs.entries()) {
+      clearUserApprovedExtensionPageTab(detachedTabId)
+      pausedAutoAttachTabs.add(detachedTabId)
+      clearAutomaticTab(detachedTabId)
+      cleanupDetachedTabUi(detachedTabId)
       detachTabFromPlaywright(detachedTabId, tab)
     }
+    userApprovedExtensionPageTabs.clear()
 
     saveAutoAttachPauses()
-    store.setState({ tabs: new Map(), connectionState: 'idle', errorText: undefined })
+    store.setState((state) => {
+      if (deps.isLocalRelayOpen()) {
+        return { tabs: new Map(), connectionState: 'connected', errorText: undefined }
+      }
+      if (state.connectionState === 'extension-replaced') {
+        return { tabs: new Map() }
+      }
+      return { tabs: new Map(), connectionState: 'idle', errorText: undefined }
+    })
     return
   }
 
@@ -763,6 +808,7 @@ export function onDebuggerDetach(
   }
 
   const dropTab = () => {
+    clearUserApprovedExtensionPageTab(tabId)
     const currentTab = store.getState().tabs.get(tabId)
     if (currentTab) {
       detachTabFromPlaywright(tabId, currentTab)
@@ -823,6 +869,9 @@ export async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo 
     await chrome.tabs.get(tabId)
     await removeRestrictedIframes(tabId)
     signal.throwIfAborted()
+    if (!store.getState().tabs.has(tabId)) {
+      throw new Error('Tab detached during attach')
+    }
     const { targetInfo } = await attachTab(tabId, { skipAttachedEvent: true, sessionId, signal })
     if (targetInfo.targetId !== targetId) {
       throw new Error(`targetId changed after reattach: ${targetId} -> ${targetInfo.targetId}`)
@@ -969,8 +1018,13 @@ async function attachTabDebugger(
 
   try {
     logger.debug('Attaching debugger to tab:', tabId)
+    await startupResetPromise
+    signal.throwIfAborted()
     await pendingDebuggerDetaches.get(tabId)
     signal.throwIfAborted()
+    if (!store.getState().tabs.has(tabId)) {
+      throw new Error('Tab detached during attach')
+    }
 
     // chrome.debugger.attach fails if the tab contains chrome-extension:// iframes from other
     // extensions, and an iframe still loading during attach fails the next commands when it
@@ -1014,15 +1068,10 @@ async function attachTabDebugger(
     logger.debug('Debugger attached successfully to tab:', tabId)
 
     // Run independent post-attach CDP setup commands in parallel; keep history cleanup after Page.enable.
-    const [, , result] = await Promise.all([
+    const [, result] = await Promise.all([
       sendCommandWithTimeout(debuggee, 'Page.enable', undefined, 10000).then(() =>
         removeExtensionPagesFromHistory(debuggee),
       ),
-      autoAttachParams
-        ? sendCommandWithTimeout(debuggee, 'Target.setAutoAttach', autoAttachParams, 10000).catch((error) => {
-            logger.debug('Failed to apply auto-attach for tab:', tabId, error)
-          })
-        : Promise.resolve(),
       sendCommandWithTimeout(debuggee, 'Target.getTargetInfo', undefined, 10000) as Promise<Protocol.Target.GetTargetInfoResponse>,
     ])
     signal.throwIfAborted()
@@ -1043,6 +1092,10 @@ async function attachTabDebugger(
         'targetInfo:',
         JSON.stringify(targetInfo),
       )
+    }
+
+    if (!store.getState().tabs.has(tabId)) {
+      throw new Error('Tab detached during attach')
     }
 
     const previousTab = store.getState().tabs.get(tabId)
@@ -1066,7 +1119,10 @@ async function attachTabDebugger(
         groupColor: state.tabs.get(tabId)?.groupColor,
         skipGroup: state.tabs.get(tabId)?.skipGroup,
       })
-      return { tabs: newTabs, connectionState: 'connected', errorText: undefined }
+      if (state.connectionState !== 'extension-replaced' && deps.isLocalRelayOpen()) {
+        return { tabs: newTabs, connectionState: 'connected', errorText: undefined }
+      }
+      return { tabs: newTabs }
     })
 
     if (!skipAttachedEvent) {
@@ -1081,6 +1137,18 @@ async function attachTabDebugger(
           },
           ownerKey: store.getState().tabs.get(tabId)?.groupKey,
         },
+      })
+    }
+
+    const connectedTab = store.getState().tabs.get(tabId)
+    if (
+      autoAttachParams &&
+      !signal.aborted &&
+      connectedTab?.state === 'connected' &&
+      connectedTab.sessionId === sessionId
+    ) {
+      await sendCommandWithTimeout(debuggee, 'Target.setAutoAttach', autoAttachParams, 10000).catch((error) => {
+        logger.debug('Failed to apply auto-attach for tab:', tabId, error)
       })
     }
 
@@ -1112,8 +1180,36 @@ async function attachTabDebugger(
   }
 }
 
+function cleanupDetachedTabUi(tabId: number): void {
+  // Destroy the in-page toolbar (best-effort: tab may already be closing or navigating)
+  try {
+    void chrome.scripting
+      ?.executeScript({
+        target: { tabId },
+        world: 'ISOLATED',
+        func: () => {
+          window.__playwriterToolbarDestroy?.()
+        },
+      })
+      ?.catch(() => {})
+  } catch {}
+
+  // The ghost cursor runs in the relay client's isolated world; its element is plain DOM, so remove it here
+  try {
+    void chrome.scripting
+      ?.executeScript({
+        target: { tabId },
+        world: 'ISOLATED',
+        func: () => {
+          document.getElementById('__playwriter_ghost_cursor__')?.remove()
+        },
+      })
+      ?.catch(() => {})
+  } catch {}
+}
+
 export function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
-  userApprovedExtensionPageTabs.delete(tabId)
+  clearUserApprovedExtensionPageTab(tabId)
   clearAutomaticTab(tabId)
   const tab = store.getState().tabs.get(tabId)
   if (!tab) {
@@ -1121,27 +1217,7 @@ export function detachTab(tabId: number, shouldDetachDebugger: boolean): void {
     return
   }
 
-  // Destroy the in-page toolbar (best-effort: tab may already be closing or navigating)
-  void chrome.scripting
-    .executeScript({
-      target: { tabId },
-      world: 'ISOLATED',
-      func: () => {
-        window.__playwriterToolbarDestroy?.()
-      },
-    })
-    .catch(() => {})
-
-  // The ghost cursor runs in the relay client's isolated world; its element is plain DOM, so remove it here
-  void chrome.scripting
-    .executeScript({
-      target: { tabId },
-      world: 'ISOLATED',
-      func: () => {
-        document.getElementById('__playwriter_ghost_cursor__')?.remove()
-      },
-    })
-    .catch(() => {})
+  cleanupDetachedTabUi(tabId)
 
   logger.warn(`DISCONNECT: detachTab tabId=${tabId} shouldDetach=${shouldDetachDebugger} stack=${getCallStack()}`)
 
@@ -1362,20 +1438,42 @@ export async function announceConnectedTabs({
   }
 }
 
-export async function resetDebugger(): Promise<void> {
-  let targets = await chrome.debugger.getTargets()
-  targets = targets.filter((x) => x.tabId && x.attached)
-  logger.log(`found ${targets.length} existing debugger targets. detaching them before background script starts`)
-  // Bound and isolate each detach: Chrome 153 can leave a detach stuck in
-  // DETACH_STALLED_IN_STOPPING, and a single stalled target must not block the
-  // whole startup chain (remote-tab restore + tab-group sync). See issue #40.
-  await Promise.all(
-    targets.map(async (target) => {
-      try {
-        await withTimeout(chrome.debugger.detach({ tabId: target.tabId }), 3000, undefined)
-      } catch (error) {
-        logger.debug('resetDebugger detach failed/stalled for tab:', target.tabId, (error as Error).message)
-      }
-    }),
-  )
+export function resetDebugger(): Promise<void> {
+  const reset = (async () => {
+    let targets = await withTimeout(
+      chrome.debugger.getTargets().catch(() => []),
+      3000,
+      [],
+    )
+    targets = targets.filter((x) => x.tabId && x.attached)
+    logger.log(`found ${targets.length} existing debugger targets. detaching them before background script starts`)
+    // Bound and isolate each detach: Chrome 153 can leave a detach stuck in
+    // DETACH_STALLED_IN_STOPPING, and a single stalled target must not block the
+    // whole startup chain (remote-tab restore + tab-group sync). See issue #40.
+    await Promise.all(
+      targets.map(async (target) => {
+        const tabId = target.tabId!
+        const existing = pendingDebuggerDetaches.get(tabId)
+        if (existing) {
+          await withTimeout(existing, 3000, undefined)
+          return
+        }
+        const detach = withTimeout(
+          chrome.debugger.detach({ tabId }).catch((error) => {
+            logger.debug('resetDebugger detach failed/stalled for tab:', tabId, (error as Error).message)
+          }),
+          3000,
+          undefined,
+        ).finally(() => {
+          if (pendingDebuggerDetaches.get(tabId) === detach) {
+            pendingDebuggerDetaches.delete(tabId)
+          }
+        })
+        pendingDebuggerDetaches.set(tabId, detach)
+        await detach
+      }),
+    )
+  })()
+  startupResetPromise = reset.catch(() => {})
+  return reset
 }

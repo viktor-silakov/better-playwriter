@@ -87,6 +87,9 @@ export class RemoteTunnel {
     this.ws = socket
 
     socket.onmessage = (event: MessageEvent) => {
+      if (this.closed || this.ws !== socket) {
+        return
+      }
       const raw = typeof event.data === 'string' ? event.data : ''
       let msg: TraforoUpstreamMessage
       try {

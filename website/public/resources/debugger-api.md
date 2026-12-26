@@ -47,12 +47,17 @@ export interface ScriptInfo {
 export declare class Debugger {
     private cdp;
     private debuggerEnabled;
+    private disposed;
     private paused;
     private currentCallFrames;
     private breakpoints;
     private scripts;
     private xhrBreakpoints;
     private blackboxPatterns;
+    private pendingEnableCleanups;
+    private readonly onPaused;
+    private readonly onResumed;
+    private readonly onScriptParsed;
     /**
      * Creates a new Debugger instance.
      *
@@ -70,6 +75,10 @@ export declare class Debugger {
         cdp: ICDPSession;
     });
     private setupEventListeners;
+    /**
+     * Detaches CDP event listeners, cancels any pending enable wait, and clears internal state.
+     */
+    dispose(): void;
     /**
      * Enables the debugger and runtime domains. Called automatically by other methods.
      * Also resumes execution if the target was started with --inspect-brk.

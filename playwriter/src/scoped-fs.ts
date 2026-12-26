@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 /**
  * A sandboxed fs wrapper that restricts all file operations to allowed directories.
@@ -63,29 +64,273 @@ export class ScopedFS {
     return this.allowedDirs.some(matches) || this.allowedRealDirs.some(matches)
   }
 
+  private static readonly MAX_SYMLINK_HOPS = 40
+
+  private createEpermError(message: string, filePath?: string): NodeJS.ErrnoException {
+    const error = new Error(message) as NodeJS.ErrnoException
+    error.code = 'EPERM'
+    error.errno = -1
+    error.syscall = 'access'
+    if (filePath !== undefined) {
+      error.path = filePath
+    }
+    return error
+  }
+
+  private normalizePathLike(value: fs.PathLike): string {
+    if (value instanceof URL) {
+      return fileURLToPath(value)
+    }
+    return String(value)
+  }
+
+  private parsePathRootAndSegments(filePath: string): { root: string; segments: string[] } {
+    const parsedRoot = path.parse(filePath).root
+    const sepRegex = process.platform === 'win32' ? /[\\/]+/ : /\/+/
+    if (parsedRoot) {
+      const rest = filePath.slice(parsedRoot.length)
+      return {
+        root: parsedRoot,
+        segments: rest.split(sepRegex).filter((s) => s.length > 0),
+      }
+    }
+    return {
+      root: '',
+      segments: filePath.split(sepRegex).filter((s) => s.length > 0),
+    }
+  }
+
+  private mapPathForStat(candidate: string, remap?: { destRoot: string; srcRoot: string }): string {
+    if (!remap) return candidate
+    const sep = this.caseInsensitive ? '/' : path.sep
+    const normCandidate = this.normalizeForCompare(candidate)
+    const normDest = this.normalizeForCompare(remap.destRoot)
+    if (normCandidate === normDest) {
+      return remap.srcRoot
+    }
+    const destPrefix = normDest.endsWith(sep) ? normDest : normDest + sep
+    if (normCandidate.startsWith(destPrefix)) {
+      const rel = candidate.slice(remap.destRoot.length).replace(/^[\\/]+/, '')
+      return path.join(remap.srcRoot, rel)
+    }
+    return candidate
+  }
+
   /**
-   * Resolve symlinks on the target or its nearest existing ancestor so symlinks
-   * inside an allowed directory cannot escape the sandbox.
+   * Resolve a path component-by-component following POSIX symlink semantics
+   * (without lexically collapsing `..` before symlink resolution).
+   * Handles dangling symlinks, trailing non-existent segments, symlink loops/chains,
+   * and optional post-rename virtual path remapping.
    */
-  private resolveRealPath(resolved: string): string {
-    const trailing: string[] = []
-    let current = resolved
-    while (true) {
+  private resolveComponentByComponent(
+    inputPath: string,
+    startDir: string,
+    remap?: { destRoot: string; srcRoot: string },
+  ): string {
+    const inputParsed = this.parsePathRootAndSegments(inputPath)
+    let currentRoot: string
+    const currentParts: string[] = []
+    let remaining: string[]
+
+    if (inputParsed.root) {
+      currentRoot = inputParsed.root
+      remaining = [...inputParsed.segments].reverse()
+    } else {
+      const startParsed = this.parsePathRootAndSegments(path.resolve(startDir))
+      currentRoot = startParsed.root
+      remaining = [...startParsed.segments, ...inputParsed.segments].reverse()
+    }
+
+    let hops = 0
+    while (remaining.length > 0) {
+      const segment = remaining.pop()!
+      if (segment === '' || segment === '.') {
+        continue
+      }
+      if (segment === '..') {
+        if (currentParts.length > 0) {
+          currentParts.pop()
+        }
+        continue
+      }
+
+      const candidate =
+        currentParts.length > 0
+          ? path.join(currentRoot, ...currentParts, segment)
+          : path.join(currentRoot, segment)
+      const statPath = this.mapPathForStat(candidate, remap)
+
+      let lstat: fs.Stats | null = null
       try {
-        const real = fs.realpathSync(current)
-        return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real
+        lstat = fs.lstatSync(statPath)
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
-        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-          return resolved
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          currentParts.push(segment)
+          continue
         }
-        const parent = path.dirname(current)
-        if (parent === current) {
-          return resolved
-        }
-        trailing.push(path.basename(current))
-        current = parent
+        throw this.createEpermError(
+          `EPERM: operation not permitted, cannot resolve real path (${code ?? 'UNKNOWN'}): ${inputPath}`,
+          inputPath,
+        )
       }
+
+      if (lstat.isSymbolicLink()) {
+        hops += 1
+        if (hops > ScopedFS.MAX_SYMLINK_HOPS) {
+          throw this.createEpermError(
+            `EPERM: operation not permitted, too many symbolic links while resolving: ${inputPath}`,
+            inputPath,
+          )
+        }
+        let linkTarget: string
+        try {
+          linkTarget = fs.readlinkSync(statPath)
+        } catch (linkError) {
+          const linkCode = (linkError as NodeJS.ErrnoException).code
+          throw this.createEpermError(
+            `EPERM: operation not permitted, cannot resolve symlink (${linkCode ?? 'UNKNOWN'}): ${inputPath}`,
+            inputPath,
+          )
+        }
+        const targetParsed = this.parsePathRootAndSegments(linkTarget)
+        if (targetParsed.root) {
+          currentRoot = targetParsed.root
+          currentParts.length = 0
+        }
+        for (let i = targetParsed.segments.length - 1; i >= 0; i -= 1) {
+          remaining.push(targetParsed.segments[i])
+        }
+        continue
+      }
+
+      currentParts.push(segment)
+    }
+
+    return currentParts.length > 0 ? path.join(currentRoot, ...currentParts) : currentRoot
+  }
+
+  /**
+   * Resolve symlinks on the target or its nearest existing ancestor so symlinks
+   * (including dangling symlinks and targets with `..`) inside an allowed directory
+   * cannot escape the sandbox.
+   */
+  private resolveRealPath(filePath: string): string {
+    return this.resolveComponentByComponent(filePath, this.baseDir)
+  }
+
+  private validateSymlinkTarget(
+    targetStr: string,
+    linkDir: string,
+    remap?: { destRoot: string; srcRoot: string },
+  ): void {
+    const realLinkDir = this.resolveComponentByComponent(linkDir, this.baseDir, remap)
+    const realTarget = this.resolveComponentByComponent(targetStr, realLinkDir, remap)
+    if (!this.isPathAllowed(realTarget)) {
+      throw this.createEpermError(
+        `EPERM: operation not permitted, symlink target outside allowed directories`,
+        targetStr,
+      )
+    }
+  }
+
+  private validateSymlink(target: fs.PathLike, linkPath: fs.PathLike): { targetStr: string; resolvedLink: string } {
+    const resolvedLink = this.resolvePath(this.normalizePathLike(linkPath))
+    const targetStr = this.normalizePathLike(target)
+    // Target is resolved component-by-component relative to the real directory containing the link
+    const linkDir = this.resolveRealPath(path.dirname(resolvedLink))
+    this.validateSymlinkTarget(targetStr, linkDir)
+    return { targetStr, resolvedLink }
+  }
+
+  private readlinkOrFailClosed(filePath: string): string {
+    try {
+      return fs.readlinkSync(filePath)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      throw this.createEpermError(
+        `EPERM: operation not permitted, cannot read symlink (${code ?? 'UNKNOWN'}): ${filePath}`,
+        filePath,
+      )
+    }
+  }
+
+  private validateDirectorySymlinksForMove(
+    srcDir: string,
+    destDir: string,
+    remap: { destRoot: string; srcRoot: string },
+  ): void {
+    let entries: string[]
+    try {
+      entries = fs.readdirSync(srcDir)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        return
+      }
+      throw this.createEpermError(
+        `EPERM: operation not permitted, cannot inspect directory for rename (${code ?? 'UNKNOWN'}): ${srcDir}`,
+        srcDir,
+      )
+    }
+
+    for (const entry of entries) {
+      const childSrc = path.join(srcDir, entry)
+      const childDest = path.join(destDir, entry)
+      let childStat: fs.Stats
+      try {
+        childStat = fs.lstatSync(childSrc)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') {
+          continue
+        }
+        throw this.createEpermError(
+          `EPERM: operation not permitted, cannot inspect entry for rename (${code ?? 'UNKNOWN'}): ${childSrc}`,
+          childSrc,
+        )
+      }
+
+      if (childStat.isSymbolicLink()) {
+        const linkTarget = this.readlinkOrFailClosed(childSrc)
+        this.validateSymlinkTarget(linkTarget, destDir, remap)
+      } else if (childStat.isDirectory()) {
+        this.validateDirectorySymlinksForMove(childSrc, childDest, remap)
+      }
+    }
+  }
+
+  private validateRename(resolvedOld: string, resolvedNew: string): void {
+    const realOldParent = this.resolveRealPath(path.dirname(resolvedOld))
+    const realOld = path.join(realOldParent, path.basename(resolvedOld))
+
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(realOld)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        // Let fs.rename report ENOENT naturally
+        return
+      }
+      throw this.createEpermError(
+        `EPERM: operation not permitted, cannot inspect rename source (${code ?? 'UNKNOWN'}): ${resolvedOld}`,
+        resolvedOld,
+      )
+    }
+
+    const realNewParent = this.resolveRealPath(path.dirname(resolvedNew))
+    const effectiveNewPath = path.join(realNewParent, path.basename(resolvedNew))
+    const remap = { destRoot: effectiveNewPath, srcRoot: realOld }
+
+    if (stat.isSymbolicLink()) {
+      const linkTarget = this.readlinkOrFailClosed(realOld)
+      this.validateSymlinkTarget(linkTarget, realNewParent, remap)
+      return
+    }
+
+    if (stat.isDirectory()) {
+      this.validateDirectorySymlinksForMove(realOld, effectiveNewPath, remap)
     }
   }
 
@@ -97,7 +342,7 @@ export class ScopedFS {
     // If it's an absolute path, use it directly
     // If it's relative, resolve from the session cwd captured when the sandbox was created.
     const resolved = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(this.baseDir, filePath)
-    const realResolved = this.resolveRealPath(resolved)
+    const realResolved = this.resolveRealPath(filePath)
 
     if (!this.isPathAllowed(resolved) || !this.isPathAllowed(realResolved)) {
       const error = new Error(
@@ -188,8 +433,9 @@ export class ScopedFS {
   }
 
   renameSync = (oldPath: fs.PathLike, newPath: fs.PathLike): void => {
-    const resolvedOld = this.resolvePath(oldPath.toString())
-    const resolvedNew = this.resolvePath(newPath.toString())
+    const resolvedOld = this.resolvePath(this.normalizePathLike(oldPath))
+    const resolvedNew = this.resolvePath(this.normalizePathLike(newPath))
+    this.validateRename(resolvedOld, resolvedNew)
     fs.renameSync(resolvedOld, resolvedNew)
   }
 
@@ -229,18 +475,8 @@ export class ScopedFS {
   }
 
   symlinkSync = (target: fs.PathLike, linkPath: fs.PathLike, type?: fs.symlink.Type | null): void => {
-    const resolvedLink = this.resolvePath(linkPath.toString())
-    // Target is relative to link location, resolve it to check bounds
-    const linkDir = path.dirname(resolvedLink)
-    const resolvedTarget = path.resolve(linkDir, target.toString())
-    if (!this.isPathAllowed(resolvedTarget)) {
-      const error = new Error(
-        `EPERM: operation not permitted, symlink target outside allowed directories`,
-      ) as NodeJS.ErrnoException
-      error.code = 'EPERM'
-      throw error
-    }
-    fs.symlinkSync(target, resolvedLink, type)
+    const { targetStr, resolvedLink } = this.validateSymlink(target, linkPath)
+    fs.symlinkSync(targetStr, resolvedLink, type)
   }
 
   rmSync = (filePath: fs.PathLike, options?: fs.RmOptions): void => {
@@ -307,8 +543,9 @@ export class ScopedFS {
   }
 
   rename = (oldPath: any, newPath: any, callback: any): void => {
-    const resolvedOld = this.resolvePath(oldPath.toString())
-    const resolvedNew = this.resolvePath(newPath.toString())
+    const resolvedOld = this.resolvePath(this.normalizePathLike(oldPath))
+    const resolvedNew = this.resolvePath(this.normalizePathLike(newPath))
+    this.validateRename(resolvedOld, resolvedNew)
     fs.rename(resolvedOld, resolvedNew, callback)
   }
 
@@ -338,14 +575,31 @@ export class ScopedFS {
 
   // Stream methods
 
+  private sanitizeStreamOptions(methodName: string, resolved: string, options?: any): any {
+    if (options && typeof options === 'object') {
+      const hasFd = 'fd' in options
+      const copy = { ...options }
+      if (hasFd || copy.fd !== undefined) {
+        throw this.createEpermError(
+          `EPERM: operation not permitted, ${methodName} does not allow the fd option`,
+          resolved,
+        )
+      }
+      return copy
+    }
+    return options
+  }
+
   createReadStream = (filePath: fs.PathLike, options?: any): fs.ReadStream => {
-    const resolved = this.resolvePath(filePath.toString())
-    return fs.createReadStream(resolved, options)
+    const resolved = this.resolvePath(this.normalizePathLike(filePath))
+    const safeOptions = this.sanitizeStreamOptions('createReadStream', resolved, options)
+    return fs.createReadStream(resolved, safeOptions)
   }
 
   createWriteStream = (filePath: fs.PathLike, options?: any): fs.WriteStream => {
-    const resolved = this.resolvePath(filePath.toString())
-    return fs.createWriteStream(resolved, options)
+    const resolved = this.resolvePath(this.normalizePathLike(filePath))
+    const safeOptions = this.sanitizeStreamOptions('createWriteStream', resolved, options)
+    return fs.createWriteStream(resolved, safeOptions)
   }
 
   // Watch methods
@@ -415,8 +669,9 @@ export class ScopedFS {
         return fs.promises.copyFile(resolved, resolvedDest, mode)
       },
       rename: async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
-        const resolvedOld = self.resolvePath(oldPath.toString())
-        const resolvedNew = self.resolvePath(newPath.toString())
+        const resolvedOld = self.resolvePath(self.normalizePathLike(oldPath))
+        const resolvedNew = self.resolvePath(self.normalizePathLike(newPath))
+        self.validateRename(resolvedOld, resolvedNew)
         return fs.promises.rename(resolvedOld, resolvedNew)
       },
       chmod: async (filePath: fs.PathLike, mode: fs.Mode) => {
@@ -449,17 +704,8 @@ export class ScopedFS {
         return fs.promises.readlink(resolved, options)
       },
       symlink: async (target: fs.PathLike, linkPath: fs.PathLike, type?: string) => {
-        const resolvedLink = self.resolvePath(linkPath.toString())
-        const linkDir = path.dirname(resolvedLink)
-        const resolvedTarget = path.resolve(linkDir, target.toString())
-        if (!self.isPathAllowed(resolvedTarget)) {
-          const error = new Error(
-            `EPERM: operation not permitted, symlink target outside allowed directories`,
-          ) as NodeJS.ErrnoException
-          error.code = 'EPERM'
-          throw error
-        }
-        return fs.promises.symlink(target, resolvedLink, type as any)
+        const { targetStr, resolvedLink } = self.validateSymlink(target, linkPath)
+        return fs.promises.symlink(targetStr, resolvedLink, type as any)
       },
       utimes: async (filePath: fs.PathLike, atime: fs.TimeLike, mtime: fs.TimeLike) => {
         const resolved = self.resolvePath(filePath.toString())

@@ -1,5 +1,5 @@
 {
-  "include": ["vite.config.ts"],
+  "include": ["vite.config.ts", "../db/src/cloudflare.d.ts", "src/lib/**/*.ts", "src/auth-redirect.ts", "src/stripe-webhook.ts"],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2022"],
     "types": ["vite/client", "@types/node"],
@@ -13,6 +13,7 @@
     "strict": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true
   }
 }

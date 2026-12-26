@@ -475,31 +475,40 @@ describe('Remote control dial isolation', () => {
       )
     })
 
-    server = await startPlayWriterCDPRelayServer({ port: TEST_PORT })
+    const prevRemoteUrl = process.env.BETTER_PLAYWRITER_REMOTE_URL
+    process.env.BETTER_PLAYWRITER_REMOTE_URL = `http://127.0.0.1:${FAKE_TUNNEL_PORT}`
+    try {
+      server = await startPlayWriterCDPRelayServer({ port: TEST_PORT })
 
-    const createSession = async (tunnelId: string) => {
-      const response = await fetch(`http://127.0.0.1:${TEST_PORT}/cli/session/new`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          remoteControlUrl: `ws://127.0.0.1:${FAKE_TUNNEL_PORT}/tunnel/${tunnelId}/extension`,
-          cwd: os.tmpdir(),
-        }),
-      })
-      const body = (await response.json()) as { id?: string; error?: string }
-      expect(body.error, JSON.stringify(body)).toBeUndefined()
-      expect(response.status).toBe(200)
-      return body.id!
+      const createSession = async (tunnelId: string) => {
+        const response = await fetch(`http://127.0.0.1:${TEST_PORT}/cli/session/new`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            remoteControlUrl: `ws://127.0.0.1:${FAKE_TUNNEL_PORT}/tunnel/${tunnelId}/extension`,
+            cwd: os.tmpdir(),
+          }),
+        })
+        const body = (await response.json()) as { id?: string; error?: string }
+        expect(body.error, JSON.stringify(body)).toBeUndefined()
+        expect(response.status).toBe(200)
+        return body.id!
+      }
+
+      const first = await createSession('aaa111')
+      const second = await createSession('bbb222')
+
+      expect(first).not.toBe(second)
+      // Both ids must get their own dial. The regression here was a single dial
+      // for 'https://playwriter.dev' shared by every path-form id.
+      expect(dialedPaths).toEqual(['/tunnel/aaa111/extension', '/tunnel/bbb222/extension'])
+    } finally {
+      if (prevRemoteUrl === undefined) {
+        delete process.env.BETTER_PLAYWRITER_REMOTE_URL
+      } else {
+        process.env.BETTER_PLAYWRITER_REMOTE_URL = prevRemoteUrl
+      }
+      fakeTunnel.close()
     }
-
-    const first = await createSession('aaa111')
-    const second = await createSession('bbb222')
-
-    expect(first).not.toBe(second)
-    // Both ids must get their own dial. The regression here was a single dial
-    // for 'https://playwriter.dev' shared by every path-form id.
-    expect(dialedPaths).toEqual(['/tunnel/aaa111/extension', '/tunnel/bbb222/extension'])
-
-    fakeTunnel.close()
   })
 })

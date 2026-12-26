@@ -7,7 +7,7 @@ import { buildRemoteHelloMessage, generateTunnelId } from 'better-playwriter/src
 import { automaticTabs } from './auto-attach'
 import { pendingTabAssignments, tabAssignments, updateSharingMenus } from './context-menus'
 import { setRemoteStateInAllTabs } from './toolbar-bridge'
-import { detectBrowserName, isTruthy, logger, store } from './runtime-state'
+import { detectBrowserName, isTruthy, logger, store, withTimeout } from './runtime-state'
 
 // ============================================================================
 // Remote control: share the browser with a remote agent through a playwriter.dev
@@ -205,6 +205,9 @@ export async function sendRemoteHelloAndTargets(
   const browser = await detectBrowserName().catch(() => {
     return undefined
   })
+  if (runtime && remoteTunnel !== runtime) {
+    return
+  }
   conn.send(
     buildRemoteHelloMessage({
       browser,
@@ -251,6 +254,9 @@ export async function startRemoteControl(
       }
     },
     onConnectionOpen: (virtualConn) => {
+      if (remoteTunnel !== runtime) {
+        return null
+      }
       const connKey = `${tunnelId}:${virtualConn.id}`
       const conn = {
         send: (message: any) => {
@@ -266,6 +272,9 @@ export async function startRemoteControl(
       void sendRemoteHelloAndTargets(conn, runtime)
       return {
         onMessage: (data) => {
+          if (remoteTunnel !== runtime) {
+            return
+          }
           let parsed: any
           try {
             parsed = JSON.parse(data)
@@ -346,7 +355,7 @@ export async function startRemoteControl(
 // Closes the tunnel (and every tunneled relay connection) immediately. Tabs the
 // remote caused to attach are detached and left open; other tabs stay attached
 // for the local relay.
-export function stopRemoteControl(): boolean {
+export function stopRemoteControl(options?: { resumeAutoAttach?: boolean }): boolean {
   const runtime = remoteTunnel
   if (runtime === null) {
     return false
@@ -368,7 +377,9 @@ export function stopRemoteControl(): boolean {
     })
   }
   logger.log('Remote control stopped, anchor tab', runtime.anchorTabId)
-  void deps.refreshAutomaticTabs().catch(() => logger.debug('Could not resume automatic tab connections'))
+  if (options?.resumeAutoAttach !== false) {
+    void deps.refreshAutomaticTabs().catch(() => logger.debug('Could not resume automatic tab connections'))
+  }
   return true
 }
 
@@ -376,7 +387,7 @@ export function stopRemoteControl(): boolean {
 // Reuses the same tunnelId so the shared id keeps working across SW restarts.
 export async function restoreRemoteTunnelAfterRestart(): Promise<void> {
   try {
-    const stored = await chrome.storage.session.get(REMOTE_TUNNEL_STORAGE_KEY)
+    const stored = await withTimeout(chrome.storage.session.get(REMOTE_TUNNEL_STORAGE_KEY), 2000, {})
     const entry = stored[REMOTE_TUNNEL_STORAGE_KEY] as PersistedRemoteTunnel | null | undefined
     if (!entry) {
       return

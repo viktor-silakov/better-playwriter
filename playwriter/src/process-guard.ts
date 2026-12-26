@@ -118,14 +118,15 @@ export function installProcessGuard({ logger, onFault }: { logger: GuardLogger; 
   })
 
   process.on('uncaughtException', (error) => {
-    if (!isContainedException(error)) {
+    // A throw from a sandbox callback keeps the async context of the code that registered it,
+    // including non-Error throws (strings, numbers, plain objects) that carry no stack trace.
+    const owner = ownerStore.getStore()
+    if (!owner && !isContainedException(error)) {
       onFault?.()
       logger.error('Uncaught Exception:', error)
       logger.flushSync?.()
       process.exit(1)
     }
-    // A throw from a sandbox callback keeps the async context of the code that registered it.
-    const owner = ownerStore.getStore()
     owner?.enqueueWarning(`Uncaught exception in your code: ${describeThrownForAgent(error)}`, { fromAgentCode: true })
     logContainedFault({ kind: 'uncaughtException', error, owned: Boolean(owner) })
   })

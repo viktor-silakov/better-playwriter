@@ -61,6 +61,7 @@ export type RelayConnectionDeps = {
   awaitPendingDebuggerDetach: (tabId: number) => Promise<void> | undefined
   hasInFlightTabAttach: (tabId: number) => boolean
   attachTab: (tabId: number, options?: { signal?: AbortSignal }) => Promise<AttachTabResult>
+  awaitStartupReady?: () => Promise<void>
   getDebuggerCancellationSignal: () => AbortSignal
   getCallStack: () => string
   checkMemory: () => void
@@ -83,6 +84,7 @@ let deps: RelayConnectionDeps = {
   attachTab: async () => {
     throw new Error('Relay connection not configured')
   },
+  awaitStartupReady: async () => {},
   getDebuggerCancellationSignal: () => new AbortController().signal,
   getCallStack: () => '',
   checkMemory: () => {},
@@ -139,6 +141,10 @@ async function announceConnectedTabsToLocalRelay(socket = connectionManager.ws):
 }
 
 async function completeLocalRelayHandshake(socket: WebSocket): Promise<void> {
+  await deps.awaitStartupReady?.()
+  if (connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN) {
+    throw new Error('Local relay connection changed during target inventory')
+  }
   await announceConnectedTabsToLocalRelay(socket)
   await reattachConnectingTabsToLocalRelay(socket)
   if (connectionManager.ws !== socket || socket.readyState !== WebSocket.OPEN) {
@@ -414,11 +420,45 @@ export class ConnectionManager {
     })
   }
 
+  isConnected(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN
+  }
+
+  private clearActiveRelayTransientState(): void {
+    requestAssignmentResetOnSnapshot()
+    // Recordings live in the relay, so they end with it.
+    const recordingTargets = [...skillRecordings.keys()]
+    skillRecordings.clear()
+    for (const targetId of recordingTargets) {
+      updateTabRecorderToolbar(targetId)
+    }
+  }
+
+  /**
+   * Synchronously tear down and clear `this.ws` before calling `stale.close()`.
+   * Because `handleClose()` sets `this.ws = null` first, a late `stale.onclose`
+   * becomes a no-op and cannot trigger a false 4001 Extension Replaced tab wipe
+   * or skip disconnect teardown when a replacement socket connects first.
+   */
+  closeActiveSocket(reason: string, code = 1000): boolean {
+    const stale = this.ws
+    if (!stale) {
+      return false
+    }
+    this.lastServerActivityAt = 0
+    this.clearActiveRelayTransientState()
+    this.handleClose(reason, code)
+    try {
+      stale.close(code, reason)
+    } catch {}
+    return true
+  }
+
   /** Close the relay socket so the maintain loop connects again, for example under a new identity. */
   async reconnect(reason: string): Promise<void> {
     // A connect in flight already read the old identity: let it finish, then replace its socket.
     await this.connectionPromise?.catch(() => {})
-    this.ws?.close(1000, reason)
+    this.closeActiveSocket(reason, 1000)
   }
 
   async ensureConnection(): Promise<void> {
@@ -568,9 +608,8 @@ export class ConnectionManager {
       signal.addEventListener('abort', onAbort, { once: true })
 
       socket.onmessage = async (event: MessageEvent) => {
-        if (this.ws === socket) {
-          this.lastServerActivityAt = Date.now()
-        }
+        if (this.ws !== socket) return
+        this.lastServerActivityAt = Date.now()
         let message: any
         try {
           message = JSON.parse(event.data)
@@ -604,13 +643,8 @@ export class ConnectionManager {
             : new Error(`WebSocket closed: ${event.reason || event.code}`)
         rejectConnection(error)
         if (this.ws === socket) {
-          requestAssignmentResetOnSnapshot()
-          // Recordings live in the relay, so they end with it.
-          const recordingTargets = [...skillRecordings.keys()]
-          skillRecordings.clear()
-          for (const targetId of recordingTargets) {
-            updateTabRecorderToolbar(targetId)
-          }
+          this.lastServerActivityAt = 0
+          this.clearActiveRelayTransientState()
           this.handleClose(event.reason, event.code)
         }
       }
@@ -728,9 +762,7 @@ export class ConnectionManager {
       if (this.ws?.readyState === WebSocket.OPEN) {
         if (this.lastServerActivityAt > 0 && Date.now() - this.lastServerActivityAt > 30_000) {
           logger.warn('Local relay heartbeat timed out; closing stale WebSocket')
-          const stale = this.ws
-          this.lastServerActivityAt = 0
-          stale.close(1000, 'Heartbeat timeout')
+          this.closeActiveSocket('Heartbeat timeout', 1000)
           continue
         }
         await this.sleepInterruptible(1000)
@@ -797,10 +829,11 @@ export class ConnectionManager {
       // Individual tab states will show 'connecting' when user explicitly clicks
       try {
         await this.ensureConnection()
-        this.hadLiveConnection = true
-        store.setState({ connectionState: 'connected' })
-
-        this.preserveTabsOnDetach = false
+        if (this.isConnected()) {
+          this.hadLiveConnection = true
+          store.setState({ connectionState: 'connected' })
+          this.preserveTabsOnDetach = false
+        }
         continue
       } catch (error: any) {
         logger.debug('Connection attempt failed:', error.message)
@@ -810,7 +843,7 @@ export class ConnectionManager {
             connectionState: 'extension-replaced',
             errorText: 'Another Better Playwriter extension is actively in use',
           })
-        } else {
+        } else if (store.getState().connectionState !== 'extension-replaced') {
           store.setState({ connectionState: 'idle' })
         }
       }

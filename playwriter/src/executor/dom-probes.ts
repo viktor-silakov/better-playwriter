@@ -1059,11 +1059,22 @@ export async function captureFrameActionSignature(frame: Frame): Promise<string 
   }).catch(() => undefined)) as string | undefined
 }
 
+export interface SnapshotMutationWatchState {
+  version: number
+  hasShadowRoot: boolean
+  stateFingerprint: string
+}
+
+export interface SnapshotMutationWatchRead extends SnapshotMutationWatchState {
+  busy: boolean
+  inlineStyles?: Record<string, string>
+}
+
 /**
  * Installs an isolated-world MutationObserver + capture-phase input/change listener on the current document
  * so repeated snapshot() calls can detect whether the DOM has changed since the last snapshot.
  */
-export async function installSnapshotMutationWatch(page: Page): Promise<number | undefined> {
+export async function installSnapshotMutationWatch(page: Page): Promise<SnapshotMutationWatchState | undefined> {
   return (await evaluateIsolated({
     target: page,
     fn: () => {
@@ -1071,16 +1082,14 @@ export async function installSnapshotMutationWatch(page: Page): Promise<number |
       const doc = g.document
       if (!doc) return undefined
       const existing = g.__pwSnapWatch
-      if (existing && existing.doc === doc) return existing.version as number
+      if (existing && existing.doc === doc && typeof existing.computeState === 'function') {
+        const state = existing.computeState()
+        return { version: existing.version as number, ...state }
+      }
       if (existing?.observer) {
         try {
           existing.observer.disconnect()
         } catch {}
-      }
-      const watch: { doc: any; version: number; observer: any } = {
-        doc,
-        version: 0,
-        observer: null,
       }
       const isOwnUi = (node: any): boolean => {
         let cur = node
@@ -1097,6 +1106,68 @@ export async function installSnapshotMutationWatch(page: Page): Promise<number |
           cur = cur.parentNode || cur.host
         }
         return false
+      }
+      const nodeIds = new WeakMap<object, number>()
+      let nextNodeId = 0
+      const getNodeId = (node: any): number => {
+        if (!node || typeof node !== 'object') return 0
+        let id = nodeIds.get(node)
+        if (id === undefined) {
+          id = ++nextNodeId
+          nodeIds.set(node, id)
+        }
+        return id
+      }
+      const computeState = (): { hasShadowRoot: boolean; stateFingerprint: string } => {
+        let hasShadowRoot = false
+        for (const el of doc.querySelectorAll('*') as any) {
+          if (el.shadowRoot && !isOwnUi(el)) {
+            hasShadowRoot = true
+            break
+          }
+        }
+        const activeId = getNodeId(doc.activeElement)
+        let h = 2166136261
+        const mix = (n: number) => {
+          h = Math.imul(h ^ n, 16777619) >>> 0
+        }
+        const mixStr = (s: string) => {
+          mix(s.length)
+          for (let i = 0; i < s.length; i++) {
+            mix(s.charCodeAt(i))
+          }
+        }
+        let controlCount = 0
+        for (const el of doc.querySelectorAll('input, textarea, select') as any) {
+          if (isOwnUi(el)) continue
+          controlCount++
+          mix(getNodeId(el))
+          mixStr(String(el.tagName || ''))
+          if (el.tagName === 'SELECT') {
+            mix(typeof el.selectedIndex === 'number' ? el.selectedIndex : -1)
+            const opts = el.options
+            if (opts) {
+              mix(opts.length)
+              for (let i = 0; i < opts.length; i++) {
+                mix(opts[i]?.selected ? 1 : 0)
+              }
+            }
+          } else {
+            mix(el.checked ? 1 : 0)
+            mix(el.indeterminate ? 1 : 0)
+            mixStr(String(el.value ?? ''))
+          }
+        }
+        return {
+          hasShadowRoot,
+          stateFingerprint: `${activeId}:${controlCount}:${h}`,
+        }
+      }
+      const watch: { doc: any; version: number; observer: any; computeState: typeof computeState } = {
+        doc,
+        version: 0,
+        observer: null,
+        computeState,
       }
       const bump = () => {
         watch.version++
@@ -1122,26 +1193,28 @@ export async function installSnapshotMutationWatch(page: Page): Promise<number |
       doc.addEventListener('input', bump, true)
       doc.addEventListener('change', bump, true)
       g.__pwSnapWatch = watch
-      return watch.version
+      return { version: watch.version, ...computeState() }
     },
-  }).catch(() => undefined)) as number | undefined
+  }).catch(() => undefined)) as SnapshotMutationWatchState | undefined
 }
 
 /**
- * Reads the isolated-world snapshot mutation counter, busy state, and optional inline styles.
+ * Reads the isolated-world snapshot mutation counter, busy state, shadow-root presence,
+ * activeElement + form-control fingerprint, and optional inline styles.
  * Returns undefined if the watch is not installed on the current document.
  */
 export async function readSnapshotMutationWatch(
   page: Page,
   wantInlineStyles: boolean,
-): Promise<{ version: number; busy: boolean; inlineStyles?: Record<string, string> } | undefined> {
+): Promise<SnapshotMutationWatchRead | undefined> {
   return (await evaluateIsolated({
     target: page,
     fn: (includeStyles: boolean) => {
       const g = globalThis as any
       const doc = g.document
       const watch = g.__pwSnapWatch
-      if (!watch || watch.doc !== doc) return undefined
+      if (!watch || watch.doc !== doc || typeof watch.computeState !== 'function') return undefined
+      const state = watch.computeState()
       const busy = [...doc.querySelectorAll('[aria-busy="true"], [role="progressbar"]:not([aria-valuenow])')].some(
         (element: any) => element.getClientRects().length > 0,
       )
@@ -1168,8 +1241,8 @@ export async function readSnapshotMutationWatch(
         }
         walk(doc, '')
       }
-      return { version: watch.version as number, busy, inlineStyles }
+      return { version: watch.version as number, busy, ...state, inlineStyles }
     },
     arg: wantInlineStyles,
-  }).catch(() => undefined)) as { version: number; busy: boolean; inlineStyles?: Record<string, string> } | undefined
+  }).catch(() => undefined)) as SnapshotMutationWatchRead | undefined
 }

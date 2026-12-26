@@ -1,10 +1,79 @@
 import crypto from 'node:crypto'
+import dns from 'node:dns'
+import type { ClientRequestArgs } from 'node:http'
 import pc from 'picocolors'
 import { WebSocket as NodeWebSocket } from 'ws'
 import type { DiagnosticRecorder, ExtensionLabel } from '../local-diagnostics.js'
 import * as relayState from '../relay-state.js'
-import { getRemoteDialRetryMs, parseRemoteControlUrl, REMOTE_DIAL_GIVE_UP_MS } from '../remote-control.js'
+import {
+  getRemoteDialRetryMs,
+  isBlockedRemoteIpAddress,
+  matchesRemoteBaseOrigin,
+  parseRemoteControlUrl,
+  REMOTE_DIAL_GIVE_UP_MS,
+} from '../remote-control.js'
 import { readEnv } from '../runtime-config.js'
+
+export function createRemoteDialLookup({
+  wsUrl,
+  allowedBaseUrl,
+  dnsLookup = dns.lookup,
+}: {
+  wsUrl: string
+  allowedBaseUrl?: string | null
+  dnsLookup?: typeof dns.lookup
+}): NonNullable<ClientRequestArgs['lookup']> {
+  let allowPrivate = false
+  try {
+    allowPrivate = matchesRemoteBaseOrigin(new URL(wsUrl), allowedBaseUrl)
+  } catch {
+    allowPrivate = false
+  }
+  return ((
+    hostname: string,
+    optionsOrCallback: dns.LookupOptions | ((...args: any[]) => void),
+    maybeCallback?: (...args: any[]) => void,
+  ) => {
+    const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback
+    const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!
+    if (allowPrivate) {
+      dnsLookup(hostname, options, callback as any)
+      return
+    }
+    dnsLookup(
+      hostname,
+      options,
+      (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => {
+        if (err) {
+          callback(err)
+          return
+        }
+        if (Array.isArray(address)) {
+          const blocked = address.find((entry) => isBlockedRemoteIpAddress(entry.address))
+          if (blocked) {
+            callback(
+              Object.assign(new Error(`Refusing remote dial to private or reserved IP address: ${blocked.address}`), {
+                code: 'ERR_REMOTE_DIAL_BLOCKED_IP',
+              }),
+            )
+            return
+          }
+          callback(null, address)
+          return
+        }
+        if (isBlockedRemoteIpAddress(address)) {
+          callback(
+            Object.assign(new Error(`Refusing remote dial to private or reserved IP address: ${address}`), {
+              code: 'ERR_REMOTE_DIAL_BLOCKED_IP',
+            }),
+          )
+          return
+        }
+        callback(null, address, family)
+      },
+    )
+  }) as NonNullable<ClientRequestArgs['lookup']>
+}
 
 // ============================================================================
 // Remote control dials — outbound extension connections through traforo.
@@ -72,7 +141,11 @@ export function createRemoteDialer({
       stableKeyOverride: dial.stableKey,
     })
     logger?.log(pc.blue('Dialing remote extension'))
-    const socket = new NodeWebSocket(dial.wsUrl)
+    const lookup = createRemoteDialLookup({
+      wsUrl: dial.wsUrl,
+      allowedBaseUrl: readEnv('REMOTE_URL') ?? null,
+    })
+    const socket = new NodeWebSocket(dial.wsUrl, { lookup })
     dial.ws = socket
     const adapter: relayState.ExtensionSocket = {
       send(payload) {

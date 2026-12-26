@@ -308,7 +308,15 @@ export async function pinMarkedElement(options: { tabId: number; marker: string;
         return null
       }
       target.removeAttribute('data-playwriter-pin-target')
-      const pinNumber = (window.__playwriterPinCount || 0) + 1
+      const rawPrev = window.__playwriterPinCount
+      const prev =
+        typeof rawPrev === 'number' &&
+        Number.isSafeInteger(rawPrev) &&
+        rawPrev >= 0 &&
+        rawPrev < Number.MAX_SAFE_INTEGER
+          ? rawPrev
+          : 0
+      const pinNumber = prev + 1
       window.__playwriterPinCount = pinNumber
       window[`playwriterPinnedElem${pinNumber}`] = target
       const style = (target as HTMLElement).style
@@ -326,7 +334,8 @@ export async function pinMarkedElement(options: { tabId: number; marker: string;
     },
     args: [options.marker, options.flash],
   })
-  return result?.result || null
+  const pin = result?.result
+  return typeof pin === 'number' && Number.isSafeInteger(pin) && pin > 0 ? pin : null
 }
 
 // Right-click "Copy Better Playwriter Locator" works on any tab: pin the element, copy
@@ -379,8 +388,13 @@ export async function copyRemoteText(options: { tabId: number; kind: 'prompt' | 
 }
 
 export function buildPinnedElementInspectionCode(options: { pinName: string; url: string }): string {
+  const match = /^playwriterPinnedElem([1-9]\d*)$/.exec(options.pinName)
+  const pinNumber = match ? Number(match[1]) : Number.NaN
+  if (!Number.isSafeInteger(pinNumber) || pinNumber <= 0) {
+    throw new Error(`Invalid pinned element name: ${options.pinName}`)
+  }
   const URL_LIT = JSON.stringify(options.url).replace(/'/g, '\\u0027')
-  return `inspectPinnedElement(${URL_LIT},"globalThis.${options.pinName}")`
+  return `inspectPinnedElement(${URL_LIT},"globalThis.playwriterPinnedElem${pinNumber}")`
 }
 
 export async function runMenuAction(info: chrome.contextMenus.OnClickData, tab: chrome.tabs.Tab): Promise<void> {

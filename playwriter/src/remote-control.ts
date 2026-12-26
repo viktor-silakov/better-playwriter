@@ -151,6 +151,156 @@ export function extractViewerTunnelId(url: string): string | null {
   return /^[a-z0-9-]{1,63}$/.test(id) ? id : null
 }
 
+function normalizeOriginProtocol(protocol: string): string {
+  if (protocol === 'ws:') return 'http:'
+  if (protocol === 'wss:') return 'https:'
+  return protocol
+}
+
+/**
+ * Checks whether a parsed URL matches the operator-configured baseUrl origin,
+ * treating http<->ws and https<->wss as equivalent schemes.
+ */
+export function matchesRemoteBaseOrigin(parsed: URL, baseUrl: string | null | undefined): boolean {
+  if (!baseUrl) {
+    return false
+  }
+  let base: URL
+  try {
+    base = new URL(baseUrl)
+  } catch {
+    return false
+  }
+  return (
+    normalizeOriginProtocol(parsed.protocol) === normalizeOriginProtocol(base.protocol) &&
+    parsed.host.toLowerCase() === base.host.toLowerCase()
+  )
+}
+
+function parseIpv4Octets(value: string): [number, number, number, number] | null {
+  const match = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!match) {
+    return null
+  }
+  const a = Number(match[1])
+  const b = Number(match[2])
+  const c = Number(match[3])
+  const d = Number(match[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) {
+    return null
+  }
+  return [a, b, c, d]
+}
+
+function isBlockedIpv4Octets(a: number, b: number): boolean {
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified
+    a === 10 || // 10.0.0.0/8 private
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
+    (a === 192 && b === 168) // 192.168.0.0/16 private
+  )
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  let addr = raw.trim().toLowerCase()
+  if (addr.startsWith('[') && addr.endsWith(']')) {
+    addr = addr.slice(1, -1)
+  }
+  const zoneIndex = addr.indexOf('%')
+  if (zoneIndex !== -1) {
+    addr = addr.slice(0, zoneIndex)
+  }
+  if (!addr.includes(':')) {
+    return null
+  }
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':')
+    const ipv4 = parseIpv4Octets(addr.slice(lastColon + 1))
+    if (!ipv4) {
+      return null
+    }
+    const hi = ((ipv4[0] << 8) | ipv4[1]).toString(16)
+    const lo = ((ipv4[2] << 8) | ipv4[3]).toString(16)
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+  const doubleColonParts = addr.split('::')
+  if (doubleColonParts.length > 2) {
+    return null
+  }
+  const parsePart = (part: string): number[] | null => {
+    if (!part) {
+      return []
+    }
+    const segments = part.split(':')
+    const groups: number[] = []
+    for (const seg of segments) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) {
+        return null
+      }
+      groups.push(parseInt(seg, 16))
+    }
+    return groups
+  }
+  if (doubleColonParts.length === 2) {
+    const left = parsePart(doubleColonParts[0])
+    const right = parsePart(doubleColonParts[1])
+    if (!left || !right || left.length + right.length >= 8) {
+      return null
+    }
+    return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right]
+  }
+  const groups = parsePart(addr)
+  return groups && groups.length === 8 ? groups : null
+}
+
+/**
+ * Returns true for loopback, unspecified, link-local/metadata, private, and CGNAT
+ * IPv4/IPv6 addresses (including IPv4-mapped IPv6 forms).
+ */
+export function isBlockedRemoteIpAddress(ip: string): boolean {
+  const trimmed = ip.trim().toLowerCase()
+  const ipv4 = parseIpv4Octets(trimmed)
+  if (ipv4) {
+    return isBlockedIpv4Octets(ipv4[0], ipv4[1])
+  }
+  const ipv6 = parseIpv6Groups(trimmed)
+  if (!ipv6) {
+    return false
+  }
+  const firstSixZero = ipv6[0] === 0 && ipv6[1] === 0 && ipv6[2] === 0 && ipv6[3] === 0 && ipv6[4] === 0 && ipv6[5] === 0
+  // :: (unspecified) and ::1 (loopback)
+  if (firstSixZero && ipv6[6] === 0 && (ipv6[7] === 0 || ipv6[7] === 1)) {
+    return true
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6)
+  if (ipv6[0] === 0 && ipv6[1] === 0 && ipv6[2] === 0 && ipv6[3] === 0 && ipv6[4] === 0 && ipv6[5] === 0xffff) {
+    return isBlockedIpv4Octets(ipv6[6] >> 8, ipv6[6] & 0xff)
+  }
+  // fe80::/10 (link-local)
+  if ((ipv6[0] & 0xffc0) === 0xfe80) {
+    return true
+  }
+  // fc00::/7 (unique local / private)
+  if ((ipv6[0] & 0xfe00) === 0xfc00) {
+    return true
+  }
+  return false
+}
+
+export function isBlockedRemoteHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (!normalized) {
+    return true
+  }
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) {
+    return true
+  }
+  return isBlockedRemoteIpAddress(normalized)
+}
+
 /**
  * Normalize a tunnel id or leftover remote-control URL to the /extension
  * WebSocket URL a client must dial. The returned wsUrl is unique per tunnel id
@@ -181,9 +331,13 @@ export function parseRemoteControlUrl(
     throw new Error(`Invalid remote control id: ${url}`)
   }
   const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:'
-  const isKnown = isSecure || parsed.protocol === 'http:' || parsed.protocol === 'ws:'
-  if (!isKnown) {
+  const isPlaintext = parsed.protocol === 'http:' || parsed.protocol === 'ws:'
+  const matchesBaseUrl = matchesRemoteBaseOrigin(parsed, baseUrl)
+  if (!isSecure && !(isPlaintext && matchesBaseUrl)) {
     throw new Error(`Invalid remote control URL protocol: ${parsed.protocol} (expected https:// or wss://)`)
+  }
+  if (!matchesBaseUrl && isBlockedRemoteHost(parsed.hostname)) {
+    throw new Error(`Remote control host is not allowed: ${parsed.hostname}`)
   }
 
   if (parsed.pathname.replace(/\/$/, '') === REMOTE_VIEWER_PATH && !parsed.hash) {

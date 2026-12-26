@@ -1,7 +1,15 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import util from 'node:util'
 import stripAnsi from 'strip-ansi'
-import { LOG_FILE_PATH, PRIVATE_FILE_MODE, preparePrivateLogFile, redactRemoteControlSecrets } from './utils.js'
+import {
+  LOG_FILE_PATH,
+  PRIVATE_FILE_MODE,
+  preparePrivateLogFile,
+  redactRemoteControlSecrets,
+  tryChmodAsync,
+  tryChmodSync,
+} from './utils.js'
 
 export type Logger = {
   log(...args: unknown[]): Promise<void>
@@ -16,34 +24,54 @@ export type Logger = {
 /** The log moves to `<path>.1` on start and when it grows past this size. */
 const MAX_LOG_BYTES = 20 * 1024 * 1024
 
-function rotateLogFileSync(filePath: string) {
+const IGNORED_ROTATE_CODES = new Set(['ENOENT', 'EPERM', 'EBUSY'])
+
+function rotateLogFileSync(filePath: string): 'rotated' | 'missing' | 'skipped' {
   try {
     fs.renameSync(filePath, `${filePath}.1`)
-    // Older versions wrote logs as 0644
-    fs.chmodSync(`${filePath}.1`, PRIVATE_FILE_MODE)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      return 'missing'
     }
+    if (code && IGNORED_ROTATE_CODES.has(code)) {
+      return 'skipped'
+    }
+    throw error
   }
+  // Older versions wrote logs as 0644
+  tryChmodSync(`${filePath}.1`, PRIVATE_FILE_MODE)
+  return 'rotated'
 }
 
-async function rotateLogFileAsync(filePath: string): Promise<void> {
+async function rotateLogFileAsync(filePath: string): Promise<'rotated' | 'missing' | 'skipped'> {
   try {
     await fs.promises.rename(filePath, `${filePath}.1`)
-    await fs.promises.chmod(`${filePath}.1`, PRIVATE_FILE_MODE)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      return 'missing'
     }
+    if (code && IGNORED_ROTATE_CODES.has(code)) {
+      return 'skipped'
+    }
+    throw error
   }
+  await tryChmodAsync(`${filePath}.1`, PRIVATE_FILE_MODE)
+  return 'rotated'
 }
 
 export function createFileLogger({ logFilePath }: { logFilePath?: string } = {}): Logger {
   const resolvedLogFilePath = logFilePath || LOG_FILE_PATH
   // Keep the previous run's log: the CLI restarts a crashed relay, and the crash line must survive.
-  rotateLogFileSync(resolvedLogFilePath)
-  preparePrivateLogFile(resolvedLogFilePath)
+  const rotateResult = rotateLogFileSync(resolvedLogFilePath)
+  if (rotateResult === 'skipped') {
+    // Windows / antivirus lock prevented rotation: keep appending without truncating.
+    fs.mkdirSync(path.dirname(resolvedLogFilePath), { recursive: true })
+    tryChmodSync(resolvedLogFilePath, PRIVATE_FILE_MODE)
+  } else {
+    preparePrivateLogFile(resolvedLogFilePath)
+  }
   let bytesWritten = 0
 
   let queue: Promise<void> = Promise.resolve()
@@ -120,12 +148,16 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
   }
 
   const flushSync = (): void => {
-    const next = takeChunk()
-    if (next) {
-      if (next.shouldRotate) {
-        rotateLogFileSync(resolvedLogFilePath)
+    try {
+      const next = takeChunk()
+      if (next) {
+        if (next.shouldRotate) {
+          rotateLogFileSync(resolvedLogFilePath)
+        }
+        fs.appendFileSync(resolvedLogFilePath, next.chunk, { mode: PRIVATE_FILE_MODE })
       }
-      fs.appendFileSync(resolvedLogFilePath, next.chunk, { mode: PRIVATE_FILE_MODE })
+    } catch {
+      // Never throw from fatal or exit handlers on disk/lock errors.
     }
   }
 

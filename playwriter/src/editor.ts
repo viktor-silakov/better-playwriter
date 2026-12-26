@@ -1,5 +1,8 @@
 import type { ICDPSession } from './cdp-session.js'
 import { keepDomains } from './cdp-domains.js'
+import type { Protocol } from 'devtools-protocol'
+
+const MAX_SOURCE_CACHE_ENTRIES = 200
 
 export interface ReadResult {
   content: string
@@ -49,9 +52,39 @@ export interface EditResult {
 export class Editor {
   private cdp: ICDPSession
   private enabled = false
+  private disposed = false
   private scripts = new Map<string, string>()
   private stylesheets = new Map<string, string>()
   private sourceCache = new Map<string, string>()
+  private pendingEnableCleanups = new Set<() => void>()
+
+  private readonly onScriptParsed = (params: Protocol.Debugger.ScriptParsedEvent) => {
+    if (!params.url.startsWith('chrome') && !params.url.startsWith('devtools')) {
+      const url = params.url || `inline://${params.scriptId}`
+      this.scripts.set(url, params.scriptId)
+      this.sourceCache.delete(params.scriptId)
+    }
+  }
+
+  private readonly onStyleSheetAdded = (params: Protocol.CSS.StyleSheetAddedEvent) => {
+    const header = params.header
+    if (header.sourceURL?.startsWith('chrome') || header.sourceURL?.startsWith('devtools')) {
+      return
+    }
+    const url = header.sourceURL || `inline-css://${header.styleSheetId}`
+    this.stylesheets.set(url, header.styleSheetId)
+    this.sourceCache.delete(header.styleSheetId)
+  }
+
+  private readonly onFrameNavigated = (params: Protocol.Page.FrameNavigatedEvent) => {
+    if (!params.frame.parentId) {
+      this.sourceCache.clear()
+    }
+  }
+
+  private readonly onExecutionContextsCleared = () => {
+    this.sourceCache.clear()
+  }
 
   constructor({ cdp }: { cdp: ICDPSession }) {
     this.cdp = cdp
@@ -59,23 +92,41 @@ export class Editor {
   }
 
   private setupEventListeners() {
-    this.cdp.on('Debugger.scriptParsed', (params) => {
-      if (!params.url.startsWith('chrome') && !params.url.startsWith('devtools')) {
-        const url = params.url || `inline://${params.scriptId}`
-        this.scripts.set(url, params.scriptId)
-        this.sourceCache.delete(params.scriptId)
-      }
-    })
+    this.cdp.on('Debugger.scriptParsed', this.onScriptParsed)
+    this.cdp.on('CSS.styleSheetAdded', this.onStyleSheetAdded)
+    this.cdp.on('Page.frameNavigated', this.onFrameNavigated)
+    this.cdp.on('Runtime.executionContextsCleared', this.onExecutionContextsCleared)
+  }
 
-    this.cdp.on('CSS.styleSheetAdded', (params) => {
-      const header = params.header
-      if (header.sourceURL?.startsWith('chrome') || header.sourceURL?.startsWith('devtools')) {
-        return
+  private setCachedSource(id: string, content: string) {
+    this.sourceCache.delete(id)
+    this.sourceCache.set(id, content)
+    while (this.sourceCache.size > MAX_SOURCE_CACHE_ENTRIES) {
+      const oldest = this.sourceCache.keys().next().value
+      if (oldest === undefined) {
+        break
       }
-      const url = header.sourceURL || `inline-css://${header.styleSheetId}`
-      this.stylesheets.set(url, header.styleSheetId)
-      this.sourceCache.delete(header.styleSheetId)
-    })
+      this.sourceCache.delete(oldest)
+    }
+  }
+
+  /**
+   * Detaches CDP event listeners, cancels any pending enable wait, and clears cached resources.
+   */
+  dispose(): void {
+    this.disposed = true
+    this.enabled = false
+    for (const cleanup of [...this.pendingEnableCleanups]) {
+      cleanup()
+    }
+    this.pendingEnableCleanups.clear()
+    this.cdp.off('Debugger.scriptParsed', this.onScriptParsed)
+    this.cdp.off('CSS.styleSheetAdded', this.onStyleSheetAdded)
+    this.cdp.off('Page.frameNavigated', this.onFrameNavigated)
+    this.cdp.off('Runtime.executionContextsCleared', this.onExecutionContextsCleared)
+    this.scripts.clear()
+    this.stylesheets.clear()
+    this.sourceCache.clear()
   }
 
   /**
@@ -92,31 +143,43 @@ export class Editor {
     this.scripts.clear()
     this.stylesheets.clear()
     this.sourceCache.clear()
-    const resourcesReady = new Promise<void>((resolve) => {
-      let timeout: ReturnType<typeof setTimeout>
-      const listener = () => {
-        clearTimeout(timeout)
-        timeout = setTimeout(() => {
-          this.cdp.off('Debugger.scriptParsed', listener)
-          this.cdp.off('CSS.styleSheetAdded', listener)
-          resolve()
-        }, 100)
-      }
-      this.cdp.on('Debugger.scriptParsed', listener)
-      this.cdp.on('CSS.styleSheetAdded', listener)
-      timeout = setTimeout(() => {
-        this.cdp.off('Debugger.scriptParsed', listener)
-        this.cdp.off('CSS.styleSheetAdded', listener)
-        resolve()
-      }, 100)
-    })
     // The editor tracks stylesheets for as long as it lives, so a snapshot must not disable these domains
     keepDomains(this.cdp, ['DOM', 'CSS'])
     await this.cdp.send('Debugger.enable')
     await this.cdp.send('DOM.enable')
     await this.cdp.send('CSS.enable')
-    await resourcesReady
-    this.enabled = true
+    // Start the quiet timer after enable() commands settle, with a 500ms hard cap so
+    // slow enables never miss events and continuous script parsing never hangs enable().
+    await new Promise<void>((resolve) => {
+      let quietTimer: ReturnType<typeof setTimeout> | undefined
+      let settled = false
+      const finish = () => {
+        if (settled) {
+          return
+        }
+        settled = true
+        clearTimeout(quietTimer)
+        clearTimeout(maxTimer)
+        this.cdp.off('Debugger.scriptParsed', onResource)
+        this.cdp.off('CSS.styleSheetAdded', onResource)
+        this.pendingEnableCleanups.delete(finish)
+        resolve()
+      }
+      const onResource = () => {
+        clearTimeout(quietTimer)
+        quietTimer = setTimeout(finish, 100)
+      }
+      const maxTimer = setTimeout(finish, 500)
+      this.pendingEnableCleanups.add(finish)
+      this.cdp.on('Debugger.scriptParsed', onResource)
+      this.cdp.on('CSS.styleSheetAdded', onResource)
+      if (this.scripts.size > 0 || this.stylesheets.size > 0) {
+        quietTimer = setTimeout(finish, 100)
+      }
+    })
+    if (!this.disposed) {
+      this.enabled = true
+    }
   }
 
   private getIdByUrl(url: string): { scriptId: string } | { styleSheetId: string } {
@@ -223,19 +286,19 @@ export class Editor {
   private async getSource(id: { scriptId: string } | { styleSheetId: string }): Promise<string> {
     if ('styleSheetId' in id) {
       const cached = this.sourceCache.get(id.styleSheetId)
-      if (cached) {
+      if (cached !== undefined) {
         return cached
       }
       const response = await this.cdp.send('CSS.getStyleSheetText', { styleSheetId: id.styleSheetId })
-      this.sourceCache.set(id.styleSheetId, response.text)
+      this.setCachedSource(id.styleSheetId, response.text)
       return response.text
     }
     const cached = this.sourceCache.get(id.scriptId)
-    if (cached) {
+    if (cached !== undefined) {
       return cached
     }
     const response = await this.cdp.send('Debugger.getScriptSource', { scriptId: id.scriptId })
-    this.sourceCache.set(id.scriptId, response.scriptSource)
+    this.setCachedSource(id.scriptId, response.scriptSource)
     return response.scriptSource
   }
 
@@ -302,7 +365,7 @@ export class Editor {
     if ('styleSheetId' in id) {
       await this.cdp.send('CSS.setStyleSheetText', { styleSheetId: id.styleSheetId, text: content })
       if (!dryRun) {
-        this.sourceCache.set(id.styleSheetId, content)
+        this.setCachedSource(id.styleSheetId, content)
       }
       return { success: true }
     }
@@ -317,7 +380,7 @@ export class Editor {
         dryRun,
       })
       if (!dryRun) {
-        this.sourceCache.set(id.scriptId, content)
+        this.setCachedSource(id.scriptId, content)
       }
       return { success: true, stackChanged: response.stackChanged }
     } catch (error: unknown) {
@@ -339,7 +402,7 @@ export class Editor {
           expression: content,
           returnByValue: false,
         })
-        this.sourceCache.set(id.scriptId, content)
+        this.setCachedSource(id.scriptId, content)
         return { success: true, stackChanged: true }
       }
       throw error

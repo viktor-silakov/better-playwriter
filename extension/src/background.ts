@@ -89,6 +89,7 @@ import {
   attachTab,
   canBroadcastEventToRemote,
   canRemoteControlAccessTab,
+  clearUserApprovedExtensionPageTab,
   configureDebuggerSession,
   connectTab,
   createAttachedTab,
@@ -170,9 +171,12 @@ configureRemoteControlManager({
   dispatchRelayMessage,
   refreshAutomaticTabs,
 })
+let debuggerStartup: Promise<void> = Promise.resolve()
+
 configureDebuggerSession({
   sendMessage,
   ensureLocalRelayConnection: () => connectionManager.ensureConnection(),
+  isLocalRelayOpen: () => connectionManager.isConnected(),
   isPreserveTabsOnDetach: () => connectionManager.preserveTabsOnDetach,
   getRemoteTunnel,
   attachForRemote,
@@ -193,6 +197,7 @@ configureRelayConnection({
   awaitPendingDebuggerDetach: (tabId) => pendingDebuggerDetaches.get(tabId),
   hasInFlightTabAttach: (tabId) => inFlightTabAttaches.has(tabId),
   attachTab,
+  awaitStartupReady: () => debuggerStartup,
   getDebuggerCancellationSignal,
   getCallStack,
   checkMemory,
@@ -221,7 +226,7 @@ declare global {
   var getExtensionState: () => ExtensionState
   var disconnectEverything: () => Promise<void>
   var startRemoteControlForActiveTab: () => Promise<{ url: string }>
-  var stopRemoteControl: () => boolean
+  var stopRemoteControl: (options?: { resumeAutoAttach?: boolean }) => boolean
   var getRemoteControlState: () => {
     anchorTabId: number
     url: string
@@ -284,6 +289,7 @@ async function disconnectEverything(): Promise<void> {
 
 async function onTabRemoved(tabId: number): Promise<void> {
   clearExecutionBadge(tabId, false)
+  clearUserApprovedExtensionPageTab(tabId)
   popupSourceTabMap.delete(tabId)
   clearAutomaticTab(tabId)
   if (pausedAutoAttachTabs.delete(tabId)) saveAutoAttachPauses()
@@ -403,21 +409,48 @@ if (import.meta.env.TESTING) {
   })
 }
 
-// resetDebugger detaches everything, so remote tabs must be restored after it.
-const debuggerStartup = resetDebugger()
-  .then(() => {
-    return restoreRemoteTunnelAfterRestart()
+export function createDebuggerStartup({
+  reset = resetDebugger,
+  restoreRemote = restoreRemoteTunnelAfterRestart,
+  syncGroups = () => enqueueTabGroupOp(syncTabGroup),
+  timeoutMs = 8000,
+}: {
+  reset?: () => Promise<void>
+  restoreRemote?: () => Promise<void>
+  syncGroups?: () => Promise<void>
+  timeoutMs?: number
+} = {}): Promise<void> {
+  // resetDebugger detaches everything, so remote tabs must be restored after it.
+  // Keep resetDebugger() awaited before maintainLoop() / awaitStartupReady, while
+  // bounding the combined startup wait so a slow or hung remote restore can never
+  // exceed the 15s handshakeTimeout or prevent maintainLoop() from starting.
+  const startupReset = reset().catch((error) => {
+    logger.debug('startup resetDebugger error:', error)
   })
-  .finally(() => {
-    // Startup sync: clean leftover managed groups from a previous SW/browser
-    // session (Chrome session restore can bring groups back while nothing is
-    // connected). Runs after remote tabs restore so restored tabs stay grouped.
-    void enqueueTabGroupOp(syncTabGroup).catch((e) => {
-      logger.debug('startup syncTabGroup error:', e)
+  const startupRestore = startupReset
+    .then(() => {
+      return restoreRemote()
     })
-  })
+    .catch((error) => {
+      logger.debug('startup restoreRemoteTunnelAfterRestart error:', error)
+    })
+    .finally(() => {
+      // Startup sync: clean leftover managed groups from a previous SW/browser
+      // session (Chrome session restore can bring groups back while nothing is
+      // connected). Runs after remote tabs restore so restored tabs stay grouped.
+      void syncGroups().catch((e) => {
+        logger.debug('startup syncTabGroup error:', e)
+      })
+    })
+  const boundedStartup = withTimeout(startupRestore, timeoutMs, undefined)
+  return startupReset.then(() => boundedStartup)
+}
+
+debuggerStartup = createDebuggerStartup()
 void debuggerStartup.then(refreshAutomaticTabs).catch(() => logger.debug('Could not initialize automatic tab connections'))
-void connectionManager.maintainLoop()
+void debuggerStartup.finally(() => {
+  void connectionManager.maintainLoop()
+})
 
 // Chrome stops an idle service worker after about 30 seconds. With the relay down there is no socket to
 // keep it awake, and a stopped worker cannot notice that the relay came back: the profile stays
@@ -446,6 +479,11 @@ chrome.runtime.onInstalled.addListener((details) => {
 
 store.subscribe((state, prevState) => {
   // Runs on every tab switch, so it must stay cheap: no state dump to the relay log
+  for (const tabId of prevState.tabs.keys()) {
+    if (!state.tabs.has(tabId)) {
+      clearUserApprovedExtensionPageTab(tabId)
+    }
+  }
   pruneExecutionBadges(state.tabs)
   updateIconsForStoreChange({ state, prevState })
   updateContextMenuVisibility()

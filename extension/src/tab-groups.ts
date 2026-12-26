@@ -568,35 +568,40 @@ export function handleTabGroupUpdated(tabId: number, changeInfo: chrome.tabs.Tab
         const allGroups = await chrome.tabGroups.query({})
         return allGroups.filter((g) => g.title && managedTitles.has(g.title))
       }
-      const readCurrentGroupId = async (): Promise<number> => {
-        const currentTab = await chrome.tabs.get(tabId).catch(() => {
+      const readCurrentTab = async (): Promise<chrome.tabs.Tab | undefined> => {
+        return await chrome.tabs.get(tabId).catch(() => {
           return undefined
         })
-        return currentTab?.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE
       }
 
       const managedGroups = await readManagedGroups()
       if (managedGroups.length === 0) {
         return
       }
-      const currentGroupId = await readCurrentGroupId()
+      const currentTab = await readCurrentTab()
+      const currentGroupId = currentTab?.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE
       const { tabs } = store.getState()
       const currentGroup = managedGroups.find((g) => g.id === currentGroupId)
       if (currentGroup) {
         const tabInfo = tabs.get(tabId)
-        if (!tabInfo && !isRestrictedUrl(tab.url)) {
+        const targetUrl = currentTab?.pendingUrl || currentTab?.url || tab.pendingUrl || tab.url
+        if (!tabInfo && !isRestrictedUrl(targetUrl)) {
           // Cancellation revokes group updates queued before the user stopped debugging.
           if (signal.aborted || pendingGroupRemovals.has(tabId)) return
           // Chrome puts window.open / target=_blank tabs into the opener's group. Those
           // popups belong to the opener's session, so they inherit its ownership key.
-          const sourceTabId = popupSourceTabMap.get(tabId)
+          const sourceTabId = popupSourceTabMap.get(tabId) ?? currentTab?.openerTabId ?? tab.openerTabId
           const sourceTabInfo = sourceTabId === undefined ? undefined : tabs.get(sourceTabId)
+          const isRemoteChild =
+            sourceTabId !== undefined && deps.isRemoteActive() && deps.isRemoteOwnedTab(sourceTabId)
           logger.debug('Tab added to managed group:', tabId, currentGroup.title, 'source:', sourceTabId)
-          await deps.connectTab(tabId, {
-            groupTitle: currentGroup.title,
-            groupKey: sourceTabInfo?.groupKey,
-            groupColor: sourceTabInfo?.groupColor,
-          })
+          const attach = () =>
+            deps.connectTab(tabId, {
+              groupTitle: currentGroup.title,
+              groupKey: sourceTabInfo?.groupKey,
+              groupColor: sourceTabInfo?.groupColor,
+            })
+          await (isRemoteChild ? deps.attachForRemote(tabId, attach) : attach())
           return
         }
         // Tab dragged between managed groups: adopt the new title so sync
@@ -650,7 +655,8 @@ export function handleTabGroupUpdated(tabId: number, changeInfo: chrome.tabs.Tab
         tabGroupQueue = tabGroupQueue
           .then(async () => {
             const recheckedGroups = await readManagedGroups()
-            const recheckedGroupId = await readCurrentGroupId()
+            const recheckedTab = await readCurrentTab()
+            const recheckedGroupId = recheckedTab?.groupId ?? chrome.tabGroups.TAB_GROUP_ID_NONE
             const freshInfo = store.getState().tabs.get(tabId)
             if (freshInfo?.skipGroup) return
             if (
@@ -699,7 +705,7 @@ export async function maybeAttachRemoteChildTab(details: { tabId: number; source
   } catch {
     return
   }
-  if (isRestrictedUrl(tab.url)) {
+  if (isRestrictedUrl(tab.pendingUrl || tab.url)) {
     return
   }
   const win = await chrome.windows.get(tab.windowId).catch(() => {

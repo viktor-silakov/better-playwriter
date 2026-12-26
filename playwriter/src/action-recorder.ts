@@ -470,6 +470,7 @@ export class ActionRecorder {
   private holdAfterEnable: (() => Promise<void>) | null
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null
   private abortStart: ((error: Error) => void) | null = null
+  private stopPromise: Promise<{ eventCount: number; filePath: string }> | null = null
 
   private events: RecordedEvent[] = []
 
@@ -694,104 +695,115 @@ export class ActionRecorder {
       throw new RecordingError('Recording was stopped before it finished starting', 409)
     }
 
-    if (!this.page) {
-      this.onPageHandler = (page: Page) => {
+    try {
+      if (!this.page) {
+        this.onPageHandler = (page: Page) => {
+          if (this.state !== 'recording') {
+            return
+          }
+          this.writeEvent({ type: 'page-opened', url: safePageUrl(page) })
+          this.attachPageListeners(page)
+        }
+        this.context.on('page', this.onPageHandler)
+      }
+
+      // Auto-stop when the context closes (extension toggled off, session reset,
+      // browser gone). Without this the manager would report a dead recording as
+      // active forever and the poll timer would leak.
+      this.onContextCloseHandler = () => {
         if (this.state !== 'recording') {
           return
         }
-        this.writeEvent({ type: 'page-opened', url: safePageUrl(page) })
+        this.writeEvent({ type: 'context-closed' })
+        this.stop({ reason: 'context-closed' }).catch((error) => {
+          this.logger.error('[record] auto-stop on context close failed:', error)
+        })
+      }
+      this.context.on('close', this.onContextCloseHandler)
+
+      this.onRequestFinishedHandler = (request: Request) => {
+        this.recordNetworkRequest(request, null)
+      }
+      this.onRequestFailedHandler = (request: Request) => {
+        this.recordNetworkRequest(request, request.failure()?.errorText || 'failed')
+      }
+      const requestSource = this.page ?? this.context
+      requestSource.on('requestfinished', this.onRequestFinishedHandler)
+      requestSource.on('requestfailed', this.onRequestFailedHandler)
+
+      for (const page of this.recordedPages()) {
         this.attachPageListeners(page)
       }
-      this.context.on('page', this.onPageHandler)
-    }
-
-    // Auto-stop when the context closes (extension toggled off, session reset,
-    // browser gone). Without this the manager would report a dead recording as
-    // active forever and the poll timer would leak.
-    this.onContextCloseHandler = () => {
-      if (this.state !== 'recording') {
-        return
-      }
-      this.writeEvent({ type: 'context-closed' })
-      this.stop({ reason: 'context-closed' }).catch((error) => {
-        this.logger.error('[record] auto-stop on context close failed:', error)
+      this.framesDir = path.join(getRecordingsDir(), this.recordingId, 'frames')
+      fs.mkdirSync(this.framesDir, { recursive: true, mode: 0o700 })
+      this.writeEvent({
+        type: 'recording-started',
+        startedAt: new Date(this.startedAt).toISOString(),
+        sessionId: this.sessionId,
+        recordingId: this.recordingId,
+        framesDir: this.framesDir,
+        urls: this.pageUrls(),
       })
+      await Promise.all(this.recordedPages().map((page) => this.startPageScreencast(page)))
+      if (this.holdAfterEnable) {
+        await this.holdAfterEnable()
+      }
+      if (this.state !== 'starting') {
+        throw new RecordingError('Recording was stopped before it finished starting', 409)
+      }
+      if (this.page?.isClosed()) {
+        await this.stop({ reason: 'page-closed' })
+        throw new RecordingError('The selected tab was closed before the recording could start.', 404)
+      }
+      this.state = 'recording'
+      this.scheduleMaxDurationStop()
+      this.stopIfTooLarge()
+    } catch (error) {
+      await this.failStart()
+      throw error
     }
-    this.context.on('close', this.onContextCloseHandler)
-
-    this.onRequestFinishedHandler = (request: Request) => {
-      this.recordNetworkRequest(request, null)
-    }
-    this.onRequestFailedHandler = (request: Request) => {
-      this.recordNetworkRequest(request, request.failure()?.errorText || 'failed')
-    }
-    const requestSource = this.page ?? this.context
-    requestSource.on('requestfinished', this.onRequestFinishedHandler)
-    requestSource.on('requestfailed', this.onRequestFailedHandler)
-
-    for (const page of this.recordedPages()) {
-      this.attachPageListeners(page)
-    }
-    this.framesDir = path.join(getRecordingsDir(), this.recordingId, 'frames')
-    fs.mkdirSync(this.framesDir, { recursive: true, mode: 0o700 })
-    this.writeEvent({
-      type: 'recording-started',
-      startedAt: new Date(this.startedAt).toISOString(),
-      sessionId: this.sessionId,
-      recordingId: this.recordingId,
-      framesDir: this.framesDir,
-      urls: this.pageUrls(),
-    })
-    await Promise.all(this.recordedPages().map((page) => this.startPageScreencast(page)))
-    if (this.holdAfterEnable) {
-      await this.holdAfterEnable()
-    }
-    if (this.state !== 'starting') {
-      throw new RecordingError('Recording was stopped before it finished starting', 409)
-    }
-    if (this.page?.isClosed()) {
-      await this.stop({ reason: 'page-closed' })
-      throw new RecordingError('The selected tab was closed before the recording could start.', 404)
-    }
-    this.state = 'recording'
-    this.scheduleMaxDurationStop()
-    this.stopIfTooLarge()
   }
 
-  async stop(options?: { reason?: RecordingStopReason }): Promise<{ eventCount: number; filePath: string }> {
-    if (this.state === 'stopped' || this.state === 'stopping') {
-      return { eventCount: this.eventCount, filePath: this.filePath }
+  stop(options?: { reason?: RecordingStopReason }): Promise<{ eventCount: number; filePath: string }> {
+    if (this.stopPromise) {
+      return this.stopPromise
+    }
+    if (this.state === 'stopped') {
+      return Promise.resolve({ eventCount: this.eventCount, filePath: this.filePath })
     }
     const reason = options?.reason ?? 'user'
     const wasStarting = this.state === 'starting'
     this.clearMaxDurationTimer()
     // 1. Stop accepting new input: sink handlers and listeners check state
     this.state = 'stopping'
-    this.detachListeners()
-    void this.flushPersist()
-    // 2. Let in-flight captures finish. New captures can't be enqueued anymore.
-    await this.captureChain.catch(() => {})
-    await Promise.all([this.stopAllScreencasts(), this.stopAllToastTaps()])
-    await Promise.all([...this.pendingFrameWrites])
-    // 3. Finalize
-    this.writeEvent({
-      type: 'recording-stopped',
-      reason,
-      durationSeconds: Math.round((Date.now() - this.startedAt) / 1000),
-      framesDir: this.framesDir,
-      frameCount: this.frameCount,
-      bytes: this.bytes,
-      maxBytes: reason === 'max-size' ? this.maxBytes : undefined,
-    })
-    await this.flushPersist()
-    await this.disableRecorder()
-    this.state = 'stopped'
-    this.onDidStop?.()
-    this.onDidStop = null
-    if (wasStarting) {
-      this.abortStart?.(new RecordingError('Recording was stopped before it finished starting', 409))
-    }
-    return { eventCount: this.eventCount, filePath: this.filePath }
+    this.stopPromise = (async () => {
+      this.detachListeners()
+      void this.flushPersist()
+      // 2. Let in-flight captures finish. New captures can't be enqueued anymore.
+      await this.captureChain.catch(() => {})
+      await Promise.all([this.stopAllScreencasts(), this.stopAllToastTaps()])
+      await Promise.all([...this.pendingFrameWrites])
+      // 3. Finalize
+      this.writeEvent({
+        type: 'recording-stopped',
+        reason,
+        durationSeconds: Math.round((Date.now() - this.startedAt) / 1000),
+        framesDir: this.framesDir,
+        frameCount: this.frameCount,
+        bytes: this.bytes,
+        maxBytes: reason === 'max-size' ? this.maxBytes : undefined,
+      })
+      await this.flushPersist()
+      await this.disableRecorder()
+      this.state = 'stopped'
+      this.onDidStop?.()
+      this.onDidStop = null
+      if (wasStarting) {
+        this.abortStart?.(new RecordingError('Recording was stopped before it finished starting', 409))
+      }
+      return { eventCount: this.eventCount, filePath: this.filePath }
+    })()
+    return this.stopPromise
   }
 
   // _startRecording can hang forever if a frame never gets a main world
@@ -882,7 +894,13 @@ export class ActionRecorder {
   }
 
   private async failStart() {
-    if (this.state === 'stopped' || this.state === 'stopping') {
+    if (this.stopPromise) {
+      await this.stopPromise.catch((stopError) => {
+        this.logger.error('[record] cleanup after failed start:', stopError)
+      })
+      return
+    }
+    if (this.state === 'stopped') {
       return
     }
     await this.stop({ reason: 'start-failed' }).catch((stopError) => {
@@ -1109,15 +1127,17 @@ export class ActionRecorder {
       return
     }
     this.screencasts.set(page, { session: null as never, onFrame: () => {} })
+    let session: ICDPSession | undefined
+    let onFrame: ((event: { data: string; sessionId: number; metadata?: { timestamp?: number } }) => void) | undefined
     try {
-      const session = await getCDPSessionForPage({ page })
+      session = await getCDPSessionForPage({ page })
       if (this.isInactive() || page.isClosed()) {
         this.screencasts.delete(page)
         return
       }
       // Chrome only emits screencastFrame when the compositor has a new frame.
       // Playwright's CDP session already acks; do not ack again.
-      const onFrame = (event: { data: string; sessionId: number; metadata?: { timestamp?: number } }) => {
+      onFrame = (event: { data: string; sessionId: number; metadata?: { timestamp?: number } }) => {
         if (!this.framesDir || this.state === 'stopped') {
           return
         }
@@ -1150,7 +1170,19 @@ export class ActionRecorder {
         maxWidth: 1280,
         maxHeight: 720,
       })
+      if (this.isInactive()) {
+        if (this.screencasts.has(page)) {
+          await this.stopPageScreencast(page)
+        } else {
+          session.off('Page.screencastFrame', onFrame)
+          await session.send('Page.stopScreencast').catch(() => {})
+        }
+        return
+      }
     } catch (error) {
+      if (session && onFrame) {
+        session.off('Page.screencastFrame', onFrame)
+      }
       this.screencasts.delete(page)
       this.logger.error('[record] screencast failed:', error)
     }
@@ -1182,31 +1214,36 @@ export class ActionRecorder {
       return
     }
     this.toastTaps.set(page, null)
+    let session: ICDPSession | undefined
+    let onBinding: ((event: { name: string; payload: string }) => void) | undefined
+    let bindingAdded = false
+    let scriptId: string | undefined
     try {
-      const session = await getCDPSessionForPage({ page })
+      session = await getCDPSessionForPage({ page })
       if (this.isInactive() || page.isClosed()) {
         this.toastTaps.delete(page)
         return
       }
-      const onBinding = (event: { name: string; payload: string }) => {
+      onBinding = (event: { name: string; payload: string }) => {
         if (event.name !== TOAST_BINDING || this.state !== 'recording') {
           return
         }
         const toast = (() => {
           try {
-            return JSON.parse(event.payload) as { role?: string; text?: string }
+            const parsed: unknown = JSON.parse(event.payload)
+            return parsed && typeof parsed === 'object' ? (parsed as { role?: unknown; text?: unknown }) : null
           } catch {
             return null
           }
         })()
-        if (!toast?.text) {
+        if (!toast || typeof toast.text !== 'string' || !toast.text) {
           return
         }
         const now = Date.now()
         this.writeEvent(
           {
             type: 'toast',
-            role: toast.role,
+            role: typeof toast.role === 'string' ? truncate(toast.role, 100) : undefined,
             text: truncate(toast.text, MAX_TOAST_TEXT_CHARS),
             pageUrl: safePageUrl(page),
             afterAction: this.actionBefore(now),
@@ -1216,15 +1253,26 @@ export class ActionRecorder {
       }
       session.on('Runtime.bindingCalled', onBinding)
       await session.send('Runtime.addBinding', { name: TOAST_BINDING })
+      bindingAdded = true
       const { identifier } = await session.send('Page.addScriptToEvaluateOnNewDocument', {
         source: TOAST_OBSERVER_SOURCE,
         runImmediately: true,
       })
+      scriptId = identifier
       this.toastTaps.set(page, { session, scriptId: identifier, onBinding })
       if (this.isInactive()) {
         await this.stopToastTap(page)
       }
     } catch (error) {
+      if (session && onBinding) {
+        session.off('Runtime.bindingCalled', onBinding)
+      }
+      if (session && scriptId) {
+        await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId }).catch(() => {})
+      }
+      if (session && bindingAdded) {
+        await session.send('Runtime.removeBinding', { name: TOAST_BINDING }).catch(() => {})
+      }
       this.toastTaps.delete(page)
       this.logger.error('[record] toast tap failed:', error)
     }

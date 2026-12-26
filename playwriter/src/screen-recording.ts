@@ -20,7 +20,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import util from 'node:util'
-import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Page } from '@xmorse/playwright-core'
 import { evaluateInPlaywriterWorld, getCDPSessionForPage, type PlaywrightCDPSessionAdapter } from './cdp-session.js'
@@ -201,22 +200,56 @@ interface SegmentSink {
   abort(): void
 }
 
+function assertSafeOutputPath(outputPath: string): void {
+  if (/[\r\n\0]/.test(outputPath)) {
+    throw new Error('Invalid recording outputPath: control characters (\\r, \\n, \\0) are not allowed.')
+  }
+}
+
+function waitForDrainOrEnd(
+  stream: NodeJS.WritableStream,
+  ended: Promise<Error | undefined>,
+): Promise<Error | undefined> {
+  let onDrain: (() => void) | undefined
+  let onError: ((error: Error) => void) | undefined
+  let onClose: (() => void) | undefined
+  const drainPromise = new Promise<Error | undefined>((resolve) => {
+    onDrain = () => resolve(undefined)
+    onError = (error: Error) => resolve(error)
+    onClose = () => resolve(undefined)
+    stream.on('drain', onDrain)
+    stream.on('error', onError)
+    stream.on('close', onClose)
+  })
+  return Promise.race([drainPromise, ended]).finally(() => {
+    if (onDrain) stream.off('drain', onDrain)
+    if (onError) stream.off('error', onError)
+    if (onClose) stream.off('close', onClose)
+  })
+}
+
 function openFileSink(filePath: string): SegmentSink {
   const file = fs.createWriteStream(filePath)
   let failure: Error | undefined
-  const finished = new Promise<void>((resolve) => {
+  const finished = new Promise<Error | undefined>((resolve) => {
     file.once('close', () => {
-      resolve()
+      resolve(failure)
     })
     file.once('error', (error) => {
       failure ||= error
-      resolve()
+      resolve(failure)
     })
   })
   return {
     async write(chunk) {
+      if (failure) {
+        return failure
+      }
       if (!file.write(chunk)) {
-        await Promise.race([once(file, 'drain'), finished])
+        const drainError = await waitForDrainOrEnd(file, finished)
+        if (drainError) {
+          failure ||= drainError
+        }
       }
       return failure
     },
@@ -266,8 +299,11 @@ async function openFfmpegSink(options: { args: string[]; logger?: Logger }): Pro
   })
   return {
     async write(chunk) {
+      if (ffmpeg.exitCode !== null || stdin.destroyed || stdin.writableEnded) {
+        return (await exited) || new Error('ffmpeg exited while recording')
+      }
       const accepted = stdin.write(chunk)
-      const error = accepted ? undefined : await Promise.race([once(stdin, 'drain').then(() => undefined), exited])
+      const error = accepted ? undefined : await waitForDrainOrEnd(stdin, exited)
       return error || (ffmpeg.exitCode !== null ? new Error('ffmpeg exited while recording') : undefined)
     },
     async close() {
@@ -331,24 +367,21 @@ class NativeSegment {
     logger?: Logger
   }): Promise<NativeSegment> {
     const { page, fps, maxSize, audio, transcode, logger } = options
+    const cdp = await getCDPSessionForPage({ page })
     const sink = transcode
       ? await openFfmpegSink({
           args: buildTranscodeFfmpegArgs({ ...transcode, codec: transcode.encoder, fps, audio, outputPath: options.path }),
           logger,
         })
       : openFileSink(options.path)
-    const cdp = await getCDPSessionForPage({ page })
-    // maxWidth and maxHeight are always sent: Chrome's own box is 800x600
-    const started = await cdp
-      .send('Page.startScreenRecording', { frameRate: fps, maxWidth: maxSize, maxHeight: maxSize, audio })
-      .then(
-        (result) => result,
-        (error: unknown) => nativeStartError(error),
-      )
-    if (started instanceof Error) {
+    let started: { stream: string }
+    try {
+      // maxWidth and maxHeight are always sent: Chrome's own box is 800x600
+      started = await cdp.send('Page.startScreenRecording', { frameRate: fps, maxWidth: maxSize, maxHeight: maxSize, audio })
+    } catch (error: unknown) {
       sink.abort()
       fs.rmSync(options.path, { force: true })
-      throw started
+      throw nativeStartError(error)
     }
     return new NativeSegment({ page, path: options.path, cdp, handle: started.stream, sink })
   }
@@ -386,13 +419,24 @@ class NativeSegment {
     const browser = this.page.context().browser()
     this.page.once('close', onGone)
     browser?.once('disconnected', onGone)
-    const drainError = await this.drain()
-    this.page.off('close', onGone)
-    browser?.off('disconnected', onGone)
-    this.endedAt ??= performance.now()
-    await this.cdp.send('IO.close', { handle: this.handle }).catch(() => {})
-    const sinkError = await this.sink.close()
-    return { end: this.end, error: drainError || sinkError }
+    let drainError: Error | undefined
+    let unexpectedError: Error | undefined
+    try {
+      drainError = await this.drain()
+    } catch (error: unknown) {
+      this.end = 'chrome-ended'
+      unexpectedError = error instanceof Error ? error : new Error(String(error))
+    } finally {
+      this.page.off('close', onGone)
+      browser?.off('disconnected', onGone)
+      this.endedAt ??= performance.now()
+      if (!this.chromeStopped && !this.page.isClosed()) {
+        await this.cdp.send('Page.stopScreenRecording').catch(() => {})
+      }
+      await this.cdp.send('IO.close', { handle: this.handle }).catch(() => {})
+    }
+    const sinkError = await this.sink.close().catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+    return { end: this.end, error: drainError || unexpectedError || sinkError }
   }
 
   /** Read the stream until Chrome stopped and everything is read, or the page is gone. */
@@ -549,7 +593,9 @@ export class ScreenRecording {
   }
 
   static async start(options: StartRecordingOptions): Promise<ScreenRecording> {
+    assertSafeOutputPath(options.outputPath)
     const outputPath = path.resolve(options.outputPath)
+    assertSafeOutputPath(outputPath)
     const extension = path.extname(outputPath).toLowerCase()
     const codecs: RecordingCodec[] | undefined = RECORDING_CODECS[extension]
     if (!codecs) {
@@ -1019,6 +1065,7 @@ export function createRecordingApi(options: {
   logger: Logger
   /** Session cwd: relative output paths resolve against it */
   cwd: string | null
+  validatePath?: (resolvedPath: string) => void
   onStart: () => void
   onFinish: () => void
   /** Shown in the next execute output: recordings that ended without stop() or failed */
@@ -1027,9 +1074,12 @@ export function createRecordingApi(options: {
 }): {
   start: (opts: SandboxStartRecordingOptions) => Promise<RecordingHandle>
   stop: (opts?: CaptureTargetOptions) => Promise<RecordingHandleResult>
+  cancelAll: () => Promise<void>
 } {
-  const { ghostCursorController, logger, cwd, onStart, onFinish, onWarning, getExecutionTimestamps } = options
+  const { ghostCursorController, logger, cwd, validatePath, onStart, onFinish, onWarning, getExecutionTimestamps } = options
   const active = new Set<RecordingHandle>()
+  const starting = new Set<Page>()
+  let generation = 0
 
   return {
     start: async (opts) => {
@@ -1038,43 +1088,64 @@ export function createRecordingApi(options: {
       if (existing) {
         throw new Error(`This page is already recording to ${existing.outputPath}. Call recording.stop({ page }) first.`)
       }
-      if (!opts.outputPath) {
-        throw new Error('recording.start needs an outputPath, e.g. { outputPath: "demo.mp4" }')
+      if (starting.has(page)) {
+        throw new Error('A recording is already starting for this page. Wait for recording.start() to finish or call recording.stop({ page }) first.')
       }
-      const outputPath = path.resolve(cwd || process.cwd(), opts.outputPath)
-      ghostCursorController.attachToPage({ page })
-      const restoreViewport = await fitViewport({ page, aspectRatio: opts.aspectRatio === undefined ? DEFAULT_ASPECT_RATIO : opts.aspectRatio })
-      const recording = await ScreenRecording.start({ ...opts, outputPath, page, logger }).catch(async (error: unknown) => {
-        await restoreViewport()
-        throw error
-      })
-      const realClock = recording.clock === 'real'
-      if (realClock) {
-        onStart()
+      starting.add(page)
+      const startGen = generation
+      try {
+        if (!opts.outputPath) {
+          throw new Error('recording.start needs an outputPath, e.g. { outputPath: "demo.mp4" }')
+        }
+        assertSafeOutputPath(opts.outputPath)
+        const outputPath = path.resolve(cwd || process.cwd(), opts.outputPath)
+        assertSafeOutputPath(outputPath)
+        validatePath?.(outputPath)
+        ghostCursorController.attachToPage({ page })
+        const restoreViewport = await fitViewport({ page, aspectRatio: opts.aspectRatio === undefined ? DEFAULT_ASPECT_RATIO : opts.aspectRatio })
+        if (startGen !== generation) {
+          await restoreViewport()
+          throw new Error('Recording start cancelled')
+        }
+        const recording = await ScreenRecording.start({ ...opts, outputPath, page, logger }).catch(async (error: unknown) => {
+          await restoreViewport()
+          throw error
+        })
+        if (startGen !== generation) {
+          await recording.cancel().catch(() => {})
+          await restoreViewport()
+          throw new Error('Recording start cancelled')
+        }
+        const realClock = recording.clock === 'real'
+        if (realClock) {
+          onStart()
+        }
+        const handle: RecordingHandle = new RecordingHandle({
+          recording,
+          restoreViewport,
+          ghostCursorController,
+          maxDurationMs: opts.maxDurationMs ?? DEFAULT_RECORDING_MAX_DURATION_MS,
+          onFinish: (outcome) => {
+            active.delete(handle)
+            if (realClock) {
+              onFinish()
+            }
+            if (outcome.error && !recording.isCancelled) {
+              const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+              onWarning(`Recording to ${outputPath} failed: ${message}`)
+            }
+            const reason = outcome.result?.endReason
+            if (reason && reason !== 'stopped') {
+              onWarning(`Recording ended without stop() (${reason}). Saved ${outcome.result?.path}`)
+            }
+          },
+          getExecutionTimestamps,
+        })
+        active.add(handle)
+        return handle
+      } finally {
+        starting.delete(page)
       }
-      const handle: RecordingHandle = new RecordingHandle({
-        recording,
-        restoreViewport,
-        ghostCursorController,
-        maxDurationMs: opts.maxDurationMs ?? DEFAULT_RECORDING_MAX_DURATION_MS,
-        onFinish: (outcome) => {
-          active.delete(handle)
-          if (realClock) {
-            onFinish()
-          }
-          if (outcome.error && !recording.isCancelled) {
-            const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
-            onWarning(`Recording to ${outputPath} failed: ${message}`)
-          }
-          const reason = outcome.result?.endReason
-          if (reason && reason !== 'stopped') {
-            onWarning(`Recording ended without stop() (${reason}). Saved ${outcome.result?.path}`)
-          }
-        },
-        getExecutionTimestamps,
-      })
-      active.add(handle)
-      return handle
     },
 
     stop: async (opts) => {
@@ -1087,6 +1158,13 @@ export function createRecordingApi(options: {
         throw new Error('No active recording')
       }
       return handle.stop()
+    },
+
+    cancelAll: async () => {
+      generation += 1
+      const handles = [...active]
+      active.clear()
+      await Promise.allSettled(handles.map((handle) => handle.cancel()))
     },
   }
 }

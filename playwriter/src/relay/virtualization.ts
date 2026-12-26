@@ -221,6 +221,64 @@ export function createRelayVirtualization({
     }
   }
 
+  function releaseClientTargets({
+    clientId,
+    extensionId,
+    sessionIds,
+  }: {
+    clientId: string
+    extensionId: string
+    sessionIds: Iterable<string>
+  }): void {
+    for (const sid of sessionIds) {
+      const key = `${extensionId}\0${sid}`
+
+      const runtime = runtimes.get(key)
+      if (runtime && runtime.holders.delete(clientId) && runtime.holders.size === 0) {
+        runtimes.delete(key)
+        runtime.enabled
+          .then(() => {
+            if (runtimes.has(key)) {
+              return
+            }
+            return sendToExtension({
+              extensionId,
+              method: 'forwardCDPCommand',
+              params: { sessionId: sid, method: 'Runtime.disable', params: {} },
+            })
+          })
+          .catch((error) => {
+            logger?.log(pc.yellow(`[Server] Failed to disable Runtime for ${sid}: ${String(error)}`))
+          })
+      }
+
+      const screencast = screencasts.get(key)
+      if (screencast && screencast.clients.delete(clientId)) {
+        applyScreencast({ extensionId, sessionId: sid }).catch((error) => {
+          logger?.log(pc.yellow(`[Server] Failed to update screencast for ${sid}: ${String(error)}`))
+        })
+      }
+
+      const recording = nativeRecordings.get(key)
+      if (recording && recording.clientId === clientId) {
+        nativeRecordings.delete(key)
+        const send = (method: string, params: object) => {
+          return sendToExtension({ extensionId, method: 'forwardCDPCommand', params: { sessionId: sid, method, params } })
+        }
+        send('Page.stopScreenRecording', {})
+          .then(() => send('IO.close', { handle: recording.stream }))
+          .catch((error) => {
+            logger?.log(pc.yellow(`[Server] Failed to stop native recording for ${sid}: ${String(error)}`))
+          })
+      }
+
+      const focusHolders = persistentFocus.get(key)
+      if (focusHolders && focusHolders.delete(clientId) && focusHolders.size === 0) {
+        persistentFocus.delete(key)
+      }
+    }
+  }
+
   function releaseClientRuntimes(clientId: string): void {
     for (const [key, runtime] of runtimes.entries()) {
       if (!runtime.holders.delete(clientId) || runtime.holders.size > 0) {
@@ -267,13 +325,21 @@ export function createRelayVirtualization({
   }
 
   function forgetExtensionRuntimes(extensionId: string): void {
-    Array.from(runtimes.keys())
-      .filter((key) => {
-        return key.startsWith(`${extensionId}\0`)
-      })
-      .forEach((key) => {
-        runtimes.delete(key)
-      })
+    const prefix = `${extensionId}\0`
+    const maps: Array<Map<string, unknown>> = [
+      runtimes,
+      persistentFocus,
+      focusedTabs,
+      focusUpdates,
+      screenshotQueues,
+    ]
+    for (const map of maps) {
+      for (const key of Array.from(map.keys())) {
+        if (key.startsWith(prefix)) {
+          map.delete(key)
+        }
+      }
+    }
   }
 
   function forgetTargetSessions({
@@ -370,6 +436,7 @@ export function createRelayVirtualization({
     applyScreencast,
     releaseClientRecordings,
     releaseClientScreencasts,
+    releaseClientTargets,
     setFocusEmulation,
     focusTab,
     startSessionExecute,

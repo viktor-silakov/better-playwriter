@@ -1,6 +1,6 @@
 import type { Page } from '@xmorse/playwright-core'
 import { detectEncoder, supportsInputThreadQueue } from './ffmpeg.js'
-import type { CaptureStats, PageCapture } from './rtmp-capture.js'
+import { snapshotRtmpUrls, type CaptureStats, type PageCapture } from './rtmp-capture.js'
 import { requirePage, type CaptureTargetOptions, type Logger } from './screen-recording.js'
 
 export interface StartStreamOptions {
@@ -47,16 +47,29 @@ export class ScreenStream {
   }
 
   static async start(options: StartStreamOptions): Promise<ScreenStream> {
-    if (!options.rtmpUrls || options.rtmpUrls.length === 0) {
-      throw new Error('rtmpUrls is required')
-    }
+    const rawUrls = snapshotRtmpUrls(options.rtmpUrls)
     const resolution = options.resolution || '1920x1080'
-    const resolutionMatch = resolution.match(/^(\d+)x(\d+)$/)
+    const resolutionMatch = typeof resolution === 'string' ? resolution.match(/^(\d+)x(\d+)$/) : null
     if (!resolutionMatch) {
-      throw new Error(`Invalid resolution "${resolution}", expected WxH like 1920x1080`)
+      throw new Error(`Invalid resolution "${String(resolution)}", expected WxH like 1920x1080`)
     }
-    const { PageCapture, buildStreamFfmpegArgs, redactStreamUrl } = await import('./rtmp-capture.js')
-    const rawUrls = options.rtmpUrls
+    const width = Number(resolutionMatch[1])
+    const height = Number(resolutionMatch[2])
+    const fps = options.fps ?? 30
+    const videoBitrateKbps = options.videoBitrateKbps ?? 9000
+    const audioBitrateKbps = options.audioBitrateKbps ?? 128
+    const keyframeSeconds = options.keyframeSeconds ?? 3
+    const {
+      PageCapture,
+      assertSafeStreamDestination,
+      buildStreamFfmpegArgs,
+      redactStreamUrl,
+      validateStreamNumericOptions,
+    } = await import('./rtmp-capture.js')
+    validateStreamNumericOptions({ width, height, fps, videoBitrateKbps, audioBitrateKbps, keyframeSeconds })
+    for (const url of rawUrls) {
+      assertSafeStreamDestination(url)
+    }
     const redact = (line: string) => {
       return rawUrls.reduce((acc, url) => {
         return acc.replaceAll(url, redactStreamUrl(url))
@@ -66,9 +79,9 @@ export class ScreenStream {
     const inputThreadQueue = await supportsInputThreadQueue()
     const capture = await PageCapture.start({
       page: options.page,
-      fps: options.fps || 30,
+      fps,
       audio: options.audio !== false,
-      size: { width: Number(resolutionMatch[1]), height: Number(resolutionMatch[2]) },
+      size: { width, height },
       redact,
       logger: options.logger,
       buildArgs: (input) => {
@@ -78,11 +91,11 @@ export class ScreenStream {
           height: input.height,
           fps: input.fps,
           audio: input.audio,
-          videoBitrateKbps: options.videoBitrateKbps || 9000,
-          audioBitrateKbps: options.audioBitrateKbps || 128,
+          videoBitrateKbps,
+          audioBitrateKbps,
           preset: options.preset || 'veryfast',
           codec,
-          keyframeSeconds: options.keyframeSeconds || 3,
+          keyframeSeconds,
           inputThreadQueue,
         })
       },
@@ -116,13 +129,19 @@ export class ScreenStream {
  * `stream.*` in the executor sandbox. Streams run until stopped or until the page
  * closes. stop/status work without a target when exactly one stream is active.
  */
-export function createStreamApi(options: { logger: Logger }): {
+export function createStreamApi(options: {
+  logger: Logger
+  validateDestination?: (dest: string) => void
+}): {
   start: (opts: Omit<StartStreamOptions, 'logger'>) => Promise<{ startedAt: number; destinations: string[] }>
   stop: (opts?: CaptureTargetOptions) => Promise<{ duration: number; frames: number }>
   status: (opts?: CaptureTargetOptions) => Promise<StreamStatus>
+  stopAll: () => Promise<void>
 } {
-  const { logger } = options
+  const { logger, validateDestination } = options
   const active = new Map<Page, ScreenStream>()
+  const starting = new Set<Page>()
+  let generation = 0
   let lastError: string | undefined
 
   const find = (helper: string, target?: CaptureTargetOptions): ScreenStream | undefined => {
@@ -139,21 +158,37 @@ export function createStreamApi(options: { logger: Logger }): {
   return {
     start: async (opts) => {
       const page = requirePage('stream.start', opts)
-      if (active.has(page)) {
+      if (active.has(page) || starting.has(page)) {
         throw new Error('A stream is already running for this page. Call stream.stop({ page }) first.')
       }
-      const stream = await ScreenStream.start({ ...opts, page, logger })
-      active.set(page, stream)
-      lastError = undefined
-      void stream.capture.done.then((result) => {
-        if (active.get(page) === stream) {
-          active.delete(page)
+      starting.add(page)
+      const startGen = generation
+      try {
+        const rtmpUrls = snapshotRtmpUrls(opts.rtmpUrls)
+        if (validateDestination) {
+          for (const dest of rtmpUrls) {
+            validateDestination(dest)
+          }
         }
-        if (result.error) {
-          lastError = result.error.message
+        const stream = await ScreenStream.start({ ...opts, rtmpUrls, page, logger })
+        if (startGen !== generation) {
+          await stream.stop().catch(() => {})
+          throw new Error('Stream start cancelled')
         }
-      })
-      return { startedAt: stream.capture.startedAt, destinations: stream.destinations }
+        active.set(page, stream)
+        lastError = undefined
+        void stream.capture.done.then((result) => {
+          if (active.get(page) === stream) {
+            active.delete(page)
+          }
+          if (result.error) {
+            lastError = result.error.message
+          }
+        })
+        return { startedAt: stream.capture.startedAt, destinations: stream.destinations }
+      } finally {
+        starting.delete(page)
+      }
     },
 
     stop: async (opts) => {
@@ -170,6 +205,13 @@ export function createStreamApi(options: { logger: Logger }): {
         return { streaming: false, error: lastError }
       }
       return stream.status()
+    },
+
+    stopAll: async () => {
+      generation += 1
+      const streams = [...active.values()]
+      active.clear()
+      await Promise.allSettled(streams.map((stream) => stream.stop()))
     },
   }
 }

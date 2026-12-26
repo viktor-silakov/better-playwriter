@@ -108,23 +108,39 @@ async function getPidsForPortWindows(port: number): Promise<number[]> {
   }
 }
 
+function isLsofEmptyExit(error: unknown): boolean {
+  const err = error as { code?: unknown; stderr?: unknown }
+  const stderr =
+    typeof err.stderr === 'string'
+      ? err.stderr.trim()
+      : Buffer.isBuffer(err.stderr)
+        ? err.stderr.toString('utf8').trim()
+        : ''
+  return err.code === 1 && stderr === ''
+}
+
 async function getPidsForPortUnix(port: number): Promise<number[]> {
   try {
     // Prefer lsof's built-in filtering and pid-only output.
     const { stdout } = await execFileAsync('lsof', ['-n', '-P', '-i', `TCP:${port}`, '-sTCP:LISTEN', '-t'])
-    const pids = parsePids(stdout)
-    return pids
-  } catch {}
+    return parsePids(stdout)
+  } catch (error) {
+    if (isLsofEmptyExit(error)) {
+      // lsof succeeded and found no listening process on this port.
+      return []
+    }
+  }
 
   try {
     // Compatibility fallback: some environments may have lsof but not support
     // the exact flags above. Parse the tabular output.
-    const { stdout } = await execFileAsync('lsof', ['-i', `tcp:${port}`])
-    const pids = parseUnixLsofPids(stdout)
-    if (pids.length > 0) {
-      return pids
+    const { stdout } = await execFileAsync('lsof', ['-n', '-P', '-i', `tcp:${port}`])
+    return parseUnixLsofPids(stdout)
+  } catch (error) {
+    if (isLsofEmptyExit(error)) {
+      return []
     }
-  } catch {}
+  }
 
   // Fallback for Linux environments that may not have `lsof`.
   try {
@@ -153,6 +169,9 @@ export async function getListeningPidsForPort({ port }: { port: number }): Promi
 
 /** Kill one pid. A process that already exited is ignored. */
 export async function killPid({ pid, signal = 'SIGKILL' }: { pid: number; signal?: KillPortSignal }): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error(`Invalid pid: ${pid}`)
+  }
   if (os.platform() === 'win32') {
     await terminatePidWindows(pid)
     return

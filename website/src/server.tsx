@@ -5,7 +5,7 @@
 import './globals.css'
 
 import { Spiceflow, redirect, json } from 'spiceflow'
-import { Head, Link, router } from 'spiceflow/react'
+import { Head, router } from 'spiceflow/react'
 import { z } from 'zod'
 import { app as holocronApp } from '@holocron.so/vite/app'
 import { getAuth, getSession, ensureOrg, getOrgSubscription, getOrgWithSubscription, listUserApiKeys } from './db.ts'
@@ -199,9 +199,9 @@ export const app = new Spiceflow()
             <a href="/changelog/intro" className="hover:text-foreground transition-colors">
               Changelog
             </a>
-            <Link href="/privacy" className="hover:text-foreground transition-colors">
+            <a href="/privacy" className="hover:text-foreground transition-colors">
               Privacy
-            </Link>
+            </a>
           </div>
         </footer>
       </div>

@@ -61,17 +61,33 @@ export async function getOrCreateStripeCustomer({
     return new Error('Failed to create Stripe customer', { cause })
   }
 
+  let updated: Array<{ stripeCustomerId: string | null }>
   try {
-    await db
+    updated = await db
       .update(schema.org)
       .set({ stripeCustomerId: customer.id, updatedAt: Date.now() })
-      .where(orm.eq(schema.org.id, orgId))
-      .limit(1)
+      .where(orm.and(orm.eq(schema.org.id, orgId), orm.isNull(schema.org.stripeCustomerId)))
+      .returning({ stripeCustomerId: schema.org.stripeCustomerId })
   } catch (cause) {
+    await stripe.customers.del(customer.id).catch(() => {})
     return new Error('Failed to save Stripe customer ID', { cause })
   }
 
-  return customer.id
+  if (updated.length > 0 && updated[0]?.stripeCustomerId) {
+    return updated[0].stripeCustomerId
+  }
+
+  // Another concurrent request won the race and persisted its customer ID first.
+  // Delete our orphan customer and return the winning Stripe customer ID.
+  await stripe.customers.del(customer.id).catch(() => {})
+  const winner = await db.query.org.findFirst({
+    where: { id: orgId },
+    columns: { stripeCustomerId: true },
+  })
+  if (winner?.stripeCustomerId) {
+    return winner.stripeCustomerId
+  }
+  return new Error(`Org ${orgId} not found`)
 }
 
 // ── Price lookup ────────────────────────────────────────────────────
@@ -157,6 +173,10 @@ export async function hasExistingStripeSubscription(customerId: string): Promise
   })
 }
 
+function toEpochMs(seconds: number | null | undefined): number | null {
+  return typeof seconds === 'number' && Number.isFinite(seconds) ? seconds * 1000 : null
+}
+
 // ── Webhook handler: mirror subscription state into D1 ──────────────
 
 /** Re-fetch the latest subscription from Stripe, resolve its orgId, and upsert
@@ -200,8 +220,8 @@ export async function handleSubscriptionChange(
     status: latest.status,
     quantity: firstItem.quantity ?? 1,
     planName: firstItem.price.nickname ?? null,
-    currentPeriodStart: latest.current_period_start * 1000,
-    currentPeriodEnd: latest.current_period_end * 1000,
+    currentPeriodStart: toEpochMs(firstItem.current_period_start),
+    currentPeriodEnd: toEpochMs(firstItem.current_period_end),
     cancelAtPeriodEnd: latest.cancel_at_period_end,
     updatedAt: Date.now(),
   }
@@ -222,8 +242,8 @@ export async function handleSubscriptionChange(
 }
 
 /** Resolve orgId from subscription metadata or Stripe customer metadata.
- *  When both metadataOrgId and customerId are available, batches the two
- *  D1 lookups into one round-trip. */
+ *  When both metadataOrgId and customerId are available, checks both in a
+ *  single D1 round-trip. */
 async function resolveOrgId({
   metadataOrgId,
   customerId,
@@ -233,14 +253,16 @@ async function resolveOrgId({
 }): Promise<string | null> {
   const db = getDb()
 
-  // Batch both lookups when we have both identifiers (common case).
+  // Single-query lookup when we have both identifiers (common case).
   if (metadataOrgId && customerId) {
-    const [byId, byCustomer] = await db.batch([
-      db.query.org.findFirst({ where: { id: metadataOrgId } }),
-      db.query.org.findFirst({ where: { stripeCustomerId: customerId } }),
-    ] as const)
+    const matches = await db
+      .select({ id: schema.org.id })
+      .from(schema.org)
+      .where(orm.or(orm.eq(schema.org.id, metadataOrgId), orm.eq(schema.org.stripeCustomerId, customerId)))
+      .limit(2)
+    const byId = matches.find((o) => o.id === metadataOrgId)
     if (byId) return byId.id
-    if (byCustomer) return byCustomer.id
+    if (matches[0]) return matches[0].id
   } else if (metadataOrgId) {
     const org = await db.query.org.findFirst({ where: { id: metadataOrgId } })
     if (org) return org.id

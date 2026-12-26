@@ -73,6 +73,10 @@ export function parseHostname(hostHeader: string | undefined): string | null {
   return host || null
 }
 
+export function isLoopbackRemoteAddress(address: string | undefined): boolean {
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+}
+
 export function isOurExtensionOrigin(origin: string | undefined): boolean {
   if (!origin?.startsWith('chrome-extension://')) {
     return false
@@ -205,7 +209,7 @@ export function createAuthMiddleware({
         } catch {
           remoteAddress = undefined
         }
-        const isLoopback = remoteAddress === '127.0.0.1' || remoteAddress === '::1'
+        const isLoopback = isLoopbackRemoteAddress(remoteAddress)
         const hasForwardingHeaders = Boolean(
           c.req.header('x-forwarded-for') ||
             c.req.header('x-forwarded-host') ||

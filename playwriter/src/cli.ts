@@ -17,7 +17,7 @@ import pc from 'picocolors'
 Buffer.prototype[util.inspect.custom] = function () {
   return `<Buffer ${this.length} bytes>`
 }
-import { killPortProcess } from './kill-port.js'
+import { getListeningPidsForPort } from './kill-port.js'
 import { canEmitKittyGraphics, emitKittyImage } from './kitty-graphics.js'
 import { VERSION, LOG_FILE_PATH, LOG_CDP_FILE_PATH, parseRelayHost } from './utils.js'
 import { TAB_GROUP_ALL_COLORS, normalizeTabGroupColor } from './protocol.js'
@@ -185,28 +185,38 @@ cli
   .option('--execution-id <id>', 'Use an ID from execute id so you can check execution status later')
   .option('--timeout [ms]', z.number().default(DEFAULT_EXEC_TIMEOUT).describe('Execution timeout in milliseconds'))
   .action(async (options) => {
-    if (options.eval && options.file) {
+    if (options.eval !== undefined && options.file !== undefined) {
       console.error('Error: -e and -f cannot be used together.')
       process.exit(1)
     }
 
-    // If -e or -f flag is provided, execute code via relay server
-    const code = (() => {
-      if (options.eval) {
-        return options.eval
-      }
-      if (options.file) {
-        const filePath = path.resolve(options.file)
+    // If -e or -f flag is provided, execute code via relay server (never fall through to startMcp)
+    if (options.eval !== undefined || options.file !== undefined) {
+      let code: string
+      if (options.eval !== undefined) {
+        code = String(options.eval)
+        if (!code.trim()) {
+          console.error('Error: -e/--eval requires non-empty code.')
+          process.exit(1)
+        }
+      } else {
+        const rawFile = String(options.file)
+        if (!rawFile.trim()) {
+          console.error('Error: -f/--file requires a file path.')
+          process.exit(1)
+        }
+        const filePath = path.resolve(rawFile)
         if (!fs.existsSync(filePath)) {
           console.error(`Error: File not found: ${filePath}`)
           process.exit(1)
         }
-        return fs.readFileSync(filePath, 'utf-8')
+        code = fs.readFileSync(filePath, 'utf-8')
+        if (!code.trim()) {
+          console.error(`Error: File is empty: ${filePath}`)
+          process.exit(1)
+        }
       }
-      return null
-    })()
 
-    if (code) {
       await executeCode({
         code,
         timeout: options.timeout || DEFAULT_EXEC_TIMEOUT,
@@ -1131,35 +1141,19 @@ cli
       process.env.BETTER_PLAYWRITER_TOKEN = token
     }
 
-    // Check if server is already running on the port
-    const net = await import('node:net')
-    const isPortInUse = await new Promise<boolean>((resolve) => {
-      const socket = new net.Socket()
-      socket.setTimeout(500)
-      socket.on('connect', () => {
-        socket.destroy()
-        resolve(true)
-      })
-      socket.on('timeout', () => {
-        socket.destroy()
-        resolve(false)
-      })
-      socket.on('error', () => {
-        resolve(false)
-      })
-      socket.connect(RELAY_PORT, '127.0.0.1')
-    })
+    // Check if a server is already running on the port (covers IPv4, IPv6 ::1, and non-relay holders)
+    const listeningPids = await getListeningPidsForPort({ port: RELAY_PORT }).catch(() => [] as number[])
+    const isPortInUse = listeningPids.length > 0 || (await getRelayInfo(RELAY_PORT)) !== null
 
     if (isPortInUse) {
       if (!options.replace) {
         console.log(`Better Playwriter server is already running on port ${RELAY_PORT}`)
-        console.log('Tip: Use --replace to kill the existing server and start a new one.')
+        console.log('Tip: Use --replace to replace the existing server and start a new one.')
         process.exit(0)
       }
 
-      // Kill existing process on the port
-      console.log(`Killing existing server on port ${RELAY_PORT}...`)
-      await killPortProcess({ port: RELAY_PORT })
+      console.log(`Stopping existing server on port ${RELAY_PORT}...`)
+      await stopRelayServer({ port: RELAY_PORT, logger: console })
     }
 
     // Lazy-load heavy dependencies only when serve command is used
@@ -1175,19 +1169,41 @@ cli
     const diagnostics = daemonDiagnostics(RELAY_PORT)
     installProcessGuard({ logger, onFault: () => diagnostics?.record('relay.fault', 'failed') })
 
-    const server = await startPlayWriterCDPRelayServer({
+    const SHUTDOWN_TIMEOUT_MS = 5000
+    let shuttingDown = false
+    let server: Awaited<ReturnType<typeof startPlayWriterCDPRelayServer>> | undefined
+
+    const shutdown = async (message: string) => {
+      if (shuttingDown) {
+        return
+      }
+      shuttingDown = true
+      console.log(message)
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled([server?.close(), diagnostics?.flush(), logger.flush()]),
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS)
+            timeout.unref()
+          }),
+        ])
+      } finally {
+        if (timeout) {
+          clearTimeout(timeout)
+        }
+      }
+      process.exit(0)
+    }
+
+    server = await startPlayWriterCDPRelayServer({
       port: RELAY_PORT,
       host: options.host,
       token,
       logger,
       diagnostics: diagnostics?.record,
       sessionCounterFile: defaultSessionCounterPath(RELAY_PORT),
-      onDrained: async () => {
-        console.log('\nA newer Better Playwriter CLI replaced this relay. Shutting down...')
-        server.close()
-        await diagnostics?.flush()
-        process.exit(0)
-      },
+      onDrained: () => shutdown('\nA newer Better Playwriter CLI replaced this relay. Shutting down...'),
     })
 
     console.log('Better Playwriter CDP relay server started')
@@ -1201,18 +1217,12 @@ cli
     console.log('')
     console.log('Press Ctrl+C to stop.')
 
-    process.on('SIGINT', async () => {
-      console.log('\nShutting down...')
-      server.close()
-      await diagnostics?.flush()
-      process.exit(0)
+    process.on('SIGINT', () => {
+      void shutdown('\nShutting down...')
     })
 
-    process.on('SIGTERM', async () => {
-      console.log('\nShutting down...')
-      server.close()
-      await diagnostics?.flush()
-      process.exit(0)
+    process.on('SIGTERM', () => {
+      void shutdown('\nShutting down...')
     })
   })
 

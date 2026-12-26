@@ -613,7 +613,8 @@ export function initPlaywriterToolbar(remoteServiceUrl: string | null = null): v
         action: 'pinToolbarElement',
         marker,
       })
-      return result?.pinNumber || null
+      const pin = result?.pinNumber
+      return typeof pin === 'number' && Number.isSafeInteger(pin) && pin > 0 ? pin : null
     } catch {
       return null
     } finally {
@@ -649,6 +650,9 @@ export function initPlaywriterToolbar(remoteServiceUrl: string | null = null): v
   // JS engine — so the whole code is single-quote-free and slots safely
   // into the bash 'better-playwriter -e …' wrapper regardless of element text.
   function buildInspectionCode(n: number, url: string): string {
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new Error(`Invalid pin number: ${String(n)}`)
+    }
     const URL_LIT = JSON.stringify(url).replace(/'/g, '\\u0027')
     return `inspectPinnedElement(${URL_LIT},"globalThis.playwriterPinnedElem${n}")`
   }

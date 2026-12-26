@@ -144,17 +144,21 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
     }
     const targetParams = params as { targetId?: string; sessionId?: string } | undefined
     const commandTargetId = targetParams?.targetId
-    const commandSessionId = targetParams?.sessionId ?? sessionId
-    const commandTarget = commandSessionId
-      ? connectedTargets.get(commandSessionId)
-      : typeof commandTargetId === 'string'
+    const outerSessionTarget = sessionId ? connectedTargets.get(sessionId) : undefined
+    const paramSessionTarget =
+      typeof targetParams?.sessionId === 'string' ? connectedTargets.get(targetParams.sessionId) : undefined
+    const paramTarget =
+      typeof commandTargetId === 'string'
         ? Array.from(connectedTargets.values()).find((target) => {
             return target.targetId === commandTargetId
           })
         : undefined
-    if (commandTarget && !canSee(commandTarget)) {
-      throw new Error(`Tab ${commandTarget.targetId} belongs to another Better Playwriter session`)
+    for (const candidate of [outerSessionTarget, paramSessionTarget, paramTarget]) {
+      if (candidate && !canSee(candidate)) {
+        throw new Error(`Tab ${candidate.targetId} belongs to another Better Playwriter session`)
+      }
     }
+    const commandTarget = paramSessionTarget ?? outerSessionTarget ?? paramTarget
     const run = client?.sessionId ? executionRuns.current(client.sessionId) : undefined
     if (
       run &&
@@ -648,6 +652,9 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
           return client?.extensionId || null
         }
 
+        let registered = false
+        let registeredWs: WSContext | null = null
+
         return {
           async onOpen(_event: unknown, ws: WSContext) {
             if (store.getState().playwrightClients.has(clientId)) {
@@ -677,6 +684,8 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
                 patchright: clientPatchright,
               })
             })
+            registered = true
+            registeredWs = ws
             const extensionConnection = getExtensionConnection(clientExtensionId)
             const targetCount = extensionConnection?.connectedTargets.size || 0
             logger?.log(
@@ -690,6 +699,9 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
           },
 
           async onMessage(event: { data: { toString(): string } }) {
+            if (!registered || store.getState().playwrightClients.get(clientId)?.ws !== registeredWs) {
+              return
+            }
             let message: CDPCommand
 
             try {
@@ -904,6 +916,11 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
           },
 
           onClose() {
+            const currentClient = store.getState().playwrightClients.get(clientId)
+            if (!registered || (currentClient && currentClient.ws !== registeredWs)) {
+              return
+            }
+            registered = false
             scopedRecorderClients.delete(clientId)
             releaseClientScreencasts(clientId)
             releaseClientRecordings(clientId)
@@ -912,7 +929,9 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
               holders.delete(clientId)
               if (holders.size === 0) persistentFocus.delete(key)
             }
-            store.setState((s) => relayState.removePlaywrightClient(s, { clientId }))
+            if (currentClient?.ws === registeredWs) {
+              store.setState((s) => relayState.removePlaywrightClient(s, { clientId }))
+            }
             logger?.log(pc.yellow(`Playwright client disconnected: ${clientId} (${store.getState().playwrightClients.size} remaining)`))
           },
 

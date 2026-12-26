@@ -187,87 +187,77 @@ export async function formatHtmlForPrompt({
   // - No text content (leaf text nodes)
   // - No actionable elements with meaningful attributes
   const removeDecorativeSubtreesPlugin = () => {
-    const actionableTags = ['button', 'a', 'input', 'select', 'textarea']
+    const actionableTags = new Set(['button', 'a', 'input', 'select', 'textarea'])
     const meaningfulAttrs = ['aria-label', 'title', 'alt', 'value', 'placeholder', 'href', 'name']
+    const formTags = new Set(['input', 'select', 'textarea'])
+    const semanticTags = new Set(['html', 'body', 'main', 'header', 'footer', 'nav', 'section', 'article', 'aside'])
 
-    // Form elements are always actionable, keep unconditionally
-    const formTags = ['input', 'select', 'textarea']
-
-    // Check if a subtree has any useful content
-    const hasUsefulContent = (node): boolean => {
-      if (typeof node === 'string') {
-        return node.trim().length > 0
-      }
-      if (!node.tag) return false
-
-      // Form elements are always useful for agents to interact with
-      if (formTags.includes(node.tag.toLowerCase())) {
-        return true
-      }
-
-      // Images with non-empty alt text are useful (descriptive content)
-      if (node.tag.toLowerCase() === 'img') {
-        const alt = node.attrs?.alt
-        if (typeof alt === 'string' && alt.trim().length > 0) {
-          return true
+    return (tree) => {
+      const processNode = (node): { node: any; useful: boolean } => {
+        if (typeof node === 'string') {
+          return { node, useful: node.trim().length > 0 }
         }
-      }
+        if (!node.tag) {
+          return { node, useful: false }
+        }
 
-      // Check if this is an actionable element with meaningful attributes
-      if (actionableTags.includes(node.tag.toLowerCase())) {
-        if (node.attrs) {
+        let hasUsefulChild = false
+        if (node.content && Array.isArray(node.content)) {
+          const nextContent: any[] = []
+          for (const child of node.content) {
+            const res = processNode(child)
+            if (res.node !== null) {
+              nextContent.push(res.node)
+              if (res.useful) {
+                hasUsefulChild = true
+              }
+            }
+          }
+          node.content = nextContent
+        }
+
+        const tag = node.tag.toLowerCase()
+        let ownUseful = false
+        if (formTags.has(tag)) {
+          ownUseful = true
+        } else if (tag === 'img') {
+          const alt = node.attrs?.alt
+          if (typeof alt === 'string' && alt.trim().length > 0) {
+            ownUseful = true
+          }
+        } else if (actionableTags.has(tag) && node.attrs) {
           for (const attr of meaningfulAttrs) {
             const value = node.attrs[attr]
             if (typeof value === 'string' && value.trim().length > 0) {
-              return true
+              ownUseful = true
+              break
             }
           }
         }
+
+        const useful = ownUseful || hasUsefulChild
+        if (semanticTags.has(tag)) {
+          return { node, useful }
+        }
+        if (!useful) {
+          return { node: null, useful: false }
+        }
+        return { node, useful: true }
       }
 
-      // Check children recursively
-      if (node.content && Array.isArray(node.content)) {
-        for (const child of node.content) {
-          if (hasUsefulContent(child)) {
-            return true
-          }
+      const nextTree: any[] = []
+      for (const item of tree) {
+        const res = processNode(item)
+        if (res.node !== null) {
+          nextTree.push(res.node)
         }
       }
-
-      return false
-    }
-
-    return (tree) => {
-      const processNode = (node) => {
-        if (typeof node === 'string') return node
-        if (!node.tag) return node
-
-        // First process children
-        if (node.content && Array.isArray(node.content)) {
-          node.content = node.content.map(processNode).filter((item) => item !== null)
-        }
-
-        // After processing children, check if this subtree is now decorative
-        // Skip root-level semantic elements (body, main, etc.)
-        const semanticTags = ['html', 'body', 'main', 'header', 'footer', 'nav', 'section', 'article', 'aside']
-        if (semanticTags.includes(node.tag.toLowerCase())) {
-          return node
-        }
-
-        // If no useful content in this subtree, remove it
-        if (!hasUsefulContent(node)) {
-          return null
-        }
-
-        return node
-      }
-
-      return tree.map(processNode).filter((item) => item !== null)
+      return nextTree
     }
   }
 
-  // Plugin to unwrap unnecessary nested wrapper elements
-  // e.g., <div><div><div><p>text</p></div></div></div> -> <div><p>text</p></div>
+  // Plugin to unwrap unnecessary nested wrapper elements in a single bottom-up pass
+  // e.g., <div><div><div><p>text</p></div></div></div> -> <p>text</p>
   const unwrapNestedWrappersPlugin = () => {
     return (tree) => {
       const isWhitespaceOnly = (node) => {
@@ -282,7 +272,7 @@ export async function formatHtmlForPrompt({
         if (typeof node === 'string') return node
         if (!node.tag) return node
 
-        // First, recursively process children
+        // First, recursively process children so any nested wrappers inside are already unwrapped
         if (node.content && Array.isArray(node.content)) {
           node.content = node.content.map(unwrapNode)
         }
@@ -291,37 +281,29 @@ export async function formatHtmlForPrompt({
         // - has no attributes
         // - has exactly one non-whitespace child that is an element
         if (hasNoAttrs(node) && node.content && Array.isArray(node.content)) {
-          const nonWhitespaceChildren = node.content.filter((c) => !isWhitespaceOnly(c))
-
-          if (nonWhitespaceChildren.length === 1) {
-            const onlyChild = nonWhitespaceChildren[0]
-            // If the only child is also an element (not text), unwrap
-            if (typeof onlyChild !== 'string' && onlyChild.tag) {
-              // Replace this node with its child
-              return onlyChild
+          let onlyChild: any = null
+          let nonWhitespaceCount = 0
+          for (const c of node.content) {
+            if (!isWhitespaceOnly(c)) {
+              nonWhitespaceCount += 1
+              onlyChild = c
+              if (nonWhitespaceCount > 1) break
             }
+          }
+
+          if (nonWhitespaceCount === 1 && typeof onlyChild !== 'string' && onlyChild.tag) {
+            return onlyChild
           }
         }
 
         return node
       }
 
-      // Apply multiple passes until stable (handles deeply nested wrappers)
-      let result = tree.map(unwrapNode)
-      let prevJson = ''
-      let currJson = JSON.stringify(result)
-      while (prevJson !== currJson) {
-        prevJson = currJson
-        result = result.map(unwrapNode)
-        currJson = JSON.stringify(result)
-      }
-
-      return result
+      return tree.map(unwrapNode)
     }
   }
 
-  // Plugin to remove empty elements (no attrs, no content)
-  // Runs repeatedly until no more empty elements exist
+  // Plugin to remove empty elements (no attrs, no content) in a single bottom-up pass
   const removeEmptyElementsPlugin = () => {
     return (tree) => {
       const isEmptyElement = (node) => {
@@ -336,28 +318,23 @@ export async function formatHtmlForPrompt({
       const removeEmpty = (content) => {
         if (!content || !Array.isArray(content)) return content
 
-        return content
-          .map((node) => {
-            if (typeof node === 'string') return node
-            if (node.content) {
-              node.content = removeEmpty(node.content)
-            }
-            return node
-          })
-          .filter((node) => !isEmptyElement(node))
+        const next: any[] = []
+        for (const node of content) {
+          if (typeof node === 'string') {
+            next.push(node)
+            continue
+          }
+          if (node.content) {
+            node.content = removeEmpty(node.content)
+          }
+          if (!isEmptyElement(node)) {
+            next.push(node)
+          }
+        }
+        return next
       }
 
-      // Apply multiple passes until stable
-      let result = removeEmpty(tree)
-      let prevJson = ''
-      let currJson = JSON.stringify(result)
-      while (prevJson !== currJson) {
-        prevJson = currJson
-        result = removeEmpty(result)
-        currJson = JSON.stringify(result)
-      }
-
-      return result
+      return removeEmpty(tree)
     }
   }
 

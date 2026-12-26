@@ -245,8 +245,13 @@ export async function startPlayWriterCDPRelayServer({
       if (extension?.stableKey !== recorder.extensionKey) {
         return false
       }
+      const visited = new Set<string>()
       let ancestor: relayState.ConnectedTarget | undefined = target
       while (ancestor) {
+        if (visited.has(ancestor.sessionId)) {
+          return false
+        }
+        visited.add(ancestor.sessionId)
         if (ancestor.targetId === recorder.targetId) {
           return true
         }
@@ -329,6 +334,15 @@ export async function startPlayWriterCDPRelayServer({
         const parentId = (message as { sessionId?: string }).sessionId
         if (eventMethod === 'Target.detachedFromTarget') {
           announced.delete(announcedId)
+          const targetExtId = extensionId ?? client.extensionId
+          if (targetExtId) {
+            for (const childSid of relayState.findDetachedTargetSessionIds(store.getState(), {
+              extensionId: targetExtId,
+              sessionId: announcedId,
+            })) {
+              announced.delete(childSid)
+            }
+          }
         } else if (parentId && !announced.has(parentId)) {
           // Under a parent this client has not been told about: Playwright drops it, and the replay that
           // follows the parent is the one it takes. Send it as before, but do not count it.
@@ -420,6 +434,7 @@ export async function startPlayWriterCDPRelayServer({
     getExtensionConnection,
     scopedRecorderClients,
     sendToPlaywright,
+    releaseClientTargets: virtualization.releaseClientTargets,
     logger,
   })
 
@@ -662,6 +677,9 @@ export async function startPlayWriterCDPRelayServer({
       for (const ext of extensions.values()) {
         if (ext.pingInterval) {
           clearInterval(ext.pingInterval)
+        }
+        for (const pending of ext.pendingRequests.values()) {
+          pending.reject(new Error('Server stopped'), 'disconnected')
         }
         ext.ws?.close(1000, 'Server stopped')
       }

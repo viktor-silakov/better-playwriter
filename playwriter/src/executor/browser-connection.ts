@@ -29,6 +29,8 @@ export interface ConnectToBrowserDeps {
 
 let sharedHeadlessBrowser: Browser | null = null
 let sharedHeadlessBrowserPromise: Promise<Browser> | null = null
+let headlessLaunchGeneration = 0
+let headlessPendingConnects = 0
 const headlessOwners = new Set<object>()
 
 async function setDeviceScaleFactorForMacOS(context: BrowserContext): Promise<void> {
@@ -167,7 +169,9 @@ async function getOrLaunchHeadlessBrowser({
     return browser
   }
 
-  const launchPromise = (async () => {
+  const generation = headlessLaunchGeneration
+  let launchPromise!: Promise<Browser>
+  launchPromise = (async () => {
     const chromium = await getChromium()
     const { resolveBrowserExecutablePath } = await import('../browser-config.js')
     const executablePath = resolveBrowserExecutablePath()
@@ -182,17 +186,26 @@ async function getOrLaunchHeadlessBrowser({
       ...(timeout !== undefined ? { timeout } : {}),
     })
 
+    if (generation !== headlessLaunchGeneration) {
+      await browser.close().catch(() => {})
+      throw new Error('Shared headless browser was closed during launch')
+    }
+
     browser.on('disconnected', () => {
       if (sharedHeadlessBrowser !== browser) {
         return
       }
       sharedHeadlessBrowser = null
-      sharedHeadlessBrowserPromise = null
+      if (sharedHeadlessBrowserPromise === launchPromise) {
+        sharedHeadlessBrowserPromise = null
+      }
       headlessOwners.clear()
     })
 
     sharedHeadlessBrowser = browser
-    sharedHeadlessBrowserPromise = null
+    if (sharedHeadlessBrowserPromise === launchPromise) {
+      sharedHeadlessBrowserPromise = null
+    }
     return browser
   })()
 
@@ -202,17 +215,32 @@ async function getOrLaunchHeadlessBrowser({
     signal?.throwIfAborted()
     return browser
   } catch (error) {
-    sharedHeadlessBrowserPromise = null
+    if (sharedHeadlessBrowserPromise === launchPromise) {
+      sharedHeadlessBrowserPromise = null
+    }
     throw error
   }
 }
 
 export async function closeSharedHeadlessBrowser(): Promise<void> {
+  headlessLaunchGeneration += 1
+  const pendingLaunch = sharedHeadlessBrowserPromise
+  sharedHeadlessBrowserPromise = null
+
   const browser = sharedHeadlessBrowser
+  sharedHeadlessBrowser = null
   if (browser) {
-    sharedHeadlessBrowser = null
-    sharedHeadlessBrowserPromise = null
     await browser.close().catch(() => {})
+  }
+
+  if (pendingLaunch) {
+    const launchedBrowser = await pendingLaunch.catch(() => null)
+    if (launchedBrowser && launchedBrowser !== browser) {
+      await launchedBrowser.close().catch(() => {})
+    }
+    if (sharedHeadlessBrowser === launchedBrowser) {
+      sharedHeadlessBrowser = null
+    }
   }
 }
 
@@ -234,11 +262,13 @@ export async function connectHeadlessBrowser({
   signal?: AbortSignal
 }): Promise<{ browser: Browser; context: BrowserContext }> {
   signal?.throwIfAborted()
-  const browser = await getOrLaunchHeadlessBrowser({ timeout, signal })
-  signal?.throwIfAborted()
-
-  const context = await browser.newContext()
+  headlessPendingConnects += 1
+  let context: BrowserContext | null = null
   try {
+    const browser = await getOrLaunchHeadlessBrowser({ timeout, signal })
+    signal?.throwIfAborted()
+
+    context = await browser.newContext()
     signal?.throwIfAborted()
     context.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS)
     context.setDefaultNavigationTimeout(10000)
@@ -251,9 +281,16 @@ export async function connectHeadlessBrowser({
     signal?.throwIfAborted()
 
     headlessOwners.add(owner)
+    headlessPendingConnects -= 1
     return { browser, context }
   } catch (e) {
-    await context.close().catch(() => {})
+    headlessPendingConnects -= 1
+    if (context) {
+      await context.close().catch(() => {})
+    }
+    if (headlessOwners.size === 0 && headlessPendingConnects === 0) {
+      await closeSharedHeadlessBrowser()
+    }
     throw e
   }
 }
@@ -274,7 +311,7 @@ export async function releaseHeadlessContext({
   }
 
   const wasTracked = headlessOwners.delete(owner)
-  if (wasTracked && headlessOwners.size === 0) {
+  if (wasTracked && headlessOwners.size === 0 && headlessPendingConnects === 0) {
     await closeSharedHeadlessBrowser()
   }
 }

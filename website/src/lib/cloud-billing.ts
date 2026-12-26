@@ -31,6 +31,20 @@ export async function runBatchIfNotEmpty(db: WebsiteDb, statements: BatchStateme
   await db.batch(statements as [BatchStatement, ...BatchStatement[]])
 }
 
+/** Deduplicate IDs and split into chunks of at most `chunkSize` (default 90)
+ *  so Drizzle `inArray(...)` statements stay under Cloudflare D1's 100 bound
+ *  parameter limit per SQL statement. Returns `[]` for empty input. */
+export function chunkIds(ids: readonly string[], chunkSize = 90): string[][] {
+  if (ids.length === 0) return []
+  const size = Number.isFinite(chunkSize) && chunkSize >= 1 ? Math.floor(chunkSize) : 90
+  const unique = [...new Set(ids)]
+  const chunks: string[][] = []
+  for (let i = 0; i < unique.length; i += size) {
+    chunks.push(unique.slice(i, i + size))
+  }
+  return chunks
+}
+
 /** Race-safe billing period rollover statement.
  *  Resets org spend counters to 0 only if `spend_period_start` has not already
  *  been advanced to `subscriptionPeriodStart` by a concurrent request/cron tick. */

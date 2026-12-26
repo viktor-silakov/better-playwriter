@@ -76,6 +76,7 @@ function extractTunnelId(hostname: string): string | null {
 
 export class RemoteControlTunnel extends DurableObject<Env> {
   private pendingDownstreams = new Map<string, ReturnType<typeof setTimeout>>()
+  private disconnectedSockets = new WeakSet<WebSocket>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -139,6 +140,20 @@ export class RemoteControlTunnel extends DurableObject<Env> {
   }
 
   webSocketClose(socket: WebSocket, code: number, reason: string): void {
+    this.handleSocketDisconnect(socket, code, reason)
+  }
+
+  webSocketError(socket: WebSocket): void {
+    this.handleSocketDisconnect(socket, CLOSE_INTERNAL_ERROR, 'WebSocket error')
+    closeSocket({ socket, code: CLOSE_INTERNAL_ERROR, reason: 'WebSocket error' })
+  }
+
+  private handleSocketDisconnect(socket: WebSocket, code: number, reason: string): void {
+    if (this.disconnectedSockets.has(socket)) {
+      return
+    }
+    this.disconnectedSockets.add(socket)
+
     const attachment = socket.deserializeAttachment() as SocketAttachment | undefined
     if (!attachment) {
       return
@@ -164,10 +179,6 @@ export class RemoteControlTunnel extends DurableObject<Env> {
       code,
       reason,
     })
-  }
-
-  webSocketError(socket: WebSocket): void {
-    closeSocket({ socket, code: CLOSE_INTERNAL_ERROR, reason: 'WebSocket error' })
   }
 
   private openUpstream(): Response {
@@ -204,29 +215,28 @@ export class RemoteControlTunnel extends DurableObject<Env> {
       })
     }
 
-    const [client, server] = Object.values(new WebSocketPair())
     const connectionId = crypto.randomUUID()
+    // Never forward incoming request headers (Cookie, Authorization, x-api-key,
+    // CF-*, etc.) over the remote-control tunnel to an untrusted upstream.
+    if (!this.sendToUpstream(upstream, {
+      type: 'ws_open',
+      connId: connectionId,
+      path: '/extension',
+      headers: {},
+    })) {
+      return createClosingWebSocketResponse({
+        code: CLOSE_FAILED_TO_CONTACT,
+        reason: 'Failed to contact remote browser',
+        headers: responseHeaders,
+      })
+    }
+
+    const [client, server] = Object.values(new WebSocketPair())
     this.ctx.acceptWebSocket(server, ['downstream', `connection:${connectionId}`])
     server.serializeAttachment({
       role: 'downstream',
       connectionId,
     } satisfies SocketAttachment)
-
-    const requestHeaders: Record<string, string> = {}
-    headers.forEach((value, key) => {
-      if (key.toLowerCase() !== 'upgrade') {
-        requestHeaders[key] = value
-      }
-    })
-    if (!this.sendToUpstream(upstream, {
-      type: 'ws_open',
-      connId: connectionId,
-      path: '/extension',
-      headers: requestHeaders,
-    })) {
-      closeSocket({ socket: server, code: CLOSE_FAILED_TO_CONTACT, reason: 'Failed to contact remote browser' })
-      return new Response(null, { status: 101, webSocket: client, headers: responseHeaders })
-    }
 
     this.pendingDownstreams.set(
       connectionId,
@@ -241,6 +251,9 @@ export class RemoteControlTunnel extends DurableObject<Env> {
   private getUpstream(): WebSocket | null {
     const sockets = this.ctx.getWebSockets('upstream')
     return sockets.reduce<{ socket: WebSocket; connectedAt: number } | null>((latest, socket) => {
+      if (this.disconnectedSockets.has(socket)) {
+        return latest
+      }
       const attachment = socket.deserializeAttachment() as SocketAttachment | undefined
       if (attachment?.role !== 'upstream') {
         return latest
@@ -257,8 +270,8 @@ export class RemoteControlTunnel extends DurableObject<Env> {
       return true
     }
     if (this.getUpstream() === upstream) {
+      this.handleSocketDisconnect(upstream, CLOSE_INTERNAL_ERROR, 'Network connection lost')
       closeSocket({ socket: upstream, code: CLOSE_INTERNAL_ERROR, reason: 'Network connection lost' })
-      this.disconnectDownstreams()
     }
     return false
   }
@@ -271,7 +284,7 @@ export class RemoteControlTunnel extends DurableObject<Env> {
         return null
       }
     })()
-    if (!message) {
+    if (!message || !('type' in message)) {
       return
     }
 
@@ -282,7 +295,10 @@ export class RemoteControlTunnel extends DurableObject<Env> {
     if (message.type === 'ws_frame') {
       const downstream = this.getDownstream(message.connId)
       if (downstream && !message.binary) {
-        sendSocket({ socket: downstream, data: message.data })
+        if (!sendSocket({ socket: downstream, data: message.data })) {
+          this.handleSocketDisconnect(downstream, CLOSE_INTERNAL_ERROR, 'Downstream send failed')
+          closeSocket({ socket: downstream, code: CLOSE_INTERNAL_ERROR, reason: 'Downstream send failed' })
+        }
       }
       return
     }
@@ -304,7 +320,11 @@ export class RemoteControlTunnel extends DurableObject<Env> {
   }
 
   private getDownstream(connectionId: string): WebSocket | null {
-    return this.ctx.getWebSockets(`connection:${connectionId}`)[0] || null
+    const socket = this.ctx.getWebSockets(`connection:${connectionId}`)[0]
+    if (!socket || this.disconnectedSockets.has(socket)) {
+      return null
+    }
+    return socket
   }
 
   private clearDownstreamTimeout(connectionId: string): void {
@@ -321,6 +341,7 @@ export class RemoteControlTunnel extends DurableObject<Env> {
     })
     this.pendingDownstreams.clear()
     this.ctx.getWebSockets('downstream').forEach((socket) => {
+      this.disconnectedSockets.add(socket)
       closeSocket({ socket, code: CLOSE_SERVICE_RESTART, reason: 'Remote browser disconnected' })
     })
   }
@@ -350,8 +371,30 @@ function sendSocket({ socket, data }: { socket: WebSocket; data: string }): bool
   }
 }
 
+function normalizeCloseCode(code: number): number {
+  if (
+    Number.isInteger(code) &&
+    (code === 1000 ||
+      code === CLOSE_INTERNAL_ERROR ||
+      code === CLOSE_SERVICE_RESTART ||
+      (code >= 3000 && code <= 4999))
+  ) {
+    return code
+  }
+  return 1000
+}
+
 function closeSocket({ socket, code, reason }: { socket: WebSocket; code: number; reason: string }): void {
+  const safeCode = normalizeCloseCode(code)
   try {
-    socket.close(code, reason)
-  } catch {}
+    socket.close(safeCode, reason)
+  } catch {
+    try {
+      socket.close(safeCode)
+    } catch {
+      try {
+        socket.close(1000)
+      } catch {}
+    }
+  }
 }

@@ -117,6 +117,7 @@ function startAudioTap(bindingName: string): void {
     }
   }
 
+  const cleanups: Array<() => void> = []
   const tappedElements = new WeakSet<HTMLMediaElement>()
   const tapElement = (element: HTMLMediaElement) => {
     if (tappedElements.has(element)) {
@@ -142,6 +143,11 @@ function startAudioTap(bindingName: string): void {
         connect(source, recorder.destination)
         connect(source, mix)
         tappedElements.add(element)
+        cleanups.push(() => {
+          try {
+            originalDisconnect.call(source)
+          } catch {}
+        })
       } catch {}
       return
     }
@@ -173,6 +179,20 @@ function startAudioTap(bindingName: string): void {
     }
     stream.addEventListener('addtrack', syncTracks)
     stream.addEventListener('removetrack', syncTracks)
+    cleanups.push(() => {
+      element.removeEventListener('volumechange', syncVolume)
+      stream.removeEventListener('addtrack', syncTracks)
+      stream.removeEventListener('removetrack', syncTracks)
+      sources.forEach((source) => {
+        try {
+          originalDisconnect.call(source)
+        } catch {}
+      })
+      sources.clear()
+      try {
+        originalDisconnect.call(volume)
+      } catch {}
+    })
     syncTracks()
   }
 
@@ -183,7 +203,13 @@ function startAudioTap(bindingName: string): void {
       return existing
     }
     const tap = context.createMediaStreamDestination()
-    connect(recorder.createMediaStreamSource(tap.stream), mix)
+    const streamSource = recorder.createMediaStreamSource(tap.stream)
+    connect(streamSource, mix)
+    cleanups.push(() => {
+      try {
+        originalDisconnect.call(streamSource)
+      } catch {}
+    })
     contextTaps.set(context, tap)
     return tap
   }
@@ -252,10 +278,25 @@ function startAudioTap(bindingName: string): void {
       HTMLMediaElement.prototype.play = originalPlay
     }
     document.removeEventListener('play', onPlay, true)
+    document.removeEventListener('DOMContentLoaded', tapExisting)
     window.removeEventListener('pointerdown', resume, true)
     window.removeEventListener('keydown', resume, true)
+    for (const cleanup of cleanups.splice(0)) {
+      try {
+        cleanup()
+      } catch {}
+    }
     processor.onaudioprocess = null
-    originalDisconnect.call(processor)
+    try {
+      originalDisconnect.call(mix)
+    } catch {}
+    try {
+      originalDisconnect.call(processor)
+    } catch {}
+    try {
+      originalDisconnect.call(mute)
+    } catch {}
+    void recorder.close().catch(() => {})
   }
   g.__playwriterAudioTapState = { subscribers, teardown }
 }
