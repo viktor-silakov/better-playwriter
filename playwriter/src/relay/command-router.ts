@@ -18,6 +18,12 @@ import { getRemoteExtensionMethodRejection } from '../remote-control.js'
 import { trackEvent } from '../telemetry.js'
 import { EXTENSION_IDS } from '../utils.js'
 import { HIDE_UI_FOR_SCREENSHOT, SHOW_UI_AFTER_SCREENSHOT, isRestrictedTarget } from './constants.js'
+import {
+  buildSafeAboutBlankNavigateExpression,
+  findFrameInTree,
+  isAboutBlankWithFragment,
+  isSameDocumentAboutBlankFragmentNavigation,
+} from './safe-blank-navigate.js'
 import type {
   CanClientSeeTargetFn,
   GetExtensionConnectionFn,
@@ -378,6 +384,58 @@ export function createCommandRouter(deps: RelayCommandRouterDeps) {
           throw new Error(getRemoteExtensionMethodRejection(method)!)
         }
         return REMOVED_GHOST_BROWSER_RESULT
+      }
+
+      case 'Page.navigate': {
+        const navParams = params as Protocol.Page.NavigateRequest | undefined
+        const targetUrl = typeof navParams?.url === 'string' ? navParams.url : ''
+        if (!isAboutBlankWithFragment(targetUrl)) {
+          return await sendToExtension({
+            extensionId: resolvedExtensionId,
+            method: 'forwardCDPCommand',
+            params: { sessionId, method, params, source },
+          })
+        }
+        // Avoid Chromium 159/160 CrBrowserMain SIGTRAP in NavigationRequest::BeginNavigationImpl
+        // when an extension initiates a same-document fragment navigation on about:blank.
+        // Never fall back to Page.navigate if inspection or evaluation fails while the target
+        // could still be same-document about:blank#<fragment>.
+        const sendCommand = (cdpMethod: string, cdpParams?: object) => {
+          return sendToExtension({
+            extensionId: resolvedExtensionId,
+            method: 'forwardCDPCommand',
+            params: { sessionId, method: cdpMethod, params: cdpParams, source },
+          })
+        }
+        const { frameTree } = (await sendCommand('Page.getFrameTree')) as Protocol.Page.GetFrameTreeResponse
+        const targetFrameId = navParams?.frameId || frameTree.frame.id
+        const targetFrame = findFrameInTree(frameTree, targetFrameId)
+        if (!targetFrame) {
+          throw new Error(`Could not resolve frame ${targetFrameId} for safe about:blank fragment navigation`)
+        }
+        const currentUrl = `${targetFrame.url}${targetFrame.urlFragment ?? ''}`
+        if (!isSameDocumentAboutBlankFragmentNavigation(currentUrl, targetUrl)) {
+          return await sendCommand(method, params)
+        }
+        const world = (await sendCommand('Page.createIsolatedWorld', {
+          frameId: targetFrameId,
+          worldName: PLAYWRITER_WORLD_NAME,
+        })) as Protocol.Page.CreateIsolatedWorldResponse
+        const evalResult = (await sendCommand('Runtime.evaluate', {
+          contextId: world.executionContextId,
+          expression: buildSafeAboutBlankNavigateExpression(targetUrl),
+          returnByValue: true,
+        })) as Protocol.Runtime.EvaluateResponse
+        if (evalResult.exceptionDetails) {
+          const message =
+            evalResult.exceptionDetails.exception?.description || evalResult.exceptionDetails.text || 'Navigation failed'
+          throw new Error(`Failed safe about:blank fragment navigation: ${message}`)
+        }
+        if (evalResult.result?.value === false) {
+          // Document base URL changed before evaluation (now cross-document, safe for CDP).
+          return await sendCommand(method, params)
+        }
+        return { frameId: targetFrameId, isDownload: false } satisfies Protocol.Page.NavigateResponse
       }
 
       case 'Page.captureScreenshot': {
