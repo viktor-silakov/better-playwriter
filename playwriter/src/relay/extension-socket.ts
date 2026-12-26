@@ -905,6 +905,29 @@ export function createRelayExtensionSocket(deps: RelayExtensionSocketDeps) {
             if (!frameParams.frame.parentId && sessionId) {
               sendTargetInfoChanged({ extensionId: connectionId, sessionId })
             }
+            // Chrome emits Page.frameNavigated with type: 'BackForwardCacheRestore' when
+            // restoring a page from BFCache without re-emitting Page.lifecycleEvent for
+            // DOMContentLoaded/load. Synthesize them so Playwright's goBack/goForward
+            // waitUntil handlers resolve instead of timing out after the page is already open.
+            if (frameParams.type === 'BackForwardCacheRestore' && sessionId) {
+              const timestamp = Date.now() / 1000
+              for (const name of ['DOMContentLoaded', 'load'] as const) {
+                sendToPlaywright({
+                  message: {
+                    sessionId,
+                    method: 'Page.lifecycleEvent',
+                    params: {
+                      frameId: frameParams.frame.id,
+                      loaderId: frameParams.frame.loaderId,
+                      name,
+                      timestamp,
+                    },
+                  } as CDPEventBase,
+                  source: 'extension',
+                  extensionId: connectionId,
+                })
+              }
+            }
           } else if (method === 'Page.navigatedWithinDocument') {
             const navParams = params!
             // A page's main frame id is its targetId. Iframe hash changes must not overwrite the tab URL.

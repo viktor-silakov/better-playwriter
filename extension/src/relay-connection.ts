@@ -153,73 +153,117 @@ async function completeLocalRelayHandshake(socket: WebSocket): Promise<void> {
   socket.send(JSON.stringify({ method: 'ready' }))
 }
 
+const REATTACH_HANDSHAKE_BUDGET_MS = 8_000
+
+function isTimeoutError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /timed out after/i.test(message)
+}
+
 async function reattachConnectingTabsToLocalRelay(socket: WebSocket): Promise<void> {
   const tabsToReattach = Array.from(store.getState().tabs.entries())
     .filter(([_, tab]) => tab.state === 'connecting')
     .map(([tabId]) => tabId)
 
-  await Promise.all(
-    tabsToReattach.map(async (tabId) => {
-      const currentTab = store.getState().tabs.get(tabId)
-      if (!currentTab || currentTab.state !== 'connecting') {
-        return
-      }
-      // Group updates replace the record while Chrome is detaching. The previous CDP
-      // session and its owner still identify the same tab across cosmetic updates.
-      const stillConnecting = () => {
-        const latest = store.getState().tabs.get(tabId)
-        if (latest === currentTab) return true
-        return (
-          latest?.state === 'connecting' &&
-          currentTab.sessionId !== undefined &&
-          latest.sessionId === currentTab.sessionId &&
-          latest.targetId === currentTab.targetId &&
-          latest.groupKey === currentTab.groupKey
-        )
-      }
-      const signal = deps.getDebuggerCancellationSignal()
-      const canRestore = () =>
-        !signal.aborted &&
-        connectionManager.ws === socket &&
-        socket.readyState === WebSocket.OPEN &&
-        stillConnecting()
-      // Chrome may still own the debugger from the previous socket. Reattaching before
-      // detach settles can exhaust the retries and remove a live tab from the inventory.
-      await deps.awaitPendingDebuggerDetach(tabId)
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt) await sleep(100)
-        try {
-          await chrome.tabs.get(tabId)
-          if (!canRestore()) return
-          if (attempt && currentTab.sessionId && currentTab.targetId) {
-            // A failed detach can leave our previous debugger attached. Only release it
-            // if it answers for the same target and this restore still owns the tab.
-            const previous = (await sendCommandWithTimeout({ tabId }, 'Target.getTargetInfo', undefined, 1000).catch(
-              () => undefined,
-            )) as Protocol.Target.GetTargetInfoResponse | undefined
-            if (!canRestore()) return
-            if (previous && previous.targetInfo.targetId !== currentTab.targetId) break
-            if (previous && !deps.getRemoteTunnel() && !deps.hasInFlightTabAttach(tabId)) {
-              await deps.detachDebuggerForReconnect(tabId)
+  if (tabsToReattach.length === 0) return
+
+  const deadline = Date.now() + REATTACH_HANDSHAKE_BUDGET_MS
+  const reattachController = new AbortController()
+  const budgetTimer = setTimeout(() => {
+    reattachController.abort(new Error(`Tab re-attach timed out after ${REATTACH_HANDSHAKE_BUDGET_MS}ms`))
+  }, REATTACH_HANDSHAKE_BUDGET_MS)
+
+  try {
+    await Promise.all(
+      tabsToReattach.map(async (tabId) => {
+        const currentTab = store.getState().tabs.get(tabId)
+        if (!currentTab || currentTab.state !== 'connecting') {
+          return
+        }
+        // Group updates replace the record while Chrome is detaching. The previous CDP
+        // session and its owner still identify the same tab across cosmetic updates.
+        const stillConnecting = () => {
+          const latest = store.getState().tabs.get(tabId)
+          if (latest === currentTab) return true
+          return (
+            latest?.state === 'connecting' &&
+            currentTab.sessionId !== undefined &&
+            latest.sessionId === currentTab.sessionId &&
+            latest.targetId === currentTab.targetId &&
+            latest.groupKey === currentTab.groupKey
+          )
+        }
+        const signal = deps.getDebuggerCancellationSignal()
+        const tabSignal = AbortSignal.any([signal, reattachController.signal])
+        const canRestore = () =>
+          !tabSignal.aborted &&
+          connectionManager.ws === socket &&
+          socket.readyState === WebSocket.OPEN &&
+          stillConnecting()
+
+        const onBudgetAbort = new Promise<'aborted'>((resolve) => {
+          if (reattachController.signal.aborted) {
+            resolve('aborted')
+            return
+          }
+          reattachController.signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+        })
+
+        const restoreTab = async (): Promise<void> => {
+          // Chrome may still own the debugger from the previous socket. Reattaching before
+          // detach settles can exhaust the retries and remove a live tab from the inventory.
+          await deps.awaitPendingDebuggerDetach(tabId)
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (tabSignal.aborted || Date.now() >= deadline) break
+            if (attempt) await sleep(100)
+            if (tabSignal.aborted || Date.now() >= deadline) break
+            try {
+              await chrome.tabs.get(tabId)
               if (!canRestore()) return
+              if (attempt && currentTab.sessionId && currentTab.targetId) {
+                // A failed detach can leave our previous debugger attached. Only release it
+                // if it answers for the same target and this restore still owns the tab.
+                const previous = (await sendCommandWithTimeout({ tabId }, 'Target.getTargetInfo', undefined, 1000).catch(
+                  () => undefined,
+                )) as Protocol.Target.GetTargetInfoResponse | undefined
+                if (!canRestore()) return
+                if (previous && previous.targetInfo.targetId !== currentTab.targetId) break
+                if (previous && !deps.getRemoteTunnel() && !deps.hasInFlightTabAttach(tabId)) {
+                  await deps.detachDebuggerForReconnect(tabId)
+                  if (!canRestore()) return
+                }
+              }
+              await deps.attachTab(tabId, { signal: tabSignal })
+              logger.debug('Successfully re-attached tab:', tabId)
+              return
+            } catch (error) {
+              logger.debug('Failed to re-attach tab:', tabId, error instanceof Error ? error.message : String(error))
+              // A frozen/hibernated tab that timed out on Page.enable/Target.getTargetInfo
+              // will not recover in 100ms; retrying it inside the handshake blows past the
+              // 15s Target inventory timeout and disconnects every healthy tab (code 4005).
+              if (isTimeoutError(error) || tabSignal.aborted || Date.now() >= deadline) {
+                break
+              }
             }
           }
-          await deps.attachTab(tabId, { signal })
-          logger.debug('Successfully re-attached tab:', tabId)
-          return
-        } catch (error) {
-          logger.debug('Failed to re-attach tab:', tabId, error instanceof Error ? error.message : String(error))
         }
-      }
-      if (connectionManager.ws === socket && socket.readyState === WebSocket.OPEN && stillConnecting()) {
-        store.setState((state) => {
-          const newTabs = new Map(state.tabs)
-          newTabs.delete(tabId)
-          return { tabs: newTabs }
-        })
-      }
-    }),
-  )
+
+        const outcome = await Promise.race([restoreTab().then(() => 'done' as const), onBudgetAbort])
+        if (outcome === 'aborted') {
+          logger.debug('Skipped slow/frozen tab during relay reconnect handshake:', tabId)
+        }
+        if (connectionManager.ws === socket && socket.readyState === WebSocket.OPEN && stillConnecting()) {
+          store.setState((state) => {
+            const newTabs = new Map(state.tabs)
+            newTabs.delete(tabId)
+            return { tabs: newTabs }
+          })
+        }
+      }),
+    )
+  } finally {
+    clearTimeout(budgetTimer)
+  }
 }
 
 // Handles one relay-bound protocol message from either the local relay WS or a
